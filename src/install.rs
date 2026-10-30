@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -8,6 +7,8 @@ use crate::Result;
 
 #[cfg(windows)]
 fn directory() -> Result<Option<PathBuf>> {
+    use std::io::ErrorKind;
+
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
     let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Tencent\\Weixin") {
@@ -20,16 +21,42 @@ fn directory() -> Result<Option<PathBuf>> {
     )))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn directory() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn scan() -> Result<Vec<PathBuf>> {
     let Some(directory) = directory()? else {
         return Ok(Vec::new());
     };
     versions(&directory)
+}
+
+#[cfg(target_os = "macos")]
+pub fn scan() -> Result<Vec<PathBuf>> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::ns_string;
+
+    let applications = NSWorkspace::sharedWorkspace()
+        .URLsForApplicationsWithBundleIdentifier(ns_string!("com.tencent.xinWeChat"));
+    let mut versions = Vec::new();
+    for application in applications.iter() {
+        let path = application.to_file_path().ok_or("无法读取应用路径")?;
+        let target = path.join("Contents/Resources/wechat.dylib");
+        if !target.is_file() {
+            continue;
+        }
+        let version = version(&target)?
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        versions.push((version, target.canonicalize()?));
+    }
+    versions.sort_by(|left, right| right.cmp(left));
+    versions.dedup();
+    Ok(versions.into_iter().map(|(_, path)| path).collect())
 }
 
 fn versions(directory: &Path) -> Result<Vec<PathBuf>> {
@@ -121,11 +148,50 @@ pub fn version(path: &Path) -> Result<String> {
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn version(path: &Path) -> Result<String> {
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSDictionary, NSString, NSURL, ns_string};
+
+    let path = bundle(path)?.join("Contents/Info.plist");
+    let url = NSURL::from_file_path(path).ok_or("无法读取应用路径")?;
+    let information =
+        unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&url) }
+            .map_err(|error| error.to_string())?;
+    let version = information
+        .objectForKey(ns_string!("WeChatBundleVersion"))
+        .ok_or("找不到微信版本信息")?;
+    Ok(version
+        .downcast_ref::<NSString>()
+        .ok_or("微信版本信息不是文字")?
+        .to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn version(_path: &Path) -> Result<String> {
     Err("读取系统文件版本需要 Windows".into())
 }
 
+#[cfg(target_os = "macos")]
+pub fn bundle(path: &Path) -> Result<&Path> {
+    path.ancestors()
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        })
+        .ok_or_else(|| "找不到微信应用包".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn resolve(path: PathBuf) -> Result<PathBuf> {
+    let target = bundle(&path)?.join("Contents/Resources/wechat.dylib");
+    if !target.try_exists()? {
+        return Err(format!("找不到 {}", target.display()).into());
+    }
+    Ok(target)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn resolve(path: PathBuf) -> Result<PathBuf> {
     if !path
         .extension()
@@ -145,7 +211,12 @@ pub fn resolve(path: PathBuf) -> Result<PathBuf> {
 }
 
 pub fn pick() -> Result<Option<PathBuf>> {
-    crate::dialog::pick("手动选择", vec![("微信程序", "*.exe;*.dll")])?
+    let extensions = if cfg!(target_os = "macos") {
+        "*.app;*.dylib"
+    } else {
+        "*.exe;*.dll"
+    };
+    crate::dialog::pick("手动选择", vec![("微信程序", extensions)])?
         .map(resolve)
         .transpose()
 }

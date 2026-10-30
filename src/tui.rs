@@ -460,7 +460,7 @@ impl Screen {
                 (false, error)
             });
         }
-        let detail = format!(" -- {}", version(&store.target));
+        let detail = format!(" -- {}", version(&store.target)?);
         let notice = match self.work("写入", &detail, |progress| {
             apply(store, prepared, change, terminate, progress)
         }) {
@@ -644,13 +644,17 @@ fn bar(step: &Step, width: usize, elapsed: Duration) -> String {
     format!("{result} {:5.1}%", fraction * 100.0)
 }
 
-fn version(path: &Path) -> String {
-    path.parent()
+pub fn version(path: &Path) -> Result<String> {
+    if cfg!(target_os = "macos") {
+        return install::version(path);
+    }
+    Ok(path
+        .parent()
         .unwrap_or(path)
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
-        .into_owned()
+        .into_owned())
 }
 
 fn occupied(action: &str) -> String {
@@ -664,11 +668,11 @@ fn apply(
     terminate: bool,
     progress: &Progress,
 ) -> Result<()> {
-    let targets = change.targets(store)?;
     #[cfg(not(windows))]
     let _ = terminate;
     #[cfg(windows)]
     if terminate {
+        let targets = change.targets(store)?;
         let step = progress.activity("查询占用进程");
         step.detail(
             targets
@@ -733,7 +737,7 @@ fn coexist(
     patch: &feature::Prepared,
 ) -> Result<()> {
     let directory = crate::coexist::directory(&store.target)?;
-    let detail = format!(" -- {}", version(&store.target));
+    let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
     let mut pending = false;
     let mut notice = String::new();
@@ -842,7 +846,7 @@ fn sound(
     sound: &crate::sound::Sound,
 ) -> Result<()> {
     let path = sound.path(&store.target)?;
-    let detail = format!(" -- {}", version(&store.target));
+    let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
     let mut notice = String::new();
     loop {
@@ -895,7 +899,7 @@ fn sounds(
     prepared: &[feature::Prepared],
     patch: &feature::Prepared,
 ) -> Result<()> {
-    let detail = format!(" -- {}", version(&store.target));
+    let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
     let mut pending = false;
     let mut notice = String::new();
@@ -963,7 +967,7 @@ fn icon(
     prepared: &[feature::Prepared],
     patch: &feature::Prepared,
 ) -> Result<()> {
-    let detail = format!(" -- {}", version(&store.target));
+    let detail = format!(" -- {}", version(&store.target)?);
     let path = crate::icon::path(&store.target)?;
     let flash = prepared
         .iter()
@@ -1058,7 +1062,7 @@ fn icon(
 }
 
 fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
-    let detail = format!(" -- {}", version(path));
+    let detail = format!(" -- {}", version(path)?);
     let Some((mut store, prepared, mut inherited)) = screen.work("分析", &detail, |progress| {
         let mut store = Store::open(path, progress)?;
         let prepared = feature::scan(&mut store, progress)?;
@@ -1255,13 +1259,15 @@ pub fn run() -> Result<()> {
     while !screen.exiting {
         let mut items: Vec<Item> = versions
             .iter()
-            .map(|file| Item {
-                marker: ">",
-                label: style(version(file)),
-                value: String::new(),
-                detail: store::display(file),
+            .map(|file| {
+                Ok(Item {
+                    marker: ">",
+                    label: style(version(file)?),
+                    value: String::new(),
+                    detail: store::display(file),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         items.extend([
             Item::action(style("手动选择")),
             Item::action(style("刷新列表")),

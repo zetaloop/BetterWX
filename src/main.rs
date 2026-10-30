@@ -56,7 +56,7 @@ BetterWX
   betterwx restore [文件]
 
 无参数启动时进入交互界面。
-文件可选 Weixin.exe 或 Weixin.dll。
+文件可指定微信应用包、主程序或模块。
 省略路径时，读取微信安装目录中的最新版本。
 系统通知头像模式：square 方形、circle 圆形。
 时间格式模式：seconds 精确到秒、full 完整时间。

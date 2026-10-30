@@ -50,11 +50,7 @@ pub fn find(store: &Store, progress: &Progress) -> Result<Option<Source>> {
     if modes.is_empty() {
         return Ok(None);
     }
-    let version = target
-        .parent()
-        .and_then(Path::file_name)
-        .ok_or("旧版本目录缺少名称")?
-        .to_string_lossy();
+    let version = crate::tui::version(&target)?;
     let detail = format!("继承 {version} 的设置：\n{}", descriptions.join("\n"));
     progress.record("可继承设置", &detail);
     Ok(Some(Source {
