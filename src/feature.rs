@@ -105,6 +105,21 @@ impl State {
 }
 
 impl Prepared {
+    pub fn error(&self, store: &Store) -> Option<String> {
+        match &self.edits {
+            Err(error) => Some(error.clone()),
+            Ok(modes) => modes
+                .iter()
+                .flat_map(|mode| mode.edits.keys())
+                .find_map(|target| {
+                    store.files[target]
+                        .current()
+                        .err()
+                        .map(|error| format!("{}：{error}", store::display(target)))
+                }),
+        }
+    }
+
     pub fn issue<'a>(&'a self, store: &'a Store) -> Option<&'a String> {
         match &self.edits {
             Err(error) => Some(error),
@@ -148,15 +163,17 @@ impl Prepared {
                 return false;
             };
             modes[*mode].edits.get(target).is_some_and(|edits| {
-                edits
-                    .iter()
-                    .any(|edit| file.current.matches(edit.range.start, &edit.bytes) != Some(true))
+                file.current().map_or(true, |current| {
+                    edits
+                        .iter()
+                        .any(|edit| current.matches(edit.range.start, &edit.bytes) != Some(true))
+                })
             })
         })
     }
 
     pub fn status(&self, store: &Store) -> String {
-        if let Err(error) = &self.edits {
+        if let Some(error) = self.error(store) {
             return format!("不可用：{error}");
         }
         let label = self.label(self.state(store));
@@ -445,8 +462,19 @@ fn recognize<'a>(
 pub fn inspect(store: &mut Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {
     for (target, file) in &mut store.files {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
-        let step = progress.start("识别当前补丁", file.current.len() as u64, "字节");
+        let total = file.current().map_or(file.original.len(), Data::len);
+        let step = progress.start("识别当前补丁", total as u64, "字节");
         step.detail(name.as_ref());
+        let current = match file.current() {
+            Ok(current) => current,
+            Err(error) => {
+                let error = format!("{}：{error}", store::display(target));
+                step.finish(error.clone());
+                file.issue = Some(error);
+                file.enabled.clear();
+                continue;
+            }
+        };
         let mut enabled = BTreeMap::new();
         for patch in prepared {
             progress.check()?;
@@ -459,18 +487,20 @@ pub fn inspect(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
                     .get(target)
                     .map(|edits| (mode, edits.as_slice()))
             });
-            if let Some(mode) = recognize(&file.original, &file.current, choices) {
+            if let Some(mode) = recognize(&file.original, current, choices) {
                 enabled.insert(patch.feature.id.to_owned(), mode);
             }
         }
         let expected = generate(&file.original, &enabled, prepared, target)?;
-        let difference = expected.difference(&file.current);
-        file.issue = difference.map(|offset| {
-            format!(
-                "{} 与当前补丁内容不同，首处差异位于 {offset:#x}",
-                store::display(target)
-            )
-        });
+        file.issue = match file.difference(&expected) {
+            Ok(difference) => difference.map(|offset| {
+                format!(
+                    "{} 与当前补丁内容不同，首处差异位于 {offset:#x}",
+                    store::display(target)
+                )
+            }),
+            Err(error) => Some(format!("{}：{error}", store::display(target))),
+        };
         let state = if let Some(issue) = &file.issue {
             issue.clone()
         } else if enabled.is_empty() {
@@ -583,6 +613,9 @@ pub fn rebuild(
     let mut contents = BTreeMap::new();
     for (target, file) in &store.files {
         progress.check()?;
+        let current = file
+            .current()
+            .map_err(|error| format!("{}：{error}", store::display(target)))?;
         let selected = enabled
             .iter()
             .filter(|(patch, mode)| {
@@ -593,7 +626,7 @@ pub fn rebuild(
             .map(|(patch, mode)| (patch.feature.id.to_owned(), *mode))
             .collect();
         let data = generate(&file.original, &selected, prepared, target)?;
-        if file.current != data {
+        if file.issue.is_some() || current != &data {
             contents.insert(
                 target.clone(),
                 Content {
@@ -650,9 +683,11 @@ pub fn describe(
             let Some(edits) = modes[mode].edits.get(target) else {
                 continue;
             };
-            if edits.iter().all(|edit| {
-                file.current.get(edit.range.clone()) == content.data.get(edit.range.clone())
-            }) {
+            let data = file.current()?;
+            if edits
+                .iter()
+                .all(|edit| data.get(edit.range.clone()) == content.data.get(edit.range.clone()))
+            {
                 continue;
             }
             let images = Image::parse(&file.original)?;
@@ -660,12 +695,8 @@ pub fn describe(
             let mut size = 0;
             for edit in edits {
                 progress.check()?;
-                let before = file
-                    .current
-                    .get(
-                        edit.range.start.min(file.current.len())
-                            ..edit.range.end.min(file.current.len()),
-                    )
+                let before = data
+                    .get(edit.range.start.min(data.len())..edit.range.end.min(data.len()))
                     .expect("current content range");
                 let after = content
                     .data
@@ -681,7 +712,7 @@ pub fn describe(
                         .ok_or("修改位置不在映像中")?;
                     step.record(format!(
                         "{name}；{}",
-                        image.difference(&edit.range, &file.current, &content.data)?
+                        image.difference(&edit.range, data, &content.data)?
                     ));
                     size += before
                         .iter()

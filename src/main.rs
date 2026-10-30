@@ -12,6 +12,7 @@ mod inherit;
 mod install;
 mod instance;
 mod login;
+mod macho;
 mod notify;
 mod probe;
 #[cfg(windows)]

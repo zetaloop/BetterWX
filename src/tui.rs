@@ -61,7 +61,7 @@ impl Item {
     }
 
     fn feature(patch: &feature::Prepared, store: &Store, label: &str) -> Self {
-        let error = patch.edits.as_ref().err();
+        let error = patch.error(store);
         let label = label.to_owned();
         Self {
             marker: if patch.state(store).enabled() {
@@ -81,9 +81,7 @@ impl Item {
             } else {
                 patch.status(store)
             },
-            detail: error
-                .cloned()
-                .unwrap_or_else(|| patch.feature.description.to_owned()),
+            detail: error.unwrap_or_else(|| patch.feature.description.to_owned()),
         }
     }
 }

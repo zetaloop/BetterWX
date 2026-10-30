@@ -1,7 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use crate::Result;
 
@@ -59,7 +56,9 @@ pub fn scan() -> Result<Vec<PathBuf>> {
     Ok(versions.into_iter().map(|(_, path)| path).collect())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn versions(directory: &Path) -> Result<Vec<PathBuf>> {
+    use std::fs;
     let mut versions = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -83,6 +82,7 @@ fn versions(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(versions.into_iter().map(|(_, file)| file).collect())
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn previous(target: &Path) -> Result<Option<PathBuf>> {
     let Some(directory) = target.parent().and_then(Path::parent) else {
         return Ok(None);
@@ -99,11 +99,51 @@ pub fn previous(target: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     for file in &versions[current + 1..] {
-        if file.with_added_extension("bak").try_exists()? {
+        if backup(file, file)?.try_exists()? {
             return Ok(Some(file.clone()));
         }
     }
     Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn previous(target: &Path) -> Result<Option<PathBuf>> {
+    let versions = scan()?;
+    let Some(current) = versions.iter().position(|file| file == target) else {
+        return Ok(None);
+    };
+    for file in &versions[current + 1..] {
+        if backup(file, file)?.try_exists()? {
+            return Ok(Some(file.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn backup(target: &Path, primary: &Path) -> Result<PathBuf> {
+    let directory = target.parent().ok_or("目标文件缺少父目录")?;
+    if Some(directory) == primary.parent() {
+        return Ok(target.with_added_extension("bak"));
+    }
+    let name = target.file_name().ok_or("目标文件缺少名称")?;
+    Ok(directory
+        .join(version(target)?)
+        .join(name)
+        .with_added_extension("bak"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn backup(target: &Path, primary: &Path) -> Result<PathBuf> {
+    let bundle = bundle(primary)?;
+    let version = PathBuf::from(version(primary)?);
+    if version.file_name() != Some(version.as_os_str()) {
+        return Err("版本信息不是有效的目录名".into());
+    }
+    Ok(bundle
+        .with_added_extension("bak")
+        .join(version)
+        .join(target.strip_prefix(bundle)?))
 }
 
 #[cfg(windows)]
@@ -150,20 +190,32 @@ pub fn version(path: &Path) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 pub fn version(path: &Path) -> Result<String> {
+    property(path, "WeChatBundleVersion")
+}
+
+#[cfg(target_os = "macos")]
+pub fn entry(path: &Path) -> Result<PathBuf> {
+    Ok(bundle(path)?
+        .join("Contents/MacOS")
+        .join(property(path, "CFBundleExecutable")?))
+}
+
+#[cfg(target_os = "macos")]
+fn property(path: &Path, key: &str) -> Result<String> {
     use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSDictionary, NSString, NSURL, ns_string};
+    use objc2_foundation::{NSDictionary, NSString, NSURL};
 
     let path = bundle(path)?.join("Contents/Info.plist");
     let url = NSURL::from_file_path(path).ok_or("无法读取应用路径")?;
     let information =
         unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&url) }
             .map_err(|error| error.to_string())?;
-    let version = information
-        .objectForKey(ns_string!("WeChatBundleVersion"))
-        .ok_or("找不到微信版本信息")?;
-    Ok(version
+    let value = information
+        .objectForKey(&NSString::from_str(key))
+        .ok_or_else(|| format!("应用信息缺少 {key}"))?;
+    Ok(value
         .downcast_ref::<NSString>()
-        .ok_or("微信版本信息不是文字")?
+        .ok_or_else(|| format!("应用信息 {key} 不是文字"))?
         .to_string())
 }
 

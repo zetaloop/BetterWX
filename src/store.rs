@@ -1,14 +1,18 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::{self, OpenOptions},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Read, Seek, Write},
     path::{Component, Path, PathBuf, Prefix},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
+use object::{FileKind, read::ReadCache};
 use tempfile::NamedTempFile;
 
 use crate::{Result, data::Data, install, progress::Progress};
+
+#[cfg(target_os = "macos")]
+const SEAL: &str = "Contents/_CodeSignature/CodeResources";
 
 pub struct Store {
     pub target: PathBuf,
@@ -18,7 +22,9 @@ pub struct Store {
 pub struct File {
     pub target: PathBuf,
     backup: PathBuf,
-    pub current: Data,
+    current: Data,
+    view: std::result::Result<Data, String>,
+    signature: OnceLock<std::result::Result<(), String>>,
     pub original: Arc<Vec<u8>>,
     pub enabled: BTreeMap<String, usize>,
     pub issue: Option<String>,
@@ -93,6 +99,25 @@ fn write_parts<'a>(
     }
     temporary.as_file().sync_all()?;
     progress.check()?;
+    #[cfg(target_os = "macos")]
+    if path.try_exists()? {
+        use objc2_foundation::{NSFileManager, NSFileManagerItemReplacementOptions, NSURL};
+
+        let target = NSURL::from_file_path(path).ok_or("无法读取目标文件路径")?;
+        let source = NSURL::from_file_path(temporary.path()).ok_or("无法读取临时文件路径")?;
+        NSFileManager::defaultManager()
+            .replaceItemAtURL_withItemAtURL_backupItemName_options_resultingItemURL_error(
+                &target,
+                &source,
+                None,
+                NSFileManagerItemReplacementOptions::empty(),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+    } else {
+        temporary.persist(path)?;
+    }
+    #[cfg(not(target_os = "macos"))]
     temporary.persist(path)?;
     step.finish(format!("{name}；{size} 字节"));
     Ok(())
@@ -150,9 +175,82 @@ fn signature(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn signature(path: &Path) -> Result<()> {
+    use std::ptr::{NonNull, null, null_mut};
+
+    use objc2_core_foundation::{CFRetained, CFURL};
+    use objc2_security::{
+        SecCSFlags, SecCopyErrorMessageString, SecStaticCode, kSecCSCheckAllArchitectures,
+        kSecCSStrictValidate,
+    };
+
+    let url = if path.ends_with(SEAL) {
+        CFURL::from_directory_path(install::bundle(path)?)
+    } else {
+        CFURL::from_file_path(path)
+    }
+    .ok_or("无法读取文件路径")?;
+    let mut code = null();
+    let status = unsafe {
+        SecStaticCode::create_with_path(&url, SecCSFlags::DefaultFlags, NonNull::from(&mut code))
+    };
+    let status = if status == 0 {
+        let code = NonNull::new(code.cast_mut()).ok_or("无法读取文件校验信息")?;
+        let code = unsafe { CFRetained::from_raw(code) };
+        unsafe {
+            code.check_validity(
+                SecCSFlags(kSecCSCheckAllArchitectures | kSecCSStrictValidate),
+                None,
+            )
+        }
+    } else {
+        status
+    };
+    match status {
+        0 => Ok(()),
+        objc2_security::errSecCSUnsigned => Err("文件缺少校验信息".into()),
+        objc2_security::errSecCSSignatureFailed | objc2_security::errSecCSResourcesInvalid => {
+            Err("文件内容存在改动".into())
+        }
+        _ => {
+            let detail = unsafe { SecCopyErrorMessageString(status, null_mut()) }
+                .map_or_else(|| status.to_string(), |message| message.to_string());
+            Err(format!("无法检查文件改动：{detail}").into())
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn signature(_path: &Path) -> Result<()> {
     Err("检查文件改动需要 Windows".into())
+}
+
+#[cfg(target_os = "macos")]
+fn sign(path: &Path, progress: &Progress) -> Result<()> {
+    use std::process::Command;
+
+    let step = progress.activity("保存应用");
+    step.detail(display(path));
+    let output = Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--preserve-metadata=identifier,entitlements,flags,runtime",
+        ])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "无法保存 {} 的签名：{}",
+            display(path),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    step.finish(display(path));
+    Ok(())
 }
 
 impl Store {
@@ -163,12 +261,19 @@ impl Store {
             files: BTreeMap::new(),
         };
         store.load(&target, progress)?;
+        #[cfg(target_os = "macos")]
+        for file in [
+            install::entry(&target)?,
+            install::bundle(&target)?.join(SEAL),
+        ] {
+            store.load(&file, progress)?;
+        }
         Ok(store)
     }
 
     pub fn load(&mut self, target: &Path, progress: &Progress) -> Result<&File> {
         let target = fs::canonicalize(target)?;
-        let backup = self.backup(&target)?;
+        let backup = install::backup(&target, &self.target)?;
         Ok(match self.files.entry(target) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -176,18 +281,6 @@ impl Store {
                 entry.insert(file)
             }
         })
-    }
-
-    fn backup(&self, target: &Path) -> Result<PathBuf> {
-        let directory = target.parent().ok_or("目标文件缺少父目录")?;
-        if Some(directory) == self.target.parent() {
-            return Ok(target.with_added_extension("bak"));
-        }
-        let name = target.file_name().ok_or("目标文件缺少名称")?;
-        Ok(directory
-            .join(install::version(target)?)
-            .join(name)
-            .with_added_extension("bak"))
     }
 
     pub fn write_error(&self, targets: &[PathBuf]) -> Option<String> {
@@ -202,7 +295,7 @@ impl Store {
 
     pub fn load_backups(&mut self, targets: &[PathBuf], progress: &Progress) -> Result<()> {
         for target in targets {
-            if target.try_exists()? && self.backup(target)?.try_exists()? {
+            if target.try_exists()? && install::backup(target, &self.target)?.try_exists()? {
                 self.load(target, progress)?;
             }
         }
@@ -250,6 +343,9 @@ impl Store {
         contents: BTreeMap<PathBuf, Content>,
         progress: &Progress,
     ) -> Result<()> {
+        if contents.is_empty() {
+            return Ok(());
+        }
         for (target, content) in &contents {
             let file = &self.files[target];
             if file.current != content.data
@@ -259,12 +355,102 @@ impl Store {
                 return Err(issue.clone().into());
             }
         }
-        for (target, content) in contents {
-            progress.check()?;
-            self.files
-                .get_mut(&target)
-                .expect("file not loaded")
-                .save(content, progress)?;
+        #[cfg(target_os = "macos")]
+        let mut contents = contents;
+        #[cfg(target_os = "macos")]
+        let signing = {
+            let signatures = [
+                install::entry(&self.target)?.canonicalize()?,
+                install::bundle(&self.target)?.join(SEAL).canonicalize()?,
+            ];
+            let restoring = self.files.iter().all(|(target, file)| {
+                let original = Data::from(file.original.clone());
+                match contents.get(target) {
+                    Some(content) => content.data == original,
+                    None => file.current().is_ok_and(|current| current == &original),
+                }
+            });
+            if restoring {
+                for target in signatures {
+                    contents.entry(target.clone()).or_insert_with(|| Content {
+                        data: Data::from(self.files[&target].original.clone()),
+                        enabled: BTreeMap::new(),
+                    });
+                }
+                None
+            } else {
+                for target in &signatures {
+                    self.files[target].backup(progress)?;
+                }
+                let targets: Vec<_> = contents
+                    .keys()
+                    .filter(|target| !signatures.contains(target))
+                    .cloned()
+                    .collect();
+                Some((signatures, targets))
+            }
+        };
+        let mut changed = false;
+        #[cfg(target_os = "macos")]
+        let mut refresh = std::collections::BTreeSet::new();
+        let result = (|| -> Result<()> {
+            for (target, content) in contents {
+                progress.check()?;
+                let file = self.files.get_mut(&target).expect("file not loaded");
+                let differs = file.current != content.data;
+                file.save(content, progress)?;
+                changed |= differs;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some((signatures, targets)) = signing {
+                for target in targets {
+                    progress.check()?;
+                    refresh.insert(target.clone());
+                    sign(&target, progress)?;
+                }
+                for target in &signatures {
+                    self.files[target].check(progress)?;
+                }
+                progress.check()?;
+                refresh.extend(signatures);
+                sign(install::bundle(&self.target)?, progress)?;
+            }
+            Ok(())
+        })();
+        #[cfg(target_os = "macos")]
+        let result = {
+            changed |= !refresh.is_empty();
+            let mut result = result;
+            for target in refresh {
+                let file = self.files.get_mut(&target).expect("file not loaded");
+                let reloaded = file
+                    .reload(progress, false)
+                    .and_then(|()| file.current().map(|_| ()));
+                if reloaded.is_ok() {
+                    file.issue = None;
+                    file.source_issue = None;
+                }
+                result = result.and(reloaded);
+            }
+            result
+        };
+        if changed {
+            for file in self.files.values_mut() {
+                file.signature.take();
+            }
+        }
+        if let Err(error) = result {
+            if changed
+                || !error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+            {
+                self.files
+                    .get_mut(&self.target)
+                    .expect("primary file")
+                    .issue = Some(error.to_string());
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -276,68 +462,138 @@ impl File {
     }
 
     fn open(target: &Path, backup: PathBuf, progress: &Progress) -> Result<Self> {
-        let mut source_issue = None;
-        let (original, current) = if backup.try_exists()? {
-            let original = Arc::new(read(&backup, progress, "载入文件")?);
-            let mut file = fs::File::open(target)?;
-            let mut current = Data::default();
-            let mut buffer = vec![0; 1024 * 1024];
-            let mut changed = Vec::new();
-            let mut offset = 0;
-            loop {
-                progress.check()?;
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                for bytes in buffer[..count].chunks(4096) {
-                    let end = offset + bytes.len();
-                    if original.get(offset..end) == Some(bytes) {
-                        if !changed.is_empty() {
-                            let size = changed.len();
-                            current.push(Arc::new(std::mem::take(&mut changed)), 0..size);
-                        }
-                        current.push(original.clone(), offset..end);
-                    } else {
-                        changed.extend_from_slice(bytes);
-                    }
-                    offset = end;
-                }
-            }
-            let size = changed.len();
-            current.push(Arc::new(changed), 0..size);
-            progress.record(
-                "载入文件",
-                &target.file_name().unwrap_or_default().to_string_lossy(),
-            );
-            (original, current)
-        } else {
-            let original = Arc::new(read(target, progress, "载入文件")?);
-            let step = progress.activity("检查文件改动");
-            step.detail(display(target));
-            source_issue = signature(target)
-                .err()
-                .map(|error| format!("{} 缺少原版备份，{error}", display(target)));
-            step.finish(source_issue.as_deref().unwrap_or("未发现改动"));
-            let current = Data::from(original.clone());
-            (original, current)
-        };
-        Ok(Self {
+        let backed_up = backup.try_exists()?;
+        let original = Arc::new(read(
+            if backed_up { &backup } else { target },
+            progress,
+            "载入文件",
+        )?);
+        let current = Data::from(original.clone());
+        let mut file = Self {
             target: target.to_owned(),
             backup,
+            view: Ok(current.clone()),
+            signature: OnceLock::new(),
             current,
             original,
             enabled: BTreeMap::new(),
             issue: None,
-            source_issue,
+            source_issue: None,
             confirmed: false,
-        })
+        };
+        if backed_up {
+            file.reload(progress, true)?;
+        } else {
+            let step = progress.activity("检查文件改动");
+            step.detail(display(target));
+            file.source_issue = file
+                .signature()
+                .err()
+                .map(|error| format!("{} 缺少原版备份，{error}", display(target)));
+            step.finish(file.source_issue.as_deref().unwrap_or("未发现改动"));
+        }
+        Ok(file)
     }
 
-    fn save(&mut self, content: Content, progress: &Progress) -> Result<()> {
-        if self.current == content.data {
-            return Ok(());
+    fn signature(&self) -> Result<()> {
+        self.signature
+            .get_or_init(|| signature(&self.target).map_err(|error| error.to_string()))
+            .clone()
+            .map_err(Into::into)
+    }
+
+    pub fn current(&self) -> Result<&Data> {
+        self.view.as_ref().map_err(|error| error.clone().into())
+    }
+
+    pub fn difference(&self, expected: &Data) -> Result<Option<usize>> {
+        let difference = expected.difference(self.current()?);
+        #[cfg(target_os = "macos")]
+        if difference.is_none() {
+            self.signature()?;
         }
+        Ok(difference)
+    }
+
+    fn reload(&mut self, progress: &Progress, cancellable: bool) -> Result<()> {
+        let mut file = fs::File::open(&self.target)?;
+        let layout = if matches!(
+            FileKind::parse(self.original.as_slice()),
+            Ok(FileKind::MachO64 | FileKind::MachOFat32 | FileKind::MachOFat64)
+        ) {
+            let layout = {
+                let cache = ReadCache::new(&mut file);
+                crate::macho::Layout::read(&cache).and_then(|current| {
+                    Ok((
+                        crate::macho::Layout::read(self.original.as_slice())?,
+                        current,
+                    ))
+                })
+            };
+            file.rewind()?;
+            Some(layout)
+        } else {
+            None
+        };
+        let mut current = Data::default();
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut changed = Vec::new();
+        let mut offset = 0;
+        loop {
+            if cancellable {
+                progress.check()?;
+            }
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            for bytes in buffer[..count].chunks(4096) {
+                let end = offset + bytes.len();
+                let range = match &layout {
+                    Some(Ok((original, current))) => current.map(original, offset..end),
+                    Some(Err(_)) => None,
+                    None => Some(offset..end),
+                };
+                if let Some(range) =
+                    range.filter(|range| self.original.get(range.clone()) == Some(bytes))
+                {
+                    if !changed.is_empty() {
+                        let size = changed.len();
+                        current.push(Arc::new(std::mem::take(&mut changed)), 0..size);
+                    }
+                    current.push(self.original.clone(), range);
+                } else {
+                    changed.extend_from_slice(bytes);
+                }
+                offset = end;
+            }
+        }
+        let size = changed.len();
+        current.push(Arc::new(changed), 0..size);
+        self.view = match layout {
+            Some(layout) => layout
+                .and_then(|(original, layout)| layout.project(&original, &current, &self.original)),
+            None => Ok(current.clone()),
+        }
+        .map_err(|error| error.to_string());
+        #[cfg(target_os = "macos")]
+        if self.target.ends_with(SEAL) {
+            self.view = Ok(Data::from(self.original.clone()));
+        }
+        self.current = current;
+        self.signature.take();
+        progress.record(
+            "载入文件",
+            &self
+                .target
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+        );
+        Ok(())
+    }
+
+    fn check(&self, progress: &Progress) -> Result<()> {
         let mut file = fs::File::open(&self.target)?;
         let mut buffer = vec![0; 1024 * 1024];
         let mut offset = 0;
@@ -364,17 +620,36 @@ impl File {
         if !unchanged {
             return Err(format!("读取后目标文件发生了变化：{}", display(&self.target)).into());
         }
+        Ok(())
+    }
+
+    fn backup(&self, progress: &Progress) -> Result<()> {
         if !self.backup.try_exists()? {
             fs::create_dir_all(self.backup.parent().ok_or("备份文件缺少父目录")?)?;
             write(&self.backup, &self.original, progress)?;
+            #[cfg(target_os = "macos")]
+            fs::set_permissions(&self.backup, fs::metadata(&self.target)?.permissions())?;
         }
+        Ok(())
+    }
+
+    fn save(&mut self, content: Content, progress: &Progress) -> Result<()> {
+        if self.current == content.data {
+            self.enabled = content.enabled;
+            self.issue = None;
+            return Ok(());
+        }
+        self.check(progress)?;
+        self.backup(progress)?;
         write_parts(
             &self.target,
             content.data.len(),
             content.data.chunks(),
             progress,
         )?;
+        self.view = Ok(content.data.clone());
         self.current = content.data;
+        self.signature.take();
         self.enabled = content.enabled;
         self.issue = None;
         self.source_issue = None;

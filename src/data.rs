@@ -46,11 +46,21 @@ impl Data {
         });
     }
 
+    pub fn append(&mut self, data: &Self, range: Range<usize>) {
+        for (data, range) in data.ranges(range) {
+            self.push(data.clone(), range);
+        }
+    }
+
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.parts.iter().map(|part| &part.data[part.range.clone()])
     }
 
     fn slices(&self, range: Range<usize>) -> impl Iterator<Item = &[u8]> {
+        self.ranges(range).map(|(data, range)| &data[range])
+    }
+
+    fn ranges(&self, range: Range<usize>) -> impl Iterator<Item = (&Arc<Vec<u8>>, Range<usize>)> {
         let first = self
             .parts
             .partition_point(|part| part.offset + part.range.len() <= range.start);
@@ -60,7 +70,7 @@ impl Data {
             .map(move |part| {
                 let start = range.start.saturating_sub(part.offset);
                 let end = (range.end - part.offset).min(part.range.len());
-                &part.data[part.range.start + start..part.range.start + end]
+                (&part.data, part.range.start + start..part.range.start + end)
             })
     }
 
