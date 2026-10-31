@@ -16,7 +16,7 @@ pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Resul
     let sections = image.sections()?;
     let total = sections.iter().map(|(_, data)| data.len() as u64).sum();
     let step = progress.start("恢复日志符号", total, "字节");
-    let overlap = 16
+    let overlap = 20
         + names
             .iter()
             .map(|name| name.len())
@@ -30,23 +30,26 @@ pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Resul
             let limit = end.saturating_add(overlap).min(data.len());
             for (name, addresses) in &mut found {
                 let bytes = name.as_bytes();
-                for (offset, record) in data[start..limit]
-                    .windows(17 + bytes.len())
-                    .take(end - start)
-                    .enumerate()
-                {
-                    let delta = record[16].wrapping_sub(record[0] ^ bytes[0]);
-                    if bytes
-                        .iter()
-                        .copied()
-                        .chain([0])
+                for key in [16, 20] {
+                    for (offset, record) in data[start..limit]
+                        .windows(key + 1 + bytes.len())
+                        .take(end - start)
                         .enumerate()
-                        .all(|(index, byte)| {
-                            record[16 + index].wrapping_sub(delta) ^ record[index % 16] == byte
-                        })
                     {
-                        let base = address + (start + offset) as u64;
-                        addresses.extend([base, base + 16]);
+                        let delta = record[key].wrapping_sub(record[0] ^ bytes[0]);
+                        if bytes
+                            .iter()
+                            .copied()
+                            .chain([0])
+                            .enumerate()
+                            .all(|(index, byte)| {
+                                record[key + index].wrapping_sub(delta) ^ record[index % key]
+                                    == byte
+                            })
+                        {
+                            let base = address + (start + offset) as u64;
+                            addresses.extend([base, base + key as u64]);
+                        }
                     }
                 }
             }
@@ -54,7 +57,11 @@ pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Resul
         }
         completed += data.len() as u64;
     }
+    let literals = image.literals(progress)?;
     for (name, addresses) in &mut found {
+        if let Some(values) = literals.get(name.as_bytes()) {
+            addresses.extend(values);
+        }
         addresses.sort_unstable();
         addresses.dedup();
         if addresses.is_empty() {

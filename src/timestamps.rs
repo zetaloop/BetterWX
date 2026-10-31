@@ -14,6 +14,8 @@ use crate::{
     xlog,
 };
 
+const SOURCE: &str = "chat_message_viewmodel.cc";
+
 const FUNCTIONS: &[&str] = &[
     "mmui::ChatMessageViewModel::OnMessageLoaded",
     "mmui::ChatMessageViewModel::OnOlderPageMessageLoaded",
@@ -39,10 +41,11 @@ struct Scan {
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     if image.format() == BinaryFormat::MachO {
-        let names: Vec<_> = FUNCTIONS
+        let mut names: Vec<_> = FUNCTIONS
             .iter()
             .map(|name| name.rsplit("::").next().expect("function name"))
             .collect();
+        names.push(SOURCE);
         xlog::literals(image, &names, progress)
     } else {
         xlog::find(image, FUNCTIONS, progress)
@@ -71,9 +74,18 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let mut comparisons = BTreeMap::new();
-        for name in self.symbols.keys() {
+        let source = self
+            .symbols
+            .contains_key(SOURCE)
+            .then(|| functions(SOURCE, &self.symbols, references));
+        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
             let found: Vec<_> = functions(name, &self.symbols, references)
                 .into_values()
+                .filter(|function| {
+                    source
+                        .as_ref()
+                        .is_none_or(|source| source.contains_key(&function.start))
+                })
                 .collect();
             let [function] = &found[..] else {
                 return Err(format!("无法唯一定位{name}").into());

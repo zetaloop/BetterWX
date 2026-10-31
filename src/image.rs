@@ -21,6 +21,7 @@ use rustc_hash::FxHashMap;
 use crate::{Result, data::Data, feature::Edit, progress::Progress, xlog::Records};
 
 mod arm64;
+mod constants;
 mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
@@ -159,6 +160,7 @@ pub struct Image<'a> {
     end: u64,
     functions: OnceCell<std::result::Result<Arc<[Range<u64>]>, String>>,
     pub logs: OnceCell<std::result::Result<Records, String>>,
+    literals: OnceCell<std::result::Result<constants::Literals, String>>,
 }
 
 impl<'a> Image<'a> {
@@ -223,6 +225,7 @@ impl<'a> Image<'a> {
                     end,
                     functions: OnceCell::new(),
                     logs: OnceCell::new(),
+                    literals: OnceCell::new(),
                 })
             })
             .collect()
@@ -397,6 +400,68 @@ impl<'a> Image<'a> {
             }
         }
         Err(format!("地址 {address:#x} 的数据不在文件中").into())
+    }
+
+    fn constant(&self, address: u64, size: usize) -> Option<&'a [u8]> {
+        for section in self.file.sections() {
+            if !matches!(
+                section.kind(),
+                SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::Text
+            ) {
+                continue;
+            }
+            let Some(offset) = address
+                .checked_sub(section.address())
+                .and_then(|offset| usize::try_from(offset).ok())
+            else {
+                continue;
+            };
+            if let Some(end) = offset.checked_add(size)
+                && let Some(bytes) = section.data().ok()?.get(offset..end)
+            {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    pub fn literals(&self, progress: &Progress) -> Result<&constants::Literals> {
+        self.literals
+            .get_or_init(|| {
+                let collect = || -> Result<constants::Literals> {
+                    let functions = self.functions()?;
+                    let step = progress.start("分析常量", functions.len() as u64, "函数");
+                    let mut literals = constants::Literals::new();
+                    for (index, function) in functions.iter().enumerate() {
+                        progress.check()?;
+                        let found = match self.architecture() {
+                            Architecture::X86_64 => x64::literals(self, function)?,
+                            Architecture::Aarch64 => arm64::literals(self, function)?,
+                            _ => return Err("无法分析该架构的常量".into()),
+                        };
+                        for (value, addresses) in found {
+                            literals.entry(value).or_default().extend(addresses);
+                        }
+                        step.set(index as u64 + 1);
+                        if step.sample() {
+                            step.detail(format!(
+                                "RVA 0x{:08X}；{} 字符串",
+                                function.start - self.base(),
+                                literals.len()
+                            ));
+                        }
+                    }
+                    for addresses in literals.values_mut() {
+                        addresses.sort_unstable();
+                        addresses.dedup();
+                    }
+                    step.finish(format!("{} 字符串", literals.len()));
+                    Ok(literals)
+                };
+                collect().map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| error.clone().into())
     }
 
     pub fn offset(&self, address: u64) -> Result<usize> {

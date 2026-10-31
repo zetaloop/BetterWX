@@ -1,8 +1,12 @@
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfo, InstructionInfoFactory,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 
+use super::{
+    Image,
+    constants::{Constants, Literals},
+};
 use crate::Result;
 
 fn value(register: Register, values: &[Option<u64>; 16]) -> Option<u64> {
@@ -18,7 +22,9 @@ fn value(register: Register, values: &[Option<u64>; 16]) -> Option<u64> {
 
 fn operand(instruction: &Instruction, index: u32, values: &[Option<u64>; 16]) -> Option<u64> {
     match instruction.op_kind(index) {
-        OpKind::Register => value(instruction.op_register(index), values),
+        OpKind::Register if instruction.op_register(index).is_gpr() => {
+            value(instruction.op_register(index), values)
+        }
         OpKind::Immediate8
         | OpKind::Immediate16
         | OpKind::Immediate32
@@ -35,7 +41,17 @@ pub fn references(
     bytes: &[u8],
     address: u64,
     factory: &mut InstructionInfoFactory,
+    record: impl FnMut(u64, usize, u64) -> Result<()>,
+) -> Result<()> {
+    trace(bytes, address, factory, record, |_, _, _, _| {})
+}
+
+fn trace(
+    bytes: &[u8],
+    address: u64,
+    factory: &mut InstructionInfoFactory,
     mut record: impl FnMut(u64, usize, u64) -> Result<()>,
+    mut observe: impl FnMut(&Instruction, &InstructionInfo, Option<u64>, &mut [Option<u64>; 16]),
 ) -> Result<()> {
     let mut values = [None; 16];
     let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
@@ -91,7 +107,8 @@ pub fn references(
         } else {
             None
         };
-        for used in factory.info(&instruction).used_registers() {
+        let info = factory.info(&instruction);
+        for used in info.used_registers() {
             if matches!(
                 used.access(),
                 OpAccess::Write
@@ -110,6 +127,7 @@ pub fn references(
                 value
             });
         }
+        observe(&instruction, info, memory, &mut values);
         match instruction.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => {
                 for register in [
@@ -131,4 +149,136 @@ pub fn references(
         }
     }
     Ok(())
+}
+
+pub fn literals(image: &Image<'_>, function: &std::ops::Range<u64>) -> Result<Literals> {
+    let bytes = image.data(function.start, (function.end - function.start) as usize)?;
+    let mut factory = InstructionInfoFactory::new();
+    let mut vectors = [[None; 16]; 32];
+    let mut constants = Constants::default();
+    trace(
+        bytes,
+        function.start,
+        &mut factory,
+        |_, _, _| Ok(()),
+        |instruction, info, memory, values| {
+            let mnemonic = instruction.mnemonic();
+            let destination = instruction.op0_register();
+            let source = instruction.op1_register();
+            let mut updated = None;
+            let mut stored = false;
+            if matches!(
+                mnemonic,
+                Mnemonic::Mov
+                    | Mnemonic::Movaps
+                    | Mnemonic::Movapd
+                    | Mnemonic::Movups
+                    | Mnemonic::Movupd
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Movdqu
+                    | Mnemonic::Movsd
+                    | Mnemonic::Movss
+                    | Mnemonic::Movq
+                    | Mnemonic::Movd
+            ) {
+                let size = if instruction.op0_kind() == OpKind::Memory
+                    || instruction.op1_kind() == OpKind::Memory
+                {
+                    instruction.memory_size().size()
+                } else if destination.is_gpr() {
+                    destination.size()
+                } else {
+                    match mnemonic {
+                        Mnemonic::Movsd | Mnemonic::Movq => 8,
+                        Mnemonic::Movss | Mnemonic::Movd => 4,
+                        _ => 16,
+                    }
+                };
+                let data = if instruction.op1_kind() == OpKind::Memory {
+                    let bytes = memory.and_then(|address| image.constant(address, size));
+                    (0..size)
+                        .map(|index| bytes.map(|bytes| bytes[index]))
+                        .collect::<Vec<_>>()
+                } else if instruction.op1_kind() == OpKind::Register && source.is_xmm() {
+                    vectors[source.number()][..size].to_vec()
+                } else {
+                    let bytes = operand(instruction, 1, values).map(u64::to_le_bytes);
+                    (0..size)
+                        .map(|index| bytes.and_then(|bytes| bytes.get(index).copied()))
+                        .collect()
+                };
+                if instruction.op0_kind() == OpKind::Memory {
+                    if let Some(address) = memory {
+                        constants.store(address, &data);
+                        stored = true;
+                    }
+                } else if destination.is_xmm() {
+                    let mut value = if instruction.op1_kind() == OpKind::Register
+                        && matches!(mnemonic, Mnemonic::Movsd | Mnemonic::Movss)
+                    {
+                        vectors[destination.number()]
+                    } else {
+                        [Some(0); 16]
+                    };
+                    value[..size].copy_from_slice(&data);
+                    updated = Some((destination.number(), value));
+                } else if destination.is_gpr32() || destination.is_gpr64() {
+                    let number: Option<Vec<_>> = data.into_iter().collect();
+                    values[destination.full_register().number()] = number.map(|data| {
+                        let mut bytes = [0; 8];
+                        bytes[..data.len()].copy_from_slice(&data);
+                        u64::from_le_bytes(bytes)
+                    });
+                }
+            } else if matches!(mnemonic, Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd)
+                && instruction.op0_kind() == OpKind::Register
+                && destination.is_xmm()
+                && instruction.op1_kind() == OpKind::Register
+                && destination == source
+            {
+                updated = Some((destination.number(), [Some(0); 16]));
+            }
+            if !stored
+                && let Some(address) = memory
+                && info.used_memory().iter().any(|memory| {
+                    matches!(
+                        memory.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                })
+            {
+                let size = instruction.memory_size().size();
+                if size == 0 {
+                    constants.clear();
+                } else {
+                    constants.store(address, &vec![None; size]);
+                }
+            }
+            for used in info.used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                ) && (used.register().is_xmm()
+                    || used.register().is_ymm()
+                    || used.register().is_zmm())
+                {
+                    vectors[used.register().number()] = [None; 16];
+                }
+            }
+            if let Some((index, value)) = updated {
+                vectors[index] = value;
+            }
+            if instruction.flow_control() != FlowControl::Next {
+                vectors.fill([None; 16]);
+                constants.flush();
+            }
+        },
+    )?;
+    Ok(constants.finish())
 }
