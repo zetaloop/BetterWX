@@ -41,7 +41,7 @@ pub fn references(
     bytes: &[u8],
     address: u64,
     factory: &mut InstructionInfoFactory,
-    record: impl FnMut(u64, usize, u64) -> Result<()>,
+    record: impl FnMut(u64, usize, u64, bool) -> Result<()>,
 ) -> Result<()> {
     trace(bytes, address, factory, record, |_, _, _, _| {})
 }
@@ -50,7 +50,7 @@ fn trace(
     bytes: &[u8],
     address: u64,
     factory: &mut InstructionInfoFactory,
-    mut record: impl FnMut(u64, usize, u64) -> Result<()>,
+    mut record: impl FnMut(u64, usize, u64, bool) -> Result<()>,
     mut observe: impl FnMut(&Instruction, &InstructionInfo, Option<u64>, &mut [Option<u64>; 16]),
 ) -> Result<()> {
     let mut values = [None; 16];
@@ -68,13 +68,14 @@ fn trace(
                 })
         };
         if let Some(target) = memory {
-            record(instruction.ip(), instruction.len(), target)?;
+            record(instruction.ip(), instruction.len(), target, true)?;
         }
         if instruction.op0_kind() == OpKind::NearBranch64 {
             record(
                 instruction.ip(),
                 instruction.len(),
                 instruction.near_branch_target(),
+                false,
             )?;
         }
         let destination = instruction.op0_register();
@@ -151,16 +152,21 @@ fn trace(
     Ok(())
 }
 
-pub fn literals(image: &Image<'_>, function: &std::ops::Range<u64>) -> Result<Literals> {
+pub fn analyze(
+    image: &Image<'_>,
+    function: &std::ops::Range<u64>,
+    queries: &std::collections::BTreeSet<String>,
+    factory: &mut InstructionInfoFactory,
+    record: impl FnMut(u64, usize, u64, bool) -> Result<()>,
+) -> Result<Literals> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-    let mut factory = InstructionInfoFactory::new();
     let mut vectors = [[None; 16]; 32];
-    let mut constants = Constants::default();
+    let mut constants = Constants::new(queries);
     trace(
         bytes,
         function.start,
-        &mut factory,
-        |_, _, _| Ok(()),
+        factory,
+        record,
         |instruction, info, memory, values| {
             let mnemonic = instruction.mnemonic();
             let destination = instruction.op0_register();
@@ -194,22 +200,23 @@ pub fn literals(image: &Image<'_>, function: &std::ops::Range<u64>) -> Result<Li
                         _ => 16,
                     }
                 };
-                let data = if instruction.op1_kind() == OpKind::Memory {
+                let mut data = [None; 16];
+                if instruction.op1_kind() == OpKind::Memory {
                     let bytes = memory.and_then(|address| image.constant(address, size));
-                    (0..size)
-                        .map(|index| bytes.map(|bytes| bytes[index]))
-                        .collect::<Vec<_>>()
+                    for (index, byte) in data[..size].iter_mut().enumerate() {
+                        *byte = bytes.map(|bytes| bytes[index]);
+                    }
                 } else if instruction.op1_kind() == OpKind::Register && source.is_xmm() {
-                    vectors[source.number()][..size].to_vec()
+                    data[..size].copy_from_slice(&vectors[source.number()][..size]);
                 } else {
                     let bytes = operand(instruction, 1, values).map(u64::to_le_bytes);
-                    (0..size)
-                        .map(|index| bytes.and_then(|bytes| bytes.get(index).copied()))
-                        .collect()
-                };
+                    for (index, byte) in data[..size].iter_mut().enumerate() {
+                        *byte = bytes.and_then(|bytes| bytes.get(index).copied());
+                    }
+                }
                 if instruction.op0_kind() == OpKind::Memory {
                     if let Some(address) = memory {
-                        constants.store(address, &data);
+                        constants.store(address, &data[..size]);
                         stored = true;
                     }
                 } else if destination.is_xmm() {
@@ -220,15 +227,15 @@ pub fn literals(image: &Image<'_>, function: &std::ops::Range<u64>) -> Result<Li
                     } else {
                         [Some(0); 16]
                     };
-                    value[..size].copy_from_slice(&data);
+                    value[..size].copy_from_slice(&data[..size]);
                     updated = Some((destination.number(), value));
                 } else if destination.is_gpr32() || destination.is_gpr64() {
-                    let number: Option<Vec<_>> = data.into_iter().collect();
-                    values[destination.full_register().number()] = number.map(|data| {
-                        let mut bytes = [0; 8];
-                        bytes[..data.len()].copy_from_slice(&data);
-                        u64::from_le_bytes(bytes)
-                    });
+                    values[destination.full_register().number()] =
+                        data[..size].iter().all(Option::is_some).then(|| {
+                            u64::from_le_bytes(std::array::from_fn(|index| {
+                                data[index].unwrap_or(0)
+                            }))
+                        });
                 }
             } else if matches!(mnemonic, Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd)
                 && instruction.op0_kind() == OpKind::Register

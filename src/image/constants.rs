@@ -1,21 +1,31 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Literals = BTreeMap<Vec<u8>, Vec<u64>>;
 
-#[derive(Default)]
-pub struct Constants {
-    bytes: BTreeMap<u64, Option<u8>>,
+pub struct Constants<'a> {
+    bytes: BTreeMap<u64, u8>,
     literals: Literals,
+    queries: &'a BTreeSet<String>,
 }
 
-impl Constants {
+impl<'a> Constants<'a> {
+    pub fn new(queries: &'a BTreeSet<String>) -> Self {
+        Self {
+            bytes: BTreeMap::new(),
+            literals: Literals::new(),
+            queries,
+        }
+    }
+
     pub fn store(&mut self, address: u64, bytes: &[Option<u8>]) {
-        self.bytes.extend(
-            bytes
-                .iter()
-                .enumerate()
-                .map(|(index, byte)| (address + index as u64, *byte)),
-        );
+        for (index, byte) in bytes.iter().enumerate() {
+            let address = address + index as u64;
+            if let Some(byte) = byte {
+                self.bytes.insert(address, *byte);
+            } else {
+                self.bytes.remove(&address);
+            }
+        }
     }
 
     pub fn clear(&mut self) {
@@ -30,17 +40,17 @@ impl Constants {
                 text.clear();
             }
             match byte {
-                Some(0) => {
-                    if !text.is_empty() {
+                0 => {
+                    if std::str::from_utf8(&text).is_ok_and(|text| self.queries.contains(text)) {
                         let start = address - text.len() as u64;
                         self.literals
                             .entry(std::mem::take(&mut text))
                             .or_default()
                             .push(start);
                     }
+                    text.clear();
                 }
-                Some(byte) => text.push(byte),
-                None => text.clear(),
+                byte => text.push(byte),
             }
             previous = Some(address);
         }

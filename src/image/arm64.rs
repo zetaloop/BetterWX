@@ -56,7 +56,7 @@ fn constant(register: XRegZr, values: &[Option<Value>; 32]) -> Option<Value> {
 pub fn references(
     bytes: &[u8],
     address: u64,
-    record: impl FnMut(u64, u64) -> Result<()>,
+    record: impl FnMut(u64, u64, bool) -> Result<()>,
 ) -> Result<()> {
     trace(bytes, address, record, |_, _, _| {})
 }
@@ -64,8 +64,12 @@ pub fn references(
 fn trace(
     bytes: &[u8],
     address: u64,
-    mut record: impl FnMut(u64, u64) -> Result<()>,
-    mut observe: impl FnMut(Option<&Instruction>, Option<u64>, &mut [Option<Value>; 32]),
+    mut record: impl FnMut(u64, u64, bool) -> Result<()>,
+    mut observe: impl FnMut(
+        Option<(&Instruction, &[Operand], BranchKind)>,
+        Option<u64>,
+        &mut [Option<Value>; 32],
+    ),
 ) -> Result<()> {
     let mut values = [None; 32];
     for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -76,12 +80,14 @@ fn trace(
             continue;
         };
         let operands = instruction.operands();
+        let operands = operands.as_slice();
+        let branch = instruction.branch();
         let label = operands.iter().find_map(|operand| match operand {
             Operand::Label { offset, pc } => Some(pc.target(address, *offset, 64)),
             _ => None,
         });
         if let Some(target) = label {
-            record(address, target)?;
+            record(address, target, branch.kind == BranchKind::None)?;
         }
         let value = match instruction {
             Instruction::AdrOnlyPcreladdr { Xd, .. }
@@ -179,7 +185,7 @@ fn trace(
             _ => None,
         };
         let mut memory_address = None;
-        for operand in &operands {
+        for operand in operands {
             if let Operand::Mem(memory) = operand
                 && let Some(index) = register(memory.base)
                 && let Some(base) = values[index]
@@ -211,14 +217,13 @@ fn trace(
                 if let Some(offset) = offset {
                     let target = base.number.wrapping_add_signed(offset);
                     memory_address = Some(target);
-                    record(address, target)?;
+                    record(address, target, true)?;
                 }
                 if memory.writeback != Writeback::None {
                     values[index] = None;
                 }
             }
         }
-        let branch = instruction.branch();
         if branch.kind == BranchKind::None
             && !matches!(
                 instruction.mnemonic(),
@@ -257,10 +262,14 @@ fn trace(
         if let Some((index, value)) = value {
             values[index] = Some(value);
             if value.pointer && label != Some(value.number) {
-                record(address, value.number)?;
+                record(address, value.number, true)?;
             }
         }
-        observe(Some(&instruction), memory_address, &mut values);
+        observe(
+            Some((&instruction, operands, branch.kind)),
+            memory_address,
+            &mut values,
+        );
         if matches!(
             branch.kind,
             BranchKind::DirectCall | BranchKind::IndirectCall
@@ -303,9 +312,12 @@ fn contents(
     operand: &exarmo_aarch64::operands::RegOperand,
     values: &[Option<Value>; 32],
     vectors: &[[Option<u8>; 16]; 32],
-) -> Vec<Option<u8>> {
+) -> ([Option<u8>; 16], usize) {
+    let mut data = [None; 16];
     if let Some((index, range)) = vector(operand) {
-        return vectors[index][range].to_vec();
+        let size = range.len();
+        data[..size].copy_from_slice(&vectors[index][range]);
+        return (data, size);
     }
     let (number, size) = match operand.reg {
         Reg::X(reg) => (constant(reg, values).map(|value| value.number), 8),
@@ -319,133 +331,132 @@ fn contents(
         ),
         Reg::XSp(reg) => (values[reg.num() as usize].map(|value| value.number), 8),
         Reg::WSp(reg) => (values[reg.num() as usize].map(|value| value.number), 4),
-        _ => return Vec::new(),
+        _ => return (data, 0),
     };
     let bytes = number.map(u64::to_le_bytes);
-    (0..size)
-        .map(|index| bytes.map(|bytes| bytes[index]))
-        .collect()
+    for (index, byte) in data[..size].iter_mut().enumerate() {
+        *byte = bytes.map(|bytes| bytes[index]);
+    }
+    (data, size)
 }
 
-pub fn literals(image: &Image<'_>, function: &std::ops::Range<u64>) -> Result<Literals> {
+pub fn analyze(
+    image: &Image<'_>,
+    function: &std::ops::Range<u64>,
+    queries: &std::collections::BTreeSet<String>,
+    record: impl FnMut(u64, u64, bool) -> Result<()>,
+) -> Result<Literals> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
     let mut vectors = [[None; 16]; 32];
-    let mut constants = Constants::default();
-    trace(
-        bytes,
-        function.start,
-        |_, _| Ok(()),
-        |instruction, memory, values| {
-            let Some(instruction) = instruction else {
-                vectors.fill([None; 16]);
-                constants.flush();
-                return;
-            };
-            let operands = instruction.operands();
-            let mnemonic = instruction.mnemonic();
-            let store = matches!(
-                mnemonic,
-                Mnemonic::Str
-                    | Mnemonic::Strb
-                    | Mnemonic::Strh
-                    | Mnemonic::Stur
-                    | Mnemonic::Sturb
-                    | Mnemonic::Sturh
-                    | Mnemonic::Stp
-                    | Mnemonic::Stnp
-            );
-            let load = matches!(
-                mnemonic,
-                Mnemonic::Ldr | Mnemonic::Ldrb | Mnemonic::Ldrh | Mnemonic::Ldur
-            );
-            let mut updated = None;
-            if let Some(Operand::Reg(destination)) = operands.first() {
-                if let Some((index, range)) = vector(destination) {
-                    match mnemonic {
-                        Mnemonic::Ldr | Mnemonic::Ldur => {
-                            let mut value = [Some(0); 16];
-                            let data =
-                                memory.and_then(|address| image.constant(address, range.len()));
-                            for (index, byte) in value[range].iter_mut().enumerate() {
-                                *byte = data.map(|data| data[index]);
-                            }
-                            updated = Some((destination.reg.num() as usize, value));
+    let mut constants = Constants::new(queries);
+    trace(bytes, function.start, record, |decoded, memory, values| {
+        let Some((instruction, operands, branch)) = decoded else {
+            vectors.fill([None; 16]);
+            constants.flush();
+            return;
+        };
+        let mnemonic = instruction.mnemonic();
+        let store = matches!(
+            mnemonic,
+            Mnemonic::Str
+                | Mnemonic::Strb
+                | Mnemonic::Strh
+                | Mnemonic::Stur
+                | Mnemonic::Sturb
+                | Mnemonic::Sturh
+                | Mnemonic::Stp
+                | Mnemonic::Stnp
+        );
+        let load = matches!(
+            mnemonic,
+            Mnemonic::Ldr | Mnemonic::Ldrb | Mnemonic::Ldrh | Mnemonic::Ldur
+        );
+        let mut updated = None;
+        if let Some(Operand::Reg(destination)) = operands.first() {
+            if let Some((index, range)) = vector(destination) {
+                match mnemonic {
+                    Mnemonic::Ldr | Mnemonic::Ldur => {
+                        let mut value = [Some(0); 16];
+                        let data = memory.and_then(|address| image.constant(address, range.len()));
+                        for (index, byte) in value[range].iter_mut().enumerate() {
+                            *byte = data.map(|data| data[index]);
                         }
-                        Mnemonic::Mov | Mnemonic::Fmov => {
-                            if let Some(Operand::Reg(source)) = operands.get(1) {
-                                let data = contents(source, values, &vectors);
-                                if data.len() == range.len() {
-                                    let mut value = if destination.index.is_some() {
-                                        vectors[index]
-                                    } else {
-                                        [Some(0); 16]
-                                    };
-                                    value[range].copy_from_slice(&data);
-                                    updated = Some((index, value));
-                                }
+                        updated = Some((destination.reg.num() as usize, value));
+                    }
+                    Mnemonic::Mov | Mnemonic::Fmov => {
+                        if let Some(Operand::Reg(source)) = operands.get(1) {
+                            let (data, size) = contents(source, values, &vectors);
+                            if size == range.len() {
+                                let mut value = if destination.index.is_some() {
+                                    vectors[index]
+                                } else {
+                                    [Some(0); 16]
+                                };
+                                value[range].copy_from_slice(&data[..size]);
+                                updated = Some((index, value));
                             }
                         }
-                        _ => {}
                     }
-                } else if load {
-                    let size = match mnemonic {
-                        Mnemonic::Ldrb => 1,
-                        Mnemonic::Ldrh => 2,
-                        _ => contents(destination, values, &vectors).len(),
-                    };
-                    if size != 0
-                        && let Some(index) = register(destination.reg)
-                        && let Some(data) = memory.and_then(|address| image.constant(address, size))
-                    {
-                        let mut bytes = [0; 8];
-                        bytes[..size].copy_from_slice(data);
-                        values[index] = Some(Value {
-                            number: u64::from_le_bytes(bytes),
-                            pointer: false,
-                        });
-                    }
+                    _ => {}
                 }
-                if !store
-                    && matches!(
-                        destination.reg,
-                        Reg::B(_)
-                            | Reg::H(_)
-                            | Reg::S(_)
-                            | Reg::D(_)
-                            | Reg::Q(_)
-                            | Reg::V(_)
-                            | Reg::Scalar(_)
-                    )
+            } else if load {
+                let size = match mnemonic {
+                    Mnemonic::Ldrb => 1,
+                    Mnemonic::Ldrh => 2,
+                    _ => contents(destination, values, &vectors).1,
+                };
+                if size != 0
+                    && let Some(index) = register(destination.reg)
+                    && let Some(data) = memory.and_then(|address| image.constant(address, size))
                 {
-                    vectors[destination.reg.num() as usize] = [None; 16];
+                    let mut bytes = [0; 8];
+                    bytes[..size].copy_from_slice(data);
+                    values[index] = Some(Value {
+                        number: u64::from_le_bytes(bytes),
+                        pointer: false,
+                    });
                 }
             }
-            if let Some((index, value)) = updated {
-                vectors[index] = value;
+            if !store
+                && matches!(
+                    destination.reg,
+                    Reg::B(_)
+                        | Reg::H(_)
+                        | Reg::S(_)
+                        | Reg::D(_)
+                        | Reg::Q(_)
+                        | Reg::V(_)
+                        | Reg::Scalar(_)
+                )
+            {
+                vectors[destination.reg.num() as usize] = [None; 16];
             }
-            if store && let Some(mut address) = memory {
-                for operand in &operands {
-                    let Operand::Reg(source) = operand else {
-                        break;
-                    };
-                    let mut data = contents(source, values, &vectors);
-                    match mnemonic {
-                        Mnemonic::Strb | Mnemonic::Sturb => data.resize(1, None),
-                        Mnemonic::Strh | Mnemonic::Sturh => data.resize(2, None),
-                        _ => {}
-                    }
-                    constants.store(address, &data);
-                    address += data.len() as u64;
-                }
+        }
+        if let Some((index, value)) = updated {
+            vectors[index] = value;
+        }
+        if store && let Some(mut address) = memory {
+            for operand in operands {
+                let Operand::Reg(source) = operand else {
+                    break;
+                };
+                let (data, size) = contents(source, values, &vectors);
+                let size = match mnemonic {
+                    Mnemonic::Strb | Mnemonic::Sturb => 1,
+                    Mnemonic::Strh | Mnemonic::Sturh => 2,
+                    _ => size,
+                };
+                constants.store(address, &data[..size]);
+                address += size as u64;
             }
-            if memory.is_some() && !load && !store {
-                constants.clear();
-            }
-            if instruction.branch().kind != BranchKind::None {
-                vectors.fill([None; 16]);
-                constants.flush();
-            }
-        },
-    )?;
+        }
+        if memory.is_some() && !load && !store {
+            constants.clear();
+        }
+        if branch != BranchKind::None {
+            vectors.fill([None; 16]);
+            constants.flush();
+        }
+    })?;
     Ok(constants.finish())
 }

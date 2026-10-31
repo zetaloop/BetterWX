@@ -37,6 +37,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    emitted: bool,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -53,31 +54,19 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        emitted: false,
+    })
 }
 
-impl Analysis for Scan {
-    fn visit(
-        &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
-        image: &Image<'_>,
-        references: &References,
-        progress: &Progress,
-    ) -> Result<Vec<Mode>> {
-        let mut comparisons = BTreeMap::new();
+impl Scan {
+    fn roots(&self, references: &References) -> Result<BTreeMap<&str, Range<u64>>> {
         let source = self
             .symbols
             .contains_key(SOURCE)
             .then(|| functions(SOURCE, &self.symbols, references));
+        let mut roots = BTreeMap::new();
         for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
             let found: Vec<_> = functions(name, &self.symbols, references)
                 .into_values()
@@ -87,10 +76,36 @@ impl Analysis for Scan {
                         .is_none_or(|source| source.contains_key(&function.start))
                 })
                 .collect();
-            let [function] = &found[..] else {
-                return Err(format!("无法唯一定位{name}").into());
-            };
-            let mut targets: BTreeSet<_> = image.calls(function)?.into_iter().collect();
+            match found.as_slice() {
+                [function] => {
+                    roots.insert(name.as_str(), function.clone());
+                }
+                [] => {}
+                _ => return Err(format!("无法唯一定位{name}").into()),
+            }
+        }
+        Ok(roots)
+    }
+}
+
+impl Analysis for Scan {
+    fn visit(
+        &mut self,
+        image: &Image<'_>,
+        _function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
+    ) -> Result<Vec<Edit>> {
+        if self.emitted {
+            return Ok(Vec::new());
+        }
+        let roots = self.roots(references)?;
+        if roots.len() != FUNCTIONS.len() {
+            return Ok(Vec::new());
+        }
+        let mut comparisons = BTreeMap::new();
+        for (name, function) in roots {
+            let mut targets: BTreeSet<_> = image.calls(&function)?.into_iter().collect();
             targets.insert(function.start);
             let mut candidates = BTreeMap::new();
             for target in targets {
@@ -121,7 +136,26 @@ impl Analysis for Scan {
             edits.push(edit);
         }
         step.finish(format!("{} 处时间间隔判断；301 秒 → 0 秒", edits.len()));
-        Ok(vec![Mode::enabled(edits)])
+        self.emitted = true;
+        Ok(edits)
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _image: &Image<'_>,
+        references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        let roots = self.roots(references)?;
+        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
+            if !roots.contains_key(name.as_str()) {
+                return Err(format!("无法唯一定位{name}").into());
+            }
+        }
+        if !self.emitted {
+            return Err("找不到完整的时间显示流程".into());
+        }
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }
 

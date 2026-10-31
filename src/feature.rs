@@ -343,11 +343,20 @@ pub fn prepare(
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let references =
                 match image.references(&name, labels, progress, |references, function, changed| {
-                    let listeners: BTreeSet<_> = changed
+                    let mut listeners: BTreeSet<_> = changed
                         .iter()
-                        .flat_map(|address| &listeners[address])
+                        .flat_map(|address| listeners.get(address).into_iter().flatten())
                         .copied()
                         .collect();
+                    for (index, (_, symbols, _, _)) in found.iter().enumerate() {
+                        if symbols.keys().any(|name| {
+                            references.symbols.get(name).is_some_and(|addresses| {
+                                addresses.iter().any(|address| changed.contains(address))
+                            })
+                        }) {
+                            listeners.insert(index);
+                        }
+                    }
                     for listener in listeners {
                         progress.check()?;
                         let (index, _, analysis, common) = &mut found[listener];

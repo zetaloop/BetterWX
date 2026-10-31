@@ -1,5 +1,5 @@
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, hash_map::Entry},
     ffi::CStr,
     num::NonZero,
@@ -16,9 +16,15 @@ use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64, Section};
 use object::read::pe::Import;
 use object::read::{ExportTarget, NameOrOrdinal, Object, ObjectSection, ObjectSegment};
 use object::{Architecture, FileKind, SectionKind, macho, pe};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{Result, data::Data, feature::Edit, progress::Progress, xlog::Records};
+use crate::{
+    Result,
+    data::Data,
+    feature::Edit,
+    progress::Progress,
+    xlog::{self, Records},
+};
 
 mod arm64;
 mod constants;
@@ -87,6 +93,7 @@ fn format(instructions: impl IntoIterator<Item = Instruction>) -> String {
 }
 
 pub struct References {
+    pub symbols: Symbols,
     functions: Arc<[Range<u64>]>,
     targets: FxHashMap<u64, Callers>,
     entries: Vec<Reference>,
@@ -147,6 +154,7 @@ pub fn functions(
 ) -> BTreeMap<u64, Range<u64>> {
     symbols[name]
         .iter()
+        .chain(references.symbols.get(name).into_iter().flatten())
         .filter_map(|address| references.get(*address))
         .flatten()
         .map(|function| (function.start, function.clone()))
@@ -158,9 +166,10 @@ pub struct Image<'a> {
     range: Range<usize>,
     base: u64,
     end: u64,
+    readonly: Vec<(u64, &'a [u8])>,
     functions: OnceCell<std::result::Result<Arc<[Range<u64>]>, String>>,
     pub logs: OnceCell<std::result::Result<Records, String>>,
-    literals: OnceCell<std::result::Result<constants::Literals, String>>,
+    queries: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> Image<'a> {
@@ -218,14 +227,29 @@ impl<'a> Image<'a> {
                     }
                     _ => return Err("需要 64 位 PE 或 Mach-O 文件".into()),
                 };
+                let mut readonly = file
+                    .sections()
+                    .filter(|section| {
+                        matches!(
+                            section.kind(),
+                            SectionKind::ReadOnlyData
+                                | SectionKind::ReadOnlyString
+                                | SectionKind::Text
+                        )
+                    })
+                    .map(|section| Ok((section.address(), section.data()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                readonly.retain(|(_, bytes)| !bytes.is_empty());
+                readonly.sort_by_key(|(address, _)| *address);
                 Ok(Self {
                     file,
                     range,
                     base,
                     end,
+                    readonly,
                     functions: OnceCell::new(),
                     logs: OnceCell::new(),
-                    literals: OnceCell::new(),
+                    queries: RefCell::default(),
                 })
             })
             .collect()
@@ -403,65 +427,19 @@ impl<'a> Image<'a> {
     }
 
     fn constant(&self, address: u64, size: usize) -> Option<&'a [u8]> {
-        for section in self.file.sections() {
-            if !matches!(
-                section.kind(),
-                SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::Text
-            ) {
-                continue;
-            }
-            let Some(offset) = address
-                .checked_sub(section.address())
-                .and_then(|offset| usize::try_from(offset).ok())
-            else {
-                continue;
-            };
-            if let Some(end) = offset.checked_add(size)
-                && let Some(bytes) = section.data().ok()?.get(offset..end)
-            {
-                return Some(bytes);
-            }
-        }
-        None
+        let index = self
+            .readonly
+            .partition_point(|(base, _)| *base <= address)
+            .checked_sub(1)?;
+        let (base, data) = self.readonly.get(index)?;
+        let offset = usize::try_from(address - base).ok()?;
+        data.get(offset..offset.checked_add(size)?)
     }
 
-    pub fn literals(&self, progress: &Progress) -> Result<&constants::Literals> {
-        self.literals
-            .get_or_init(|| {
-                let collect = || -> Result<constants::Literals> {
-                    let functions = self.functions()?;
-                    let step = progress.start("分析常量", functions.len() as u64, "函数");
-                    let mut literals = constants::Literals::new();
-                    for (index, function) in functions.iter().enumerate() {
-                        progress.check()?;
-                        let found = match self.architecture() {
-                            Architecture::X86_64 => x64::literals(self, function)?,
-                            Architecture::Aarch64 => arm64::literals(self, function)?,
-                            _ => return Err("无法分析该架构的常量".into()),
-                        };
-                        for (value, addresses) in found {
-                            literals.entry(value).or_default().extend(addresses);
-                        }
-                        step.set(index as u64 + 1);
-                        if step.sample() {
-                            step.detail(format!(
-                                "RVA 0x{:08X}；{} 字符串",
-                                function.start - self.base(),
-                                literals.len()
-                            ));
-                        }
-                    }
-                    for addresses in literals.values_mut() {
-                        addresses.sort_unstable();
-                        addresses.dedup();
-                    }
-                    step.finish(format!("{} 字符串", literals.len()));
-                    Ok(literals)
-                };
-                collect().map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| error.clone().into())
+    pub fn query(&self, names: &[&str]) {
+        self.queries
+            .borrow_mut()
+            .extend(names.iter().map(|name| (*name).to_owned()));
     }
 
     pub fn offset(&self, address: u64) -> Result<usize> {
@@ -805,7 +783,7 @@ impl<'a> Image<'a> {
     pub fn references(
         &self,
         name: &str,
-        labels: BTreeMap<u64, String>,
+        mut labels: FxHashMap<u64, String>,
         progress: &Progress,
         mut visit: impl FnMut(&References, &Range<u64>, &BTreeSet<u64>) -> Result<()>,
     ) -> Result<References> {
@@ -819,26 +797,37 @@ impl<'a> Image<'a> {
             }
         }
         let mut references = References {
+            symbols: Symbols::new(),
             functions: self.functions()?,
             targets: FxHashMap::default(),
             entries: Vec::new(),
         };
+        let queries = self.queries.borrow().clone();
+        let recover = !queries.is_empty();
+        let mut seen = FxHashSet::default();
+        let mut sections = self.sections()?;
+        sections.retain(|(_, bytes)| !bytes.is_empty());
+        sections.sort_by_key(|(address, _)| *address);
         let step = progress.start("分析代码引用", references.functions.len() as u64, "函数");
         step.detail(name);
         let mut factory = InstructionInfoFactory::new();
         for index in 0..references.functions.len() {
             let function = references.functions[index].clone();
             progress.check()?;
-            let bytes = self.data(function.start, (function.end - function.start) as usize)?;
             let mut changed = BTreeSet::new();
-            let mut record = |address, length, target| -> Result<()> {
+            let mut resolved = Symbols::new();
+            let mut record = |address, length, target, data| -> Result<()> {
                 references.insert(target, index);
+                if recover && data && seen.insert(target) {
+                    for (name, addresses) in xlog::resolve(&queries, &sections, target) {
+                        resolved.entry(name).or_default().extend(addresses);
+                    }
+                }
                 let symbol = labels.get(&target);
                 if symbol.is_some() {
                     changed.insert(target);
                 }
-                let sampled = step.sample();
-                if sampled || symbol.is_some() {
+                if step.sample() || symbol.is_some() {
                     let bytes = self.data(address, length)?;
                     let label = exports.get(&function.start).or(symbol);
                     let mut detail = name.to_owned();
@@ -866,19 +855,59 @@ impl<'a> Image<'a> {
                 }
                 Ok(())
             };
-            match self.architecture() {
+            let found = match self.architecture() {
+                Architecture::X86_64 if recover => {
+                    x64::analyze(self, &function, &queries, &mut factory, &mut record)?
+                }
                 Architecture::X86_64 => {
+                    let bytes =
+                        self.data(function.start, (function.end - function.start) as usize)?;
                     x64::references(bytes, function.start, &mut factory, &mut record)?;
+                    constants::Literals::new()
+                }
+                Architecture::Aarch64 if recover => {
+                    arm64::analyze(self, &function, &queries, |address, target, data| {
+                        record(address, 4, target, data)
+                    })?
                 }
                 Architecture::Aarch64 => {
-                    arm64::references(bytes, function.start, |address, target| {
-                        record(address, 4, target)
+                    let bytes =
+                        self.data(function.start, (function.end - function.start) as usize)?;
+                    arm64::references(bytes, function.start, |address, target, data| {
+                        record(address, 4, target, data)
                     })?;
+                    constants::Literals::new()
                 }
                 _ => return Err("无法分析该架构的代码引用".into()),
+            };
+            for (value, addresses) in found {
+                let name = String::from_utf8(value)?;
+                resolved.entry(name).or_default().extend(addresses);
+            }
+            let mut pending = BTreeMap::new();
+            if !changed.is_empty() {
+                pending.insert(function.start, (function.clone(), changed));
+            }
+            for (name, addresses) in resolved {
+                for address in addresses {
+                    let values = references.symbols.entry(name.clone()).or_default();
+                    if values.contains(&address) {
+                        continue;
+                    }
+                    values.push(address);
+                    labels.entry(address).or_insert_with(|| name.clone());
+                    for caller in references.get(address).into_iter().flatten() {
+                        pending
+                            .entry(caller.start)
+                            .or_insert_with(|| (caller.clone(), BTreeSet::new()))
+                            .1
+                            .insert(address);
+                    }
+                }
             }
             step.set(index as u64 + 1);
-            if !changed.is_empty() {
+            for (function, changed) in pending.into_values() {
+                progress.check()?;
                 visit(&references, &function, &changed)?;
             }
         }
