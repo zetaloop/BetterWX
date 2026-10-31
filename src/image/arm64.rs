@@ -1,5 +1,6 @@
 use exarmo_aarch64::{
-    BranchKind, Instruction, Mnemonic, Operand, Reg, Shift_Lsl0_Lsl12, Writeback, operands::Offset,
+    BranchKind, Instruction, Mnemonic, ModifierKind, Operand, Reg, Shift_Lsl0_Lsl12, Writeback,
+    XRegZr, operands::Offset,
 };
 
 use crate::Result;
@@ -31,6 +32,23 @@ fn register(register: Reg) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Value {
+    number: u64,
+    pointer: bool,
+}
+
+fn constant(register: XRegZr, values: &[Option<Value>; 32]) -> Option<Value> {
+    if register.is_zr() {
+        Some(Value {
+            number: 0,
+            pointer: false,
+        })
+    } else {
+        values[register.num() as usize]
+    }
+}
+
 pub fn references(
     bytes: &[u8],
     address: u64,
@@ -53,20 +71,90 @@ pub fn references(
         }
         let value = match instruction {
             Instruction::AdrOnlyPcreladdr { Xd, .. }
-            | Instruction::AdrpOnlyPcreladdr { Xd, .. } => label
-                .filter(|_| !Xd.is_zr())
-                .map(|target| (Xd.num() as usize, target)),
+            | Instruction::AdrpOnlyPcreladdr { Xd, .. } => {
+                label.filter(|_| !Xd.is_zr()).map(|target| {
+                    (
+                        Xd.num() as usize,
+                        Value {
+                            number: target,
+                            pointer: true,
+                        },
+                    )
+                })
+            }
             Instruction::Add64AddsubImm { Xd, Xn, imm, shift } => {
-                values[Xn.num() as usize].map(|base: u64| {
+                values[Xn.num() as usize].map(|base: Value| {
                     let shift = match shift {
                         Shift_Lsl0_Lsl12::Lsl0 => 0,
                         Shift_Lsl0_Lsl12::Lsl12 => 12,
                     };
                     (
                         Xd.num() as usize,
-                        base.wrapping_add(u64::from(imm) << shift),
+                        Value {
+                            number: base.number.wrapping_add(u64::from(imm) << shift),
+                            ..base
+                        },
                     )
                 })
+            }
+            Instruction::Add64AddsubShift {
+                Xd,
+                Xn,
+                Xm,
+                amount: 0,
+                ..
+            } if !Xd.is_zr() => {
+                constant(Xn, &values)
+                    .zip(constant(Xm, &values))
+                    .map(|(left, right)| {
+                        (
+                            Xd.num() as usize,
+                            Value {
+                                number: left.number.wrapping_add(right.number),
+                                pointer: left.pointer || right.pointer,
+                            },
+                        )
+                    })
+            }
+            Instruction::And64LogImm { Xd, Xn, imm } => constant(Xn, &values).map(|value| {
+                (
+                    Xd.num() as usize,
+                    Value {
+                        number: value.number & imm,
+                        ..value
+                    },
+                )
+            }),
+            Instruction::MovMovz64Movewide { Xd, imm }
+            | Instruction::MovMovn64Movewide { Xd, imm }
+                if !Xd.is_zr() =>
+            {
+                Some((
+                    Xd.num() as usize,
+                    Value {
+                        number: imm,
+                        pointer: false,
+                    },
+                ))
+            }
+            Instruction::MovOrr64LogImm { Xd, imm } => Some((
+                Xd.num() as usize,
+                Value {
+                    number: imm,
+                    pointer: false,
+                },
+            )),
+            Instruction::MovMovz32Movewide { Wd, imm }
+            | Instruction::MovMovn32Movewide { Wd, imm }
+                if !Wd.is_zr() =>
+            {
+                Some((
+                    Wd.num() as usize,
+                    Value {
+                        number: u64::from(imm),
+                        pointer: false,
+                    },
+                ))
             }
             Instruction::MovAdd64AddsubImm { Xd, Xn } => {
                 values[Xn.num() as usize].map(|value| (Xd.num() as usize, value))
@@ -90,10 +178,23 @@ pub fn references(
                             mul_vl: false,
                         },
                     ) => Some(value),
+                    (
+                        _,
+                        Offset::Reg {
+                            reg: Reg::X(register),
+                            modifier,
+                        },
+                    ) if modifier.is_none_or(|modifier| modifier.kind == ModifierKind::Lsl) => {
+                        constant(register, &values).map(|value| {
+                            value.number.wrapping_shl(
+                                modifier.and_then(|modifier| modifier.amount).unwrap_or(0),
+                            ) as i64
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(offset) = offset {
-                    record(address, base.wrapping_add_signed(offset))?;
+                    record(address, base.number.wrapping_add_signed(offset))?;
                 }
                 if memory.writeback != Writeback::None {
                     values[index] = None;
@@ -136,10 +237,10 @@ pub fn references(
                 values[index] = None;
             }
         }
-        if let Some((index, target)) = value {
-            values[index] = Some(target);
-            if label != Some(target) {
-                record(address, target)?;
+        if let Some((index, value)) = value {
+            values[index] = Some(value);
+            if value.pointer && label != Some(value.number) {
+                record(address, value.number)?;
             }
         }
         if matches!(

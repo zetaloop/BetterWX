@@ -4,11 +4,12 @@ use std::{
 };
 
 use iced_x86::{Code, Encoder, Mnemonic, OpKind};
+use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, assembly, calls, functions},
+    image::{Image, References, Symbols, functions},
     progress::Progress,
     xlog,
 };
@@ -37,7 +38,15 @@ struct Scan {
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    xlog::find(image, FUNCTIONS, progress)
+    if image.format() == BinaryFormat::MachO {
+        let names: Vec<_> = FUNCTIONS
+            .iter()
+            .map(|name| name.rsplit("::").next().expect("function name"))
+            .collect();
+        xlog::literals(image, &names, progress)
+    } else {
+        xlog::find(image, FUNCTIONS, progress)
+    }
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
@@ -62,15 +71,14 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let mut comparisons = BTreeMap::new();
-        for &name in FUNCTIONS {
+        for name in self.symbols.keys() {
             let found: Vec<_> = functions(name, &self.symbols, references)
                 .into_values()
                 .collect();
             let [function] = &found[..] else {
                 return Err(format!("无法唯一定位{name}").into());
             };
-            let body = image.instructions(function)?;
-            let mut targets: BTreeSet<_> = calls(&body).map(|(_, target)| target).collect();
+            let mut targets: BTreeSet<_> = image.calls(function)?.into_iter().collect();
             targets.insert(function.start);
             let mut candidates = BTreeMap::new();
             for target in targets {
@@ -78,51 +86,139 @@ impl Analysis for Scan {
                 let Some(function) = image.function(target)? else {
                     continue;
                 };
-                let body = image.instructions(&function)?;
-                for window in body.windows(3) {
-                    let comparison = window[1];
-                    if window[0].mnemonic() == Mnemonic::Cmova
-                        && comparison.code() == Code::Cmp_rm32_imm32
-                        && comparison.op0_kind() == OpKind::Register
-                        && comparison.immediate32() == 301
-                        && window[0].op0_register().full_register()
-                            == comparison.op0_register().full_register()
-                        && matches!(window[2].mnemonic(), Mnemonic::Setae | Mnemonic::Jb)
-                    {
-                        candidates.insert(comparison.ip(), comparison);
-                    }
-                }
+                candidates.extend(match image.architecture() {
+                    Architecture::X86_64 => x64(image, &function)?,
+                    Architecture::Aarch64 => arm64(image, &function)?,
+                    _ => return Err("无法分析该架构的时间间隔判断".into()),
+                });
             }
-            let found: Vec<_> = candidates.into_values().collect();
-            let [comparison] = found[..] else {
+            if candidates.len() != 1 {
                 return Err(format!("无法唯一定位{name}的时间间隔判断").into());
-            };
-            comparisons.insert(comparison.ip(), comparison);
+            }
+            comparisons.extend(candidates);
         }
         let step = progress.activity("准备时间显示");
         let mut edits = Vec::new();
-        for original in comparisons.into_values() {
-            let mut comparison = original;
-            comparison.set_immediate32(0);
-            let mut encoder = Encoder::new(64);
-            encoder.encode(&comparison, original.ip())?;
-            let bytes = encoder.take_buffer();
-            if bytes.len() != original.len() {
-                return Err("无法原位替换时间间隔判断".into());
-            }
-            let offset = image.offset(original.ip())?;
+        for (address, edit) in comparisons {
             step.record(format!(
                 "RVA 0x{:08X}；{} → {}",
-                original.ip() - image.base(),
-                assembly(image.data(original.ip(), original.len())?, original.ip()),
-                assembly(&bytes, original.ip()),
+                address - image.base(),
+                image.assembly(image.data(address, edit.bytes.len())?, address),
+                image.assembly(&edit.bytes, address),
             ));
-            edits.push(Edit {
-                range: offset..offset + bytes.len(),
-                bytes,
-            });
+            edits.push(edit);
         }
         step.finish(format!("{} 处时间间隔判断；301 秒 → 0 秒", edits.len()));
         Ok(vec![Mode::enabled(edits)])
     }
+}
+
+fn x64(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64, Edit>> {
+    let mut found = BTreeMap::new();
+    let body = image.instructions(function)?;
+    for window in body.windows(3) {
+        let original = window[1];
+        if window[0].mnemonic() != Mnemonic::Cmova
+            || !matches!(original.code(), Code::Cmp_rm32_imm32 | Code::Cmp_rm64_imm32)
+            || original.op0_kind() != OpKind::Register
+            || original.immediate32() != 301
+            || window[0].op0_register().full_register() != original.op0_register().full_register()
+            || !matches!(window[2].mnemonic(), Mnemonic::Setae | Mnemonic::Jb)
+        {
+            continue;
+        }
+        let mut comparison = original;
+        comparison.set_immediate32(0);
+        let mut encoder = Encoder::new(64);
+        encoder.encode(&comparison, original.ip())?;
+        let bytes = encoder.take_buffer();
+        if bytes.len() != original.len() {
+            return Err("无法原位替换时间间隔判断".into());
+        }
+        let offset = image.offset(original.ip())?;
+        found.insert(
+            original.ip(),
+            Edit {
+                range: offset..offset + bytes.len(),
+                bytes,
+            },
+        );
+    }
+    Ok(found)
+}
+
+fn arm64(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64, Edit>> {
+    use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
+    use exarmo_aarch64::{Cond, Instruction, Operand, Shift_Lsl0_Lsl12};
+
+    let bytes = image.data(function.start, (function.end - function.start) as usize)?;
+    let body: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok())
+        .collect();
+    let mut found = BTreeMap::new();
+    for (index, window) in body.windows(3).enumerate() {
+        let [
+            Some(Instruction::Csel64Condsel { Xd, .. }),
+            Some(Instruction::CmpSubs64sAddsubImm {
+                Xn,
+                imm,
+                shift: Shift_Lsl0_Lsl12::Lsl0,
+            }),
+            Some(result),
+        ] = window
+        else {
+            continue;
+        };
+        if Xd.num() != Xn.num() {
+            continue;
+        }
+        let operands = result.operands();
+        let Some(condition) = operands.iter().find_map(|operand| match operand {
+            Operand::Cond(condition) => Some(*condition),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let shows = matches!((*imm, condition), (301, Cond::Cs) | (300, Cond::Hi));
+        let hides = matches!((*imm, condition), (301, Cond::Cc) | (300, Cond::Ls));
+        let address = function.start + (index as u64 + 2) * 4;
+        let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
+        match result {
+            #[allow(clippy::useless_conversion)]
+            Instruction::CsetCsinc32Condsel { Wd, .. } if shows => {
+                dynasm!(code; .arch aarch64; mov W(Wd.num()), 1);
+            }
+            #[allow(clippy::useless_conversion)]
+            Instruction::CsetCsinc64Condsel { Xd, .. } if shows => {
+                dynasm!(code; .arch aarch64; mov X(Xd.num()), 1);
+            }
+            Instruction::BOnlyCondbranch { .. } if hides => {
+                dynasm!(code; .arch aarch64; nop);
+            }
+            Instruction::BOnlyCondbranch { .. } if shows => {
+                let target = operands
+                    .iter()
+                    .find_map(|operand| match operand {
+                        Operand::Label { offset, pc } => Some(pc.target(address, *offset, 64)),
+                        _ => None,
+                    })
+                    .ok_or("找不到条件跳转目标")?;
+                dynasm!(code; .arch aarch64; b extern target as usize);
+            }
+            _ => continue,
+        }
+        let bytes = code.finalize()?;
+        let offset = image.offset(address)?;
+        found.insert(
+            address,
+            Edit {
+                range: offset..offset + bytes.len(),
+                bytes,
+            },
+        );
+    }
+    Ok(found)
 }

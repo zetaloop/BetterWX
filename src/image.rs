@@ -9,7 +9,7 @@ use std::{
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FastFormatter, Instruction,
-    InstructionBlock, Mnemonic, OpKind, Register, code_asm::CodeAssembler,
+    InstructionBlock, InstructionInfoFactory, Mnemonic, OpKind, Register, code_asm::CodeAssembler,
 };
 use object::endian::LittleEndian as LE;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64, Section};
@@ -21,6 +21,7 @@ use rustc_hash::FxHashMap;
 use crate::{Result, data::Data, feature::Edit, progress::Progress, xlog::Records};
 
 mod arm64;
+mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
 
@@ -229,6 +230,47 @@ impl<'a> Image<'a> {
 
     pub fn architecture(&self) -> Architecture {
         self.file.architecture()
+    }
+
+    pub fn format(&self) -> object::BinaryFormat {
+        self.file.format()
+    }
+
+    pub fn calls(&self, function: &Range<u64>) -> Result<Vec<u64>> {
+        match self.architecture() {
+            Architecture::X86_64 => Ok(calls(&self.instructions(function)?)
+                .map(|(_, target)| target)
+                .collect()),
+            Architecture::Aarch64 => {
+                use exarmo_aarch64::{BranchKind, Operand};
+
+                let bytes = self.data(function.start, (function.end - function.start) as usize)?;
+                Ok(bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, bytes)| {
+                        let instruction =
+                            exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok()?;
+                        if instruction.branch().kind != BranchKind::DirectCall {
+                            return None;
+                        }
+                        let address = function.start + index as u64 * 4;
+                        instruction
+                            .operands()
+                            .iter()
+                            .find_map(|operand| match operand {
+                                Operand::Label { offset, pc } => {
+                                    Some(pc.target(address, *offset, 64))
+                                }
+                                _ => None,
+                            })
+                    })
+                    .collect())
+            }
+            _ => Err("无法分析该架构的调用".into()),
+        }
     }
 
     pub fn contains(&self, offset: usize) -> bool {
@@ -718,6 +760,7 @@ impl<'a> Image<'a> {
         };
         let step = progress.start("分析代码引用", references.functions.len() as u64, "函数");
         step.detail(name);
+        let mut factory = InstructionInfoFactory::new();
         for index in 0..references.functions.len() {
             let function = references.functions[index].clone();
             progress.check()?;
@@ -760,20 +803,7 @@ impl<'a> Image<'a> {
             };
             match self.architecture() {
                 Architecture::X86_64 => {
-                    let mut decoder =
-                        Decoder::with_ip(64, bytes, function.start, DecoderOptions::NONE);
-                    let mut instruction = Instruction::default();
-                    while decoder.can_decode() {
-                        decoder.decode_out(&mut instruction);
-                        let target = if instruction.is_ip_rel_memory_operand() {
-                            instruction.ip_rel_memory_address()
-                        } else if instruction.op0_kind() == OpKind::NearBranch64 {
-                            instruction.near_branch_target()
-                        } else {
-                            continue;
-                        };
-                        record(instruction.ip(), instruction.len(), target)?;
-                    }
+                    x64::references(bytes, function.start, &mut factory, &mut record)?;
                 }
                 Architecture::Aarch64 => {
                     arm64::references(bytes, function.start, |address, target| {

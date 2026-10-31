@@ -8,6 +8,64 @@ use crate::{
 
 pub type Records = BTreeMap<usize, BTreeMap<Vec<u8>, Vec<u64>>>;
 
+pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
+    if names.is_empty() || names.iter().any(|name| name.is_empty()) {
+        return Err("缺少日志符号名称".into());
+    }
+    let mut found = image.find_many(names.iter().map(|name| (*name, name.as_bytes())), progress)?;
+    let sections = image.sections()?;
+    let total = sections.iter().map(|(_, data)| data.len() as u64).sum();
+    let step = progress.start("恢复日志符号", total, "字节");
+    let overlap = 16
+        + names
+            .iter()
+            .map(|name| name.len())
+            .max()
+            .unwrap_or_default();
+    let mut completed = 0;
+    for (address, data) in sections {
+        for start in (0..data.len()).step_by(1024 * 1024) {
+            progress.check()?;
+            let end = (start + 1024 * 1024).min(data.len());
+            let limit = end.saturating_add(overlap).min(data.len());
+            for (name, addresses) in &mut found {
+                let bytes = name.as_bytes();
+                for (offset, record) in data[start..limit]
+                    .windows(17 + bytes.len())
+                    .take(end - start)
+                    .enumerate()
+                {
+                    let delta = record[16].wrapping_sub(record[0] ^ bytes[0]);
+                    if bytes
+                        .iter()
+                        .copied()
+                        .chain([0])
+                        .enumerate()
+                        .all(|(index, byte)| {
+                            record[16 + index].wrapping_sub(delta) ^ record[index % 16] == byte
+                        })
+                    {
+                        let base = address + (start + offset) as u64;
+                        addresses.extend([base, base + 16]);
+                    }
+                }
+            }
+            step.set(completed + end as u64);
+        }
+        completed += data.len() as u64;
+    }
+    for (name, addresses) in &mut found {
+        addresses.sort_unstable();
+        addresses.dedup();
+        if addresses.is_empty() {
+            return Err(format!("找不到日志符号：{name}").into());
+        }
+        step.record(format!("{name}：{} 处匹配", addresses.len()));
+    }
+    step.finish(format!("{} 符号", found.len()));
+    Ok(found)
+}
+
 fn decode(data: &[u8]) -> Option<Vec<u8>> {
     data.as_chunks::<2>()
         .0
