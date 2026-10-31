@@ -17,11 +17,14 @@ impl<'a> Constants<'a> {
         }
     }
 
-    pub fn store(&mut self, address: u64, bytes: &[Option<u8>]) {
-        for (index, byte) in bytes.iter().enumerate() {
+    pub fn store(&mut self, address: u64, bytes: impl IntoIterator<Item = Option<u8>>) {
+        if self.queries.is_empty() {
+            return;
+        }
+        for (index, byte) in bytes.into_iter().enumerate() {
             let address = address + index as u64;
             if let Some(byte) = byte {
-                self.bytes.insert(address, *byte);
+                self.bytes.insert(address, byte);
             } else {
                 self.bytes.remove(&address);
             }
@@ -30,6 +33,19 @@ impl<'a> Constants<'a> {
 
     pub fn clear(&mut self) {
         self.bytes.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn invalidate(&mut self, address: u64, size: usize) {
+        if size == 0 {
+            self.clear();
+        } else {
+            self.bytes
+                .retain(|position, _| position.wrapping_sub(address) >= size as u64);
+        }
     }
 
     pub fn flush(&mut self) {

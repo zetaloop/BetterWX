@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, hash_map::Entry},
     ffi::CStr,
@@ -93,7 +94,8 @@ fn format(instructions: impl IntoIterator<Item = Instruction>) -> String {
 }
 
 pub struct References {
-    pub symbols: Symbols,
+    names: FxHashMap<u64, Vec<String>>,
+    named: BTreeMap<String, BTreeMap<u64, Range<u64>>>,
     functions: Arc<[Range<u64>]>,
     targets: FxHashMap<u64, Callers>,
     entries: Vec<Reference>,
@@ -121,14 +123,26 @@ impl References {
         })
     }
 
-    fn insert(&mut self, address: u64, function: usize) {
+    fn bind(&mut self, name: &str, address: u64) -> Vec<Range<u64>> {
+        let names = self.names.entry(address).or_default();
+        if names.iter().any(|value| value == name) {
+            return Vec::new();
+        }
+        names.push(name.to_owned());
+        let mut callers: Vec<_> = self.get(address).into_iter().flatten().cloned().collect();
+        let found = self.named.entry(name.to_owned()).or_default();
+        callers.retain(|function| found.insert(function.start, function.clone()).is_none());
+        callers
+    }
+
+    fn insert(&mut self, address: u64, function: usize, changed: &mut BTreeSet<String>) -> bool {
         let index = u32::try_from(self.entries.len()).expect("reference index overflow");
         let function = u32::try_from(function).expect("function index overflow");
         match self.targets.entry(address) {
             Entry::Occupied(mut entry) => {
                 let callers = entry.get_mut();
                 if self.entries[callers.last as usize].function == function {
-                    return;
+                    return false;
                 }
                 self.entries[callers.last as usize].next = NonZero::new(index + 1);
                 callers.last = index;
@@ -144,21 +158,40 @@ impl References {
             function,
             next: None,
         });
+        let function = &self.functions[function as usize];
+        let mut discovered = false;
+        for name in self.names.get(&address).into_iter().flatten() {
+            if self
+                .named
+                .get_mut(name)
+                .expect("registered symbol")
+                .insert(function.start, function.clone())
+                .is_none()
+            {
+                changed.insert(name.clone());
+                discovered = true;
+            }
+        }
+        discovered
     }
 }
 
-pub fn functions(
+pub fn functions<'a>(
     name: &str,
     symbols: &Symbols,
-    references: &References,
-) -> BTreeMap<u64, Range<u64>> {
-    symbols[name]
-        .iter()
-        .chain(references.symbols.get(name).into_iter().flatten())
-        .filter_map(|address| references.get(*address))
-        .flatten()
-        .map(|function| (function.start, function.clone()))
-        .collect()
+    references: &'a References,
+) -> Cow<'a, BTreeMap<u64, Range<u64>>> {
+    if let Some(found) = references.named.get(name) {
+        return Cow::Borrowed(found);
+    }
+    Cow::Owned(
+        symbols[name]
+            .iter()
+            .filter_map(|address| references.get(*address))
+            .flatten()
+            .map(|function| (function.start, function.clone()))
+            .collect(),
+    )
 }
 
 pub struct Image<'a> {
@@ -783,9 +816,9 @@ impl<'a> Image<'a> {
     pub fn references(
         &self,
         name: &str,
-        mut labels: FxHashMap<u64, String>,
+        symbols: Symbols,
         progress: &Progress,
-        mut visit: impl FnMut(&References, &Range<u64>, &BTreeSet<u64>) -> Result<()>,
+        mut visit: impl FnMut(&References, &Range<u64>, &BTreeSet<String>) -> Result<()>,
     ) -> Result<References> {
         let mut exports = BTreeMap::new();
         for export in self.file.exports()? {
@@ -797,13 +830,19 @@ impl<'a> Image<'a> {
             }
         }
         let mut references = References {
-            symbols: Symbols::new(),
+            names: FxHashMap::default(),
+            named: BTreeMap::new(),
             functions: self.functions()?,
             targets: FxHashMap::default(),
             entries: Vec::new(),
         };
+        for (name, addresses) in symbols {
+            references.named.entry(name.clone()).or_default();
+            for address in addresses {
+                references.bind(&name, address);
+            }
+        }
         let queries = self.queries.borrow().clone();
-        let recover = !queries.is_empty();
         let mut seen = FxHashSet::default();
         let mut sections = self.sections()?;
         sections.retain(|(_, bytes)| !bytes.is_empty());
@@ -817,22 +856,22 @@ impl<'a> Image<'a> {
             let mut changed = BTreeSet::new();
             let mut resolved = Symbols::new();
             let mut record = |address, length, target, data| -> Result<()> {
-                references.insert(target, index);
-                if recover && data && seen.insert(target) {
+                let discovered = references.insert(target, index, &mut changed);
+                if data && !queries.is_empty() && seen.insert(target) {
                     for (name, addresses) in xlog::resolve(&queries, &sections, target) {
                         resolved.entry(name).or_default().extend(addresses);
                     }
                 }
-                let symbol = labels.get(&target);
-                if symbol.is_some() {
-                    changed.insert(target);
-                }
-                if step.sample() || symbol.is_some() {
+                if step.sample() || discovered {
+                    let symbol = references
+                        .names
+                        .get(&target)
+                        .and_then(|names| names.first());
                     let bytes = self.data(address, length)?;
                     let label = exports.get(&function.start).or(symbol);
                     let mut detail = name.to_owned();
                     if let Some(symbol) = label {
-                        detail.push_str(&format!("；{symbol}"));
+                        detail.push_str(&format!("；{}", symbol.trim_end_matches('\0')));
                     }
                     detail.push_str(&format!(
                         "；RVA 0x{:08X}；{} → {}",
@@ -846,7 +885,7 @@ impl<'a> Image<'a> {
                     ));
                     if let Some(symbol) = symbol.or_else(|| exports.get(&target)) {
                         if Some(symbol) != label {
-                            detail.push_str(&format!("；{symbol}"));
+                            detail.push_str(&format!("；{}", symbol.trim_end_matches('\0')));
                         }
                     } else if let Some(value) = self.string(target) {
                         detail.push_str(&format!("；{value:?}"));
@@ -856,27 +895,13 @@ impl<'a> Image<'a> {
                 Ok(())
             };
             let found = match self.architecture() {
-                Architecture::X86_64 if recover => {
+                Architecture::X86_64 => {
                     x64::analyze(self, &function, &queries, &mut factory, &mut record)?
                 }
-                Architecture::X86_64 => {
-                    let bytes =
-                        self.data(function.start, (function.end - function.start) as usize)?;
-                    x64::references(bytes, function.start, &mut factory, &mut record)?;
-                    constants::Literals::new()
-                }
-                Architecture::Aarch64 if recover => {
+                Architecture::Aarch64 => {
                     arm64::analyze(self, &function, &queries, |address, target, data| {
                         record(address, 4, target, data)
                     })?
-                }
-                Architecture::Aarch64 => {
-                    let bytes =
-                        self.data(function.start, (function.end - function.start) as usize)?;
-                    arm64::references(bytes, function.start, |address, target, data| {
-                        record(address, 4, target, data)
-                    })?;
-                    constants::Literals::new()
                 }
                 _ => return Err("无法分析该架构的代码引用".into()),
             };
@@ -890,18 +915,12 @@ impl<'a> Image<'a> {
             }
             for (name, addresses) in resolved {
                 for address in addresses {
-                    let values = references.symbols.entry(name.clone()).or_default();
-                    if values.contains(&address) {
-                        continue;
-                    }
-                    values.push(address);
-                    labels.entry(address).or_insert_with(|| name.clone());
-                    for caller in references.get(address).into_iter().flatten() {
+                    for caller in references.bind(&name, address) {
                         pending
                             .entry(caller.start)
-                            .or_insert_with(|| (caller.clone(), BTreeSet::new()))
+                            .or_insert_with(|| (caller, BTreeSet::new()))
                             .1
-                            .insert(address);
+                            .insert(name.clone());
                     }
                 }
             }

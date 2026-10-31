@@ -54,7 +54,8 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let found = functions(SET, &self.symbols, references)
-            .into_values()
+            .values()
+            .cloned()
             .collect::<Vec<_>>();
         let [function] = &found[..] else {
             return Err("无法唯一定位文件只读设置函数".into());

@@ -88,7 +88,8 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let found: Vec<_> = functions(VIEW, &self.symbols, references)
-            .into_values()
+            .values()
+            .cloned()
             .collect();
         let [view] = &found[..] else {
             return Err("无法唯一定位聊天时间显示函数".into());

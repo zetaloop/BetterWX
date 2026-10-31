@@ -223,7 +223,7 @@ impl Analysis for Scan {
             if matches.len() > 1 {
                 return Err(format!("无法唯一定位{name}").into());
             }
-            if let Some(function) = matches.into_values().next() {
+            if let Some(function) = matches.values().next().cloned() {
                 found.insert(name, function);
             }
         }
@@ -244,7 +244,8 @@ impl Analysis for Scan {
         for &name in FUNCTIONS {
             unique(
                 functions(name, &self.symbols, references)
-                    .into_values()
+                    .values()
+                    .cloned()
                     .collect(),
                 name,
             )?;

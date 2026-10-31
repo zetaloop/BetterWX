@@ -59,7 +59,8 @@ impl Analysis for Scan {
     ) -> Result<Vec<Mode>> {
         let setters = functions(SET, &self.symbols, references);
         let [setter]: [_; 1] = setters
-            .into_values()
+            .values()
+            .cloned()
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| "无法唯一定位系统浏览器设置函数")?;

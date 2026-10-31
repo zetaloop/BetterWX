@@ -325,38 +325,22 @@ pub fn prepare(
             if found.is_empty() {
                 continue;
             }
-            let labels = found
-                .iter()
-                .flat_map(|(_, symbols, _, _)| symbols)
-                .flat_map(|(name, addresses)| {
-                    addresses
-                        .iter()
-                        .map(move |address| (*address, name.trim_end_matches('\0').to_owned()))
-                })
-                .collect();
-            let mut listeners: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            let mut labels = Symbols::new();
+            let mut listeners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             for (index, (_, symbols, _, _)) in found.iter().enumerate() {
-                for address in symbols.values().flatten() {
-                    listeners.entry(*address).or_default().push(index);
+                for (name, addresses) in symbols {
+                    labels.entry(name.clone()).or_default().extend(addresses);
+                    listeners.entry(name.clone()).or_default().push(index);
                 }
             }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let references =
                 match image.references(&name, labels, progress, |references, function, changed| {
-                    let mut listeners: BTreeSet<_> = changed
+                    let listeners: BTreeSet<_> = changed
                         .iter()
-                        .flat_map(|address| listeners.get(address).into_iter().flatten())
+                        .flat_map(|name| listeners.get(name).into_iter().flatten())
                         .copied()
                         .collect();
-                    for (index, (_, symbols, _, _)) in found.iter().enumerate() {
-                        if symbols.keys().any(|name| {
-                            references.symbols.get(name).is_some_and(|addresses| {
-                                addresses.iter().any(|address| changed.contains(address))
-                            })
-                        }) {
-                            listeners.insert(index);
-                        }
-                    }
                     for listener in listeners {
                         progress.check()?;
                         let (index, _, analysis, common) = &mut found[listener];

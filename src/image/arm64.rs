@@ -53,14 +53,6 @@ fn constant(register: XRegZr, values: &[Option<Value>; 32]) -> Option<Value> {
     }
 }
 
-pub fn references(
-    bytes: &[u8],
-    address: u64,
-    record: impl FnMut(u64, u64, bool) -> Result<()>,
-) -> Result<()> {
-    trace(bytes, address, record, |_, _, _| {})
-}
-
 fn trace(
     bytes: &[u8],
     address: u64,
@@ -446,7 +438,7 @@ pub fn analyze(
                     Mnemonic::Strh | Mnemonic::Sturh => 2,
                     _ => size,
                 };
-                constants.store(address, &data[..size]);
+                constants.store(address, data[..size].iter().copied());
                 address += size as u64;
             }
         }

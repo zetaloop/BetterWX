@@ -328,7 +328,7 @@ fn strings(
     matches: impl Fn(&[Instruction]) -> bool,
 ) -> Result<u64> {
     let mut found = Vec::new();
-    for function in functions(name, symbols, references).into_values() {
+    for function in functions(name, symbols, references).values().cloned() {
         if matches(&image.instructions(&function)?) {
             found.push(function.start);
         }
@@ -542,8 +542,8 @@ fn native(
     let summary = unique(summary, "消息摘要生成函数")?;
 
     let mut delegate = Vec::new();
-    for function in functions(CAPTURE, symbols, refs).into_values() {
-        for (table, address) in methods(image, &image.instructions(&function)?, 3)? {
+    for function in functions(CAPTURE, symbols, refs).values() {
+        for (table, address) in methods(image, &image.instructions(function)?, 3)? {
             let instructions = body(image, address)?;
             if instructions.iter().any(|instruction| {
                 instruction.code() == Code::Call_rm64 && instruction.memory_displacement64() == 24
@@ -737,7 +737,7 @@ fn native(
     let destroy_path = unique(destroy_path, "路径析构函数")?;
     let imports = image.imports()?;
     let mut open = Vec::new();
-    for function in functions("RegOpenKeyExW", &imports, refs).into_values() {
+    for function in functions("RegOpenKeyExW", &imports, refs).values().cloned() {
         let instructions = image.instructions(&function)?;
         let imported: BTreeSet<_> = instructions
             .iter()
@@ -759,7 +759,10 @@ fn native(
     }
     let open = unique(open, "注册表打开方法")?;
     let mut read = Vec::new();
-    for function in functions("RegQueryValueExW", &imports, refs).into_values() {
+    for function in functions("RegQueryValueExW", &imports, refs)
+        .values()
+        .cloned()
+    {
         if image.instructions(&function)?.iter().any(|instruction| {
             instruction.code() == Code::Call_rm64
                 && instruction.is_ip_rel_memory_operand()
@@ -770,7 +773,10 @@ fn native(
     }
     let read = unique(read, "注册表字符串读取方法")?;
     let mut write = Vec::new();
-    for function in functions("RegSetValueExW", &imports, refs).into_values() {
+    for function in functions("RegSetValueExW", &imports, refs)
+        .values()
+        .cloned()
+    {
         let instructions = image.instructions(&function)?;
         if calls(&instructions).len() == 1
             && instructions.iter().any(|instruction| {
@@ -1870,7 +1876,8 @@ impl Analysis for Scan {
                 name,
                 unique(
                     functions(name, &self.symbols, references)
-                        .into_values()
+                        .values()
+                        .cloned()
                         .collect(),
                     name,
                 )?,

@@ -611,7 +611,8 @@ impl Analysis for Scan {
                     name.as_str(),
                     unique(
                         functions(name, &self.symbols, references)
-                            .into_values()
+                            .values()
+                            .cloned()
                             .collect(),
                         name,
                     )?,

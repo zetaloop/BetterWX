@@ -37,7 +37,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
-    emitted: bool,
+    roots: BTreeMap<String, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -56,56 +56,51 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
     Box::new(Scan {
         symbols,
-        emitted: false,
+        roots: BTreeMap::new(),
     })
-}
-
-impl Scan {
-    fn roots(&self, references: &References) -> Result<BTreeMap<&str, Range<u64>>> {
-        let source = self
-            .symbols
-            .contains_key(SOURCE)
-            .then(|| functions(SOURCE, &self.symbols, references));
-        let mut roots = BTreeMap::new();
-        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
-            let found: Vec<_> = functions(name, &self.symbols, references)
-                .into_values()
-                .filter(|function| {
-                    source
-                        .as_ref()
-                        .is_none_or(|source| source.contains_key(&function.start))
-                })
-                .collect();
-            match found.as_slice() {
-                [function] => {
-                    roots.insert(name.as_str(), function.clone());
-                }
-                [] => {}
-                _ => return Err(format!("无法唯一定位{name}").into()),
-            }
-        }
-        Ok(roots)
-    }
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        image: &Image<'_>,
-        _function: &Range<u64>,
+        _image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
-        progress: &Progress,
+        _progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        if self.emitted {
+        if self.symbols.contains_key(SOURCE)
+            && !functions(SOURCE, &self.symbols, references).contains_key(&function.start)
+        {
             return Ok(Vec::new());
         }
-        let roots = self.roots(references)?;
-        if roots.len() != FUNCTIONS.len() {
-            return Ok(Vec::new());
+        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
+            if functions(name, &self.symbols, references).contains_key(&function.start) {
+                let found = self
+                    .roots
+                    .entry(name.clone())
+                    .or_insert_with(|| function.clone());
+                if found.start != function.start {
+                    return Err(format!("无法唯一定位{name}").into());
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn finish(
+        self: Box<Self>,
+        image: &Image<'_>,
+        _references: &References,
+        progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
+            if !self.roots.contains_key(name.as_str()) {
+                return Err(format!("无法唯一定位{name}").into());
+            }
         }
         let mut comparisons = BTreeMap::new();
-        for (name, function) in roots {
-            let mut targets: BTreeSet<_> = image.calls(&function)?.into_iter().collect();
+        for (name, function) in &self.roots {
+            let mut targets: BTreeSet<_> = image.calls(function)?.into_iter().collect();
             targets.insert(function.start);
             let mut candidates = BTreeMap::new();
             for target in targets {
@@ -136,26 +131,7 @@ impl Analysis for Scan {
             edits.push(edit);
         }
         step.finish(format!("{} 处时间间隔判断；301 秒 → 0 秒", edits.len()));
-        self.emitted = true;
-        Ok(edits)
-    }
-
-    fn finish(
-        self: Box<Self>,
-        _image: &Image<'_>,
-        references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Mode>> {
-        let roots = self.roots(references)?;
-        for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
-            if !roots.contains_key(name.as_str()) {
-                return Err(format!("无法唯一定位{name}").into());
-            }
-        }
-        if !self.emitted {
-            return Err("找不到完整的时间显示流程".into());
-        }
-        Ok(vec![Mode::enabled(Vec::new())])
+        Ok(vec![Mode::enabled(edits)])
     }
 }
 

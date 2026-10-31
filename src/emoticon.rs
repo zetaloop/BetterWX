@@ -386,7 +386,10 @@ impl Native {
     ) -> Result<Self> {
         let named = |name: &str| {
             unique(
-                functions(name, symbols, references).into_values().collect(),
+                functions(name, symbols, references)
+                    .values()
+                    .cloned()
+                    .collect(),
                 name,
             )
         };
@@ -733,7 +736,7 @@ impl Native {
         }
         let format = unique(formats.into_iter().collect(), "图片文件头识别")?;
         let mut writes = Vec::new();
-        for function in functions(WRITE, symbols, references).into_values() {
+        for function in functions(WRITE, symbols, references).values().cloned() {
             let body = image.instructions(&function)?;
             if body
                 .iter()

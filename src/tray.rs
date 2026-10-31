@@ -55,7 +55,8 @@ impl Analysis for Scan {
     ) -> Result<Vec<Mode>> {
         let named = |name: &str| -> Result<Range<u64>> {
             let found = functions(name, &self.symbols, references)
-                .into_values()
+                .values()
+                .cloned()
                 .collect::<Vec<_>>();
             let [function]: [_; 1] = found
                 .try_into()
