@@ -36,20 +36,59 @@ fn register(register: Reg) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Value {
     number: u64,
     pointer: bool,
 }
 
-fn constant(register: XRegZr, values: &[Option<Value>; 32]) -> Option<Value> {
+struct Values {
+    scalars: [Value; 32],
+    vectors: [[Option<u8>; 16]; 32],
+    integers: u32,
+    simd: u32,
+}
+
+impl Values {
+    fn get(&self, index: usize) -> Option<Value> {
+        (self.integers & (1 << index) != 0).then(|| self.scalars[index])
+    }
+
+    fn set(&mut self, index: usize, value: Value) {
+        self.scalars[index] = value;
+        self.integers |= 1 << index;
+    }
+
+    fn forget(&mut self, index: usize) {
+        self.integers &= !(1 << index);
+    }
+
+    fn vector(&self, index: usize) -> &[Option<u8>; 16] {
+        if self.simd & (1 << index) != 0 {
+            &self.vectors[index]
+        } else {
+            &[None; 16]
+        }
+    }
+
+    fn set_vector(&mut self, index: usize, value: [Option<u8>; 16]) {
+        if value.iter().any(Option::is_some) {
+            self.vectors[index] = value;
+            self.simd |= 1 << index;
+        } else {
+            self.simd &= !(1 << index);
+        }
+    }
+}
+
+fn constant(register: XRegZr, values: &Values) -> Option<Value> {
     if register.is_zr() {
         Some(Value {
             number: 0,
             pointer: false,
         })
     } else {
-        values[register.num() as usize]
+        values.get(register.num() as usize)
     }
 }
 
@@ -57,17 +96,18 @@ fn trace(
     bytes: &[u8],
     address: u64,
     mut record: impl FnMut(u64, u64, bool) -> Result<()>,
-    mut observe: impl FnMut(
-        Option<(&Instruction, &[Operand], BranchKind)>,
-        Option<u64>,
-        &mut [Option<Value>; 32],
-    ),
+    mut observe: impl FnMut(Option<(&Instruction, &[Operand], BranchKind)>, Option<u64>, &mut Values),
 ) -> Result<()> {
-    let mut values = [None; 32];
+    let mut values = Values {
+        scalars: [Value::default(); 32],
+        vectors: [[None; 16]; 32],
+        integers: 0,
+        simd: 0,
+    };
     for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let address = address + index as u64 * 4;
         let Ok(instruction) = exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)) else {
-            values.fill(None);
+            values.integers = 0;
             observe(None, None, &mut values);
             continue;
         };
@@ -95,7 +135,7 @@ fn trace(
                 })
             }
             Instruction::Add64AddsubImm { Xd, Xn, imm, shift } => {
-                values[Xn.num() as usize].map(|base: Value| {
+                values.get(Xn.num() as usize).map(|base| {
                     let shift = match shift {
                         Shift_Lsl0_Lsl12::Lsl0 => 0,
                         Shift_Lsl0_Lsl12::Lsl12 => 12,
@@ -168,19 +208,19 @@ fn trace(
                     },
                 ))
             }
-            Instruction::MovAdd64AddsubImm { Xd, Xn } => {
-                values[Xn.num() as usize].map(|value| (Xd.num() as usize, value))
-            }
-            Instruction::MovOrr64LogShift { Xd, Xm } if !Xd.is_zr() && !Xm.is_zr() => {
-                values[Xm.num() as usize].map(|value| (Xd.num() as usize, value))
-            }
+            Instruction::MovAdd64AddsubImm { Xd, Xn } => values
+                .get(Xn.num() as usize)
+                .map(|value| (Xd.num() as usize, value)),
+            Instruction::MovOrr64LogShift { Xd, Xm } if !Xd.is_zr() && !Xm.is_zr() => values
+                .get(Xm.num() as usize)
+                .map(|value| (Xd.num() as usize, value)),
             _ => None,
         };
         let mut memory_address = None;
         for operand in operands {
             if let Operand::Mem(memory) = operand
                 && let Some(index) = register(memory.base)
-                && let Some(base) = values[index]
+                && let Some(base) = values.get(index)
             {
                 let offset = match (memory.writeback, memory.offset) {
                     (Writeback::Post, _) | (_, Offset::None) => Some(0),
@@ -212,7 +252,7 @@ fn trace(
                     record(address, target, true)?;
                 }
                 if memory.writeback != Writeback::None {
-                    values[index] = None;
+                    values.forget(index);
                 }
             }
         }
@@ -240,7 +280,7 @@ fn trace(
             if let Some(Operand::Reg(operand)) = operands.first()
                 && let Some(index) = register(operand.reg)
             {
-                values[index] = None;
+                values.forget(index);
             }
             if let Some(Operand::Reg(operand)) = operands.get(1)
                 && operands
@@ -248,11 +288,11 @@ fn trace(
                     .any(|operand| matches!(operand, Operand::Mem(_)))
                 && let Some(index) = register(operand.reg)
             {
-                values[index] = None;
+                values.forget(index);
             }
         }
         if let Some((index, value)) = value {
-            values[index] = Some(value);
+            values.set(index, value);
             if value.pointer && label != Some(value.number) {
                 record(address, value.number, true)?;
             }
@@ -266,12 +306,12 @@ fn trace(
             branch.kind,
             BranchKind::DirectCall | BranchKind::IndirectCall
         ) {
-            values[..19].fill(None);
-            values[30] = None;
+            values.integers &= u32::MAX << 19;
+            values.forget(30);
         } else if branch.kind != BranchKind::None
             || operands.is_empty() && instruction.mnemonic() != Mnemonic::Nop
         {
-            values.fill(None);
+            values.integers = 0;
         }
     }
     Ok(())
@@ -302,13 +342,12 @@ fn vector(
 
 fn contents(
     operand: &exarmo_aarch64::operands::RegOperand,
-    values: &[Option<Value>; 32],
-    vectors: &[[Option<u8>; 16]; 32],
+    values: &Values,
 ) -> ([Option<u8>; 16], usize) {
     let mut data = [None; 16];
     if let Some((index, range)) = vector(operand) {
         let size = range.len();
-        data[..size].copy_from_slice(&vectors[index][range]);
+        data[..size].copy_from_slice(&values.vector(index)[range]);
         return (data, size);
     }
     let (number, size) = match operand.reg {
@@ -317,12 +356,12 @@ fn contents(
             if reg.is_zr() {
                 Some(0)
             } else {
-                values[reg.num() as usize].map(|value| value.number)
+                values.get(reg.num() as usize).map(|value| value.number)
             },
             4,
         ),
-        Reg::XSp(reg) => (values[reg.num() as usize].map(|value| value.number), 8),
-        Reg::WSp(reg) => (values[reg.num() as usize].map(|value| value.number), 4),
+        Reg::XSp(reg) => (values.get(reg.num() as usize).map(|value| value.number), 8),
+        Reg::WSp(reg) => (values.get(reg.num() as usize).map(|value| value.number), 4),
         _ => return (data, 0),
     };
     let bytes = number.map(u64::to_le_bytes);
@@ -339,11 +378,10 @@ pub fn analyze(
     record: impl FnMut(u64, u64, bool) -> Result<()>,
 ) -> Result<Literals> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-    let mut vectors = [[None; 16]; 32];
     let mut constants = Constants::new(queries);
     trace(bytes, function.start, record, |decoded, memory, values| {
         let Some((instruction, operands, branch)) = decoded else {
-            vectors.fill([None; 16]);
+            values.simd = 0;
             constants.flush();
             return;
         };
@@ -377,10 +415,10 @@ pub fn analyze(
                     }
                     Mnemonic::Mov | Mnemonic::Fmov => {
                         if let Some(Operand::Reg(source)) = operands.get(1) {
-                            let (data, size) = contents(source, values, &vectors);
+                            let (data, size) = contents(source, values);
                             if size == range.len() {
                                 let mut value = if destination.index.is_some() {
-                                    vectors[index]
+                                    *values.vector(index)
                                 } else {
                                     [Some(0); 16]
                                 };
@@ -392,10 +430,12 @@ pub fn analyze(
                     _ => {}
                 }
             } else if load {
-                let size = match mnemonic {
-                    Mnemonic::Ldrb => 1,
-                    Mnemonic::Ldrh => 2,
-                    _ => contents(destination, values, &vectors).1,
+                let size = match (mnemonic, destination.reg) {
+                    (Mnemonic::Ldrb, _) => 1,
+                    (Mnemonic::Ldrh, _) => 2,
+                    (_, Reg::X(_) | Reg::XSp(_)) => 8,
+                    (_, Reg::W(_) | Reg::WSp(_)) => 4,
+                    _ => 0,
                 };
                 if size != 0
                     && let Some(index) = register(destination.reg)
@@ -403,10 +443,13 @@ pub fn analyze(
                 {
                     let mut bytes = [0; 8];
                     bytes[..size].copy_from_slice(data);
-                    values[index] = Some(Value {
-                        number: u64::from_le_bytes(bytes),
-                        pointer: false,
-                    });
+                    values.set(
+                        index,
+                        Value {
+                            number: u64::from_le_bytes(bytes),
+                            pointer: false,
+                        },
+                    );
                 }
             }
             if !store
@@ -421,18 +464,18 @@ pub fn analyze(
                         | Reg::Scalar(_)
                 )
             {
-                vectors[destination.reg.num() as usize] = [None; 16];
+                values.simd &= !(1 << destination.reg.num());
             }
         }
         if let Some((index, value)) = updated {
-            vectors[index] = value;
+            values.set_vector(index, value);
         }
         if store && let Some(mut address) = memory {
             for operand in operands {
                 let Operand::Reg(source) = operand else {
                     break;
                 };
-                let (data, size) = contents(source, values, &vectors);
+                let (data, size) = contents(source, values);
                 let size = match mnemonic {
                     Mnemonic::Strb | Mnemonic::Sturb => 1,
                     Mnemonic::Strh | Mnemonic::Sturh => 2,
@@ -446,7 +489,7 @@ pub fn analyze(
             constants.clear();
         }
         if branch != BranchKind::None {
-            vectors.fill([None; 16]);
+            values.simd = 0;
             constants.flush();
         }
     })?;
