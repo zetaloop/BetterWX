@@ -99,13 +99,15 @@ pub struct References {
     functions: Arc<[Range<u64>]>,
     targets: FxHashMap<u64, Callers>,
     entries: Vec<Reference>,
+    count: usize,
 }
 
-struct Callers {
-    first: u32,
-    last: u32,
+enum Callers {
+    One(u32),
+    Many { first: u32, last: NonZero<u32> },
 }
 
+#[derive(Clone, Copy)]
 struct Reference {
     function: u32,
     next: Option<NonZero<u32>>,
@@ -114,12 +116,17 @@ struct Reference {
 impl References {
     pub fn get(&self, address: u64) -> Option<impl Iterator<Item = &Range<u64>>> {
         self.targets.get(&address).map(|callers| {
-            std::iter::successors(Some(callers.first as usize), |index| {
-                self.entries[*index]
-                    .next
-                    .map(|next| next.get() as usize - 1)
+            let first = match callers {
+                Callers::One(function) => Reference {
+                    function: *function,
+                    next: None,
+                },
+                Callers::Many { first, .. } => self.entries[*first as usize],
+            };
+            std::iter::successors(Some(first), |entry| {
+                entry.next.map(|next| self.entries[next.get() as usize - 1])
             })
-            .map(|index| &self.functions[self.entries[index].function as usize])
+            .map(|entry| &self.functions[entry.function as usize])
         })
     }
 
@@ -136,28 +143,44 @@ impl References {
     }
 
     fn insert(&mut self, address: u64, function: usize, changed: &mut BTreeSet<String>) -> bool {
-        let index = u32::try_from(self.entries.len()).expect("reference index overflow");
         let function = u32::try_from(function).expect("function index overflow");
         match self.targets.entry(address) {
             Entry::Occupied(mut entry) => {
-                let callers = entry.get_mut();
-                if self.entries[callers.last as usize].function == function {
-                    return false;
-                }
-                self.entries[callers.last as usize].next = NonZero::new(index + 1);
-                callers.last = index;
+                let (first, previous) = match *entry.get() {
+                    Callers::One(previous) => {
+                        if previous == function {
+                            return false;
+                        }
+                        let first =
+                            u32::try_from(self.entries.len()).expect("reference index overflow");
+                        self.entries.push(Reference {
+                            function: previous,
+                            next: None,
+                        });
+                        (first, first)
+                    }
+                    Callers::Many { first, last } => {
+                        let previous = last.get() - 1;
+                        if self.entries[previous as usize].function == function {
+                            return false;
+                        }
+                        (first, previous)
+                    }
+                };
+                let index = u32::try_from(self.entries.len()).expect("reference index overflow");
+                let last = NonZero::new(index + 1).expect("reference index overflow");
+                self.entries[previous as usize].next = Some(last);
+                self.entries.push(Reference {
+                    function,
+                    next: None,
+                });
+                entry.insert(Callers::Many { first, last });
             }
             Entry::Vacant(entry) => {
-                entry.insert(Callers {
-                    first: index,
-                    last: index,
-                });
+                entry.insert(Callers::One(function));
             }
         }
-        self.entries.push(Reference {
-            function,
-            next: None,
-        });
+        self.count += 1;
         let function = &self.functions[function as usize];
         let mut discovered = false;
         for name in self.names.get(&address).into_iter().flatten() {
@@ -835,6 +858,7 @@ impl<'a> Image<'a> {
             functions: self.functions()?,
             targets: FxHashMap::default(),
             entries: Vec::new(),
+            count: 0,
         };
         for (name, addresses) in symbols {
             references.named.entry(name.clone()).or_default();
@@ -934,7 +958,7 @@ impl<'a> Image<'a> {
             "{name}；{} 函数；{} 目标；{} 引用",
             references.functions.len(),
             references.targets.len(),
-            references.entries.len(),
+            references.count,
         ));
         Ok(references)
     }
