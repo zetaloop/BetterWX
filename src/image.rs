@@ -764,15 +764,35 @@ impl<'a> Image<'a> {
         let Some((name, _)) = values.first() else {
             return Ok(Symbols::new());
         };
+        enum Finder {
+            Packed(aho_corasick::packed::Searcher),
+            Automaton(aho_corasick::AhoCorasick),
+        }
         let overlap = values
             .iter()
             .map(|(_, value)| value.as_ref().len())
             .max()
             .unwrap_or_default()
             .saturating_sub(1);
+        let multiple = values.len() > 1;
+        // Pattern-based filtering suits binary data with frequent NULs.
+        let packed = if multiple {
+            aho_corasick::packed::Searcher::new(values.iter().map(|(_, value)| value.as_ref()))
+        } else {
+            None
+        };
+        let finder = match packed {
+            Some(finder) => Finder::Packed(finder),
+            None => Finder::Automaton(
+                aho_corasick::AhoCorasick::builder()
+                    .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                    .build(values.iter().map(|(_, value)| value.as_ref()))?,
+            ),
+        };
         let step = progress.activity("查找字符串");
         let target = name.trim_end_matches('\0');
         step.detail(target.to_owned());
+        let mut current = 0;
         let mut addresses = vec![Vec::new(); values.len()];
         let mut next = vec![0; values.len()];
         for (address, data) in self.sections()? {
@@ -781,37 +801,50 @@ impl<'a> Image<'a> {
                 progress.check()?;
                 let end = (start + 1024 * 1024).min(data.len());
                 let limit = end.saturating_add(overlap).min(data.len());
-                for (index, (name, value)) in values.iter().enumerate() {
-                    let cursor = next[index].max(start);
-                    if cursor > limit {
-                        continue;
+                if step.sample() {
+                    step.detail(format!(
+                        "{}；{} 处匹配\n搜索 RVA {:#x}",
+                        values[current].0.trim_end_matches('\0'),
+                        addresses[current].len(),
+                        address + start as u64 - self.base()
+                    ));
+                }
+                let found = addresses.iter().map(Vec::len).collect::<Vec<_>>();
+                let mut cursor = start;
+                while cursor <= limit {
+                    let found = match &finder {
+                        Finder::Packed(finder) => finder.find(&data[cursor..limit]),
+                        Finder::Automaton(finder) => finder.find(&data[cursor..limit]),
+                    };
+                    let Some(found) = found else {
+                        break;
+                    };
+                    let offset = cursor + found.start();
+                    if offset >= end && end != data.len() {
+                        break;
                     }
-                    if step.sample() {
-                        step.detail(format!(
-                            "{}；{} 处匹配\n搜索 RVA {:#x}",
-                            name.trim_end_matches('\0'),
-                            addresses[index].len(),
-                            address + cursor as u64 - self.base()
-                        ));
-                    }
-                    let value = value.as_ref();
-                    for offset in memchr::memmem::find_iter(&data[cursor..limit], value) {
-                        let offset = cursor + offset;
-                        if offset >= end && end != data.len() {
-                            break;
+                    for (index, (_, value)) in values.iter().enumerate() {
+                        let value = value.as_ref();
+                        if offset < next[index] || !data[offset..limit].starts_with(value) {
+                            continue;
                         }
+                        addresses[index].push(address + offset as u64);
+                        next[index] = offset + value.len().max(1);
+                        current = index;
+                    }
+                    cursor = offset + 1;
+                }
+                for (index, (name, _)) in values.iter().enumerate() {
+                    for found in &addresses[index][found[index]..] {
                         step.record(format!(
                             "{} → RVA {:#x}",
                             name.trim_end_matches('\0'),
-                            address + offset as u64 - self.base()
+                            found - self.base()
                         ));
-                        addresses[index].push(address + offset as u64);
-                        next[index] = offset + value.len().max(1);
                     }
                 }
             }
         }
-        let multiple = values.len() > 1;
         let count = addresses.iter().map(Vec::len).sum::<usize>();
         let summary = if multiple {
             format!("{} 个目标；{count} 处匹配", values.len())
