@@ -3,7 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufWriter, Read, Seek, Write},
     path::{Component, Path, PathBuf, Prefix},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use object::{FileKind, read::ReadCache};
@@ -24,7 +24,7 @@ pub struct File {
     backup: PathBuf,
     current: Data,
     view: std::result::Result<Data, String>,
-    signature: OnceLock<std::result::Result<(), String>>,
+    signature: Arc<Mutex<Option<std::result::Result<(), String>>>>,
     pub original: Arc<Vec<u8>>,
     pub enabled: BTreeMap<String, usize>,
     pub issue: Option<String>,
@@ -185,12 +185,8 @@ fn signature(path: &Path) -> Result<()> {
         kSecCSStrictValidate,
     };
 
-    let url = if path.ends_with(SEAL) {
-        CFURL::from_directory_path(install::bundle(path)?)
-    } else {
-        CFURL::from_file_path(path)
-    }
-    .ok_or("无法读取文件路径")?;
+    // The bundle seal covers the entry, the module and their resource records.
+    let url = CFURL::from_directory_path(install::bundle(path)?).ok_or("无法读取文件路径")?;
     let mut code = null();
     let status = unsafe {
         SecStaticCode::create_with_path(&url, SecCSFlags::DefaultFlags, NonNull::from(&mut code))
@@ -210,9 +206,9 @@ fn signature(path: &Path) -> Result<()> {
     match status {
         0 => Ok(()),
         objc2_security::errSecCSUnsigned => Err("文件缺少校验信息".into()),
-        objc2_security::errSecCSSignatureFailed | objc2_security::errSecCSResourcesInvalid => {
-            Err("文件内容存在改动".into())
-        }
+        objc2_security::errSecCSSignatureFailed
+        | objc2_security::errSecCSResourcesInvalid
+        | objc2_security::errSecCSBadResource => Err("文件内容存在改动".into()),
         _ => {
             let detail = unsafe { SecCopyErrorMessageString(status, null_mut()) }
                 .map_or_else(|| status.to_string(), |message| message.to_string());
@@ -274,10 +270,17 @@ impl Store {
     pub fn load(&mut self, target: &Path, progress: &Progress) -> Result<&File> {
         let target = fs::canonicalize(target)?;
         let backup = install::backup(&target, &self.target)?;
+        let signature = self
+            .files
+            .values()
+            .next()
+            .filter(|_| cfg!(target_os = "macos"))
+            .map(|file| file.signature.clone())
+            .unwrap_or_default();
         Ok(match self.files.entry(target) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let file = File::open(entry.key(), backup, progress)?;
+                let file = File::open(entry.key(), backup, signature, progress)?;
                 entry.insert(file)
             }
         })
@@ -436,7 +439,10 @@ impl Store {
         };
         if changed {
             for file in self.files.values_mut() {
-                file.signature.take();
+                file.signature
+                    .lock()
+                    .expect("signature lock poisoned")
+                    .take();
             }
         }
         if let Err(error) = result {
@@ -461,7 +467,12 @@ impl File {
         Ok(self.backup.try_exists()?)
     }
 
-    fn open(target: &Path, backup: PathBuf, progress: &Progress) -> Result<Self> {
+    fn open(
+        target: &Path,
+        backup: PathBuf,
+        signature: Arc<Mutex<Option<std::result::Result<(), String>>>>,
+        progress: &Progress,
+    ) -> Result<Self> {
         let backed_up = backup.try_exists()?;
         let original = Arc::new(read(
             if backed_up { &backup } else { target },
@@ -473,7 +484,7 @@ impl File {
             target: target.to_owned(),
             backup,
             view: Ok(current.clone()),
-            signature: OnceLock::new(),
+            signature,
             current,
             original,
             enabled: BTreeMap::new(),
@@ -497,7 +508,9 @@ impl File {
 
     fn signature(&self) -> Result<()> {
         self.signature
-            .get_or_init(|| signature(&self.target).map_err(|error| error.to_string()))
+            .lock()
+            .expect("signature lock poisoned")
+            .get_or_insert_with(|| signature(&self.target).map_err(|error| error.to_string()))
             .clone()
             .map_err(Into::into)
     }
@@ -581,7 +594,10 @@ impl File {
             self.view = Ok(Data::from(self.original.clone()));
         }
         self.current = current;
-        self.signature.take();
+        self.signature
+            .lock()
+            .expect("signature lock poisoned")
+            .take();
         progress.record(
             "载入文件",
             &self
@@ -649,7 +665,10 @@ impl File {
         )?;
         self.view = Ok(content.data.clone());
         self.current = content.data;
-        self.signature.take();
+        self.signature
+            .lock()
+            .expect("signature lock poisoned")
+            .take();
         self.enabled = content.enabled;
         self.issue = None;
         self.source_issue = None;
