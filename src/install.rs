@@ -36,24 +36,17 @@ pub fn scan() -> Result<Vec<PathBuf>> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::ns_string;
 
-    let applications = NSWorkspace::sharedWorkspace()
-        .URLsForApplicationsWithBundleIdentifier(ns_string!("com.tencent.xinWeChat"));
-    let mut versions = Vec::new();
-    for application in applications.iter() {
-        let path = application.to_file_path().ok_or("无法读取应用路径")?;
-        let target = path.join("Contents/Resources/wechat.dylib");
-        if !target.is_file() {
-            continue;
-        }
-        let version = version(&target)?
-            .split('.')
-            .map(str::parse::<u32>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        versions.push((version, target.canonicalize()?));
+    let Some(application) = NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(ns_string!("com.tencent.xinWeChat"))
+    else {
+        return Ok(Vec::new());
+    };
+    let path = application.to_file_path().ok_or("无法读取应用路径")?;
+    let target = path.join("Contents/Resources/wechat.dylib");
+    if !target.is_file() {
+        return Ok(Vec::new());
     }
-    versions.sort_by(|left, right| right.cmp(left));
-    versions.dedup();
-    Ok(versions.into_iter().map(|(_, path)| path).collect())
+    Ok(vec![target.canonicalize()?])
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -106,17 +99,9 @@ pub fn previous(target: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+// Updates replace the bundle in place, leaving no earlier version to inherit from.
 #[cfg(target_os = "macos")]
-pub fn previous(target: &Path) -> Result<Option<PathBuf>> {
-    let versions = scan()?;
-    let Some(current) = versions.iter().position(|file| file == target) else {
-        return Ok(None);
-    };
-    for file in &versions[current + 1..] {
-        if backup(file, file)?.try_exists()? {
-            return Ok(Some(file.clone()));
-        }
-    }
+pub fn previous(_target: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
