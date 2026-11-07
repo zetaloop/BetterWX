@@ -1706,6 +1706,17 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
 }
 
 fn table(image: &Image<'_>, method: u64, progress: &Progress) -> Result<(u64, u64)> {
+    let found = slots(image, method, progress)?;
+    unique(
+        found
+            .into_iter()
+            .filter_map(|(table, slot, offset)| (offset == 0).then_some((table, slot)))
+            .collect(),
+        "消息视图虚函数表",
+    )
+}
+
+fn slots(image: &Image<'_>, method: u64, progress: &Progress) -> Result<Vec<(u64, u64, u32)>> {
     let mut found = Vec::new();
     for slot in image.find("虚函数入口", &method.to_le_bytes(), progress)? {
         if slot % 8 != 0 {
@@ -1721,15 +1732,17 @@ fn table(image: &Image<'_>, method: u64, progress: &Progress) -> Result<(u64, u6
                 && image.base() + u64::from(u32::from_le_bytes(locator[20..24].try_into()?))
                     == pointer
             {
-                if u32::from_le_bytes(locator[4..8].try_into()?) == 0 {
-                    found.push((cursor, slot - cursor));
-                }
+                found.push((
+                    cursor,
+                    slot - cursor,
+                    u32::from_le_bytes(locator[4..8].try_into()?),
+                ));
                 break;
             }
             cursor -= 8;
         }
     }
-    unique(found, "消息视图虚函数表")
+    Ok(found)
 }
 
 fn click(image: &Image<'_>, native: &Native, progress: &Progress) -> Result<Vec<Edit>> {
@@ -1751,6 +1764,15 @@ fn click(image: &Image<'_>, native: &Native, progress: &Progress) -> Result<Vec<
         range: offset..offset + 8,
         bytes: native.click.start.to_le_bytes().to_vec(),
     }];
+    let delegate = unique(
+        slots(image, native.delegate.start, progress)?
+            .into_iter()
+            .map(|(_, slot, _)| slot)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        "媒体预览分派虚函数位置",
+    )?;
     let mut output = Body::new(image, &native.click)?;
     let body = output.original.clone();
     let invoked = unique(
@@ -1759,7 +1781,7 @@ fn click(image: &Image<'_>, native: &Native, progress: &Progress) -> Result<Vec<
             .filter_map(|(index, instruction)| {
                 (instruction.code() == Code::Call_rm64
                     && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_displacement64() == 0x48)
+                    && instruction.memory_displacement64() == delegate)
                     .then_some(index)
             })
             .collect(),
