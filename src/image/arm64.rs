@@ -111,9 +111,31 @@ fn trace(
             observe(None, None, &mut values);
             continue;
         };
-        let operands = instruction.operands();
-        let operands = operands.as_slice();
         let branch = instruction.branch();
+        // Operands only matter with known registers, or for instructions that create known
+        // values without them: PC-relative operands, and the vector and zero register moves
+        // and zero-extending loads handled by `analyze`.
+        let operands = if values.integers != 0
+            || values.simd != 0
+            || branch.kind != BranchKind::None
+            || matches!(
+                instruction.mnemonic(),
+                Mnemonic::Adr
+                    | Mnemonic::Adrp
+                    | Mnemonic::Ldr
+                    | Mnemonic::Ldrsw
+                    | Mnemonic::Ldur
+                    | Mnemonic::Prfm
+                    | Mnemonic::Autiasppc
+                    | Mnemonic::Autibsppc
+                    | Mnemonic::Mov
+                    | Mnemonic::Fmov
+            ) {
+            instruction.operands()
+        } else {
+            Default::default()
+        };
+        let operands = operands.as_slice();
         let label = operands.iter().find_map(|operand| match operand {
             Operand::Label { offset, pc } => Some(pc.target(address, *offset, 64)),
             _ => None,
