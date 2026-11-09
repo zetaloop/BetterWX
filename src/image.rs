@@ -39,6 +39,46 @@ pub struct ExceptionState {
     pub state: i32,
 }
 
+pub struct ExceptionSite {
+    pub range: Range<u64>,
+    pub landing: u64,
+    pub action: u64,
+    pub record: Range<usize>,
+}
+
+impl ExceptionSite {
+    pub fn clear(&self, function: u64, end: u64) -> Result<Edit> {
+        let mut bytes = Vec::new();
+        for mut value in [
+            self.range.start - function,
+            end - self.range.start,
+            0,
+            self.action,
+        ] {
+            loop {
+                let byte = value as u8 & 0x7f;
+                value >>= 7;
+                bytes.push(byte | if value == 0 { 0 } else { 0x80 });
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        if bytes.len() > self.record.len() {
+            return Err("异常调用记录的空间不足".into());
+        }
+        // Preserve the positions of the action and type tables following these records.
+        for _ in bytes.len()..self.record.len() {
+            *bytes.last_mut().expect("call-site entry") |= 0x80;
+            bytes.push(0);
+        }
+        Ok(Edit {
+            range: self.record.clone(),
+            bytes,
+        })
+    }
+}
+
 pub fn assembly(bytes: &[u8], address: u64) -> String {
     format(Decoder::with_ip(64, bytes, address, DecoderOptions::NONE))
 }
@@ -847,6 +887,94 @@ impl<'a> Image<'a> {
             range: offset..offset + 4,
             bytes: value.to_le_bytes().to_vec(),
         })
+    }
+
+    pub fn exception_sites(&self, address: u64) -> Result<Vec<ExceptionSite>> {
+        use object::{
+            U32,
+            read::{Bytes, ReadRef},
+        };
+
+        let section = self
+            .file
+            .section_by_name("__unwind_info")
+            .ok_or("找不到函数展开表")?;
+        let data = section.data()?;
+        let header = data
+            .read_at::<[U32<LE>; 7]>(0)
+            .map_err(|()| "无法读取函数展开表")?;
+        let indexes = data
+            .read_slice_at::<[U32<LE>; 3]>(u64::from(header[5].get(LE)), header[6].get(LE) as usize)
+            .map_err(|()| "无法读取展开索引")?;
+        let rva = u32::try_from(address - self.base())?;
+        let pair = indexes
+            .windows(2)
+            .find(|pair| pair[0][0].get(LE) <= rva && rva < pair[1][0].get(LE))
+            .ok_or("找不到函数展开索引")?;
+        let start = pair[0][2].get(LE);
+        let size = pair[1][2]
+            .get(LE)
+            .checked_sub(start)
+            .ok_or("异常索引范围无效")?;
+        let entries = data
+            .read_slice_at::<[U32<LE>; 2]>(u64::from(start), size as usize / 8)
+            .map_err(|()| "无法读取异常索引")?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry[0].get(LE) == rva)
+            .ok_or("找不到函数异常表")?;
+        let table = self.base() + u64::from(entry[1].get(LE));
+        let data = self
+            .sections()?
+            .into_iter()
+            .find_map(|(address, data)| {
+                let offset = usize::try_from(table.checked_sub(address)?).ok()?;
+                data.get(offset..).filter(|data| !data.is_empty())
+            })
+            .ok_or("找不到异常表数据")?;
+        let mut bytes = Bytes(data);
+        if *bytes.read::<u8>().map_err(|()| "无法读取异常表起点编码")? != 0xff {
+            return Err("无法识别异常表起点编码".into());
+        }
+        if *bytes.read::<u8>().map_err(|()| "无法读取异常类型编码")? != 0xff {
+            bytes
+                .read_uleb128()
+                .map_err(|()| "无法读取异常类型表位置")?;
+        }
+        if *bytes.read::<u8>().map_err(|()| "无法读取异常调用编码")? != 1 {
+            return Err("无法识别异常调用编码".into());
+        }
+        let size = usize::try_from(
+            bytes
+                .read_uleb128()
+                .map_err(|()| "无法读取异常调用表长度")?,
+        )?;
+        let offset = self.offset(table)? + data.len() - bytes.len();
+        let mut bytes = bytes
+            .read_bytes(size)
+            .map_err(|()| "异常调用表超出数据范围")?;
+        let mut sites = Vec::new();
+        while !bytes.is_empty() {
+            let start = offset + size - bytes.len();
+            let mut fields = [0; 4];
+            for field in &mut fields {
+                *field = bytes.read_uleb128().map_err(|()| "无法读取异常调用记录")?;
+            }
+            let begin = address.checked_add(fields[0]).ok_or("异常调用地址溢出")?;
+            let end = begin.checked_add(fields[1]).ok_or("异常调用范围溢出")?;
+            let landing = if fields[2] == 0 {
+                0
+            } else {
+                address.checked_add(fields[2]).ok_or("异常清理地址溢出")?
+            };
+            sites.push(ExceptionSite {
+                range: begin..end,
+                landing,
+                action: fields[3],
+                record: start..offset + size - bytes.len(),
+            });
+        }
+        Ok(sites)
     }
 
     pub fn exception_states(&self, address: u64) -> Result<Vec<ExceptionState>> {
