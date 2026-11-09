@@ -367,6 +367,34 @@ impl<'a> Image<'a> {
         }
     }
 
+    pub fn literal(&self, function: &Range<u64>, site: u64, parameter: usize) -> Result<u64> {
+        match self.architecture() {
+            Architecture::X86_64 => {
+                let registers: &[Register] = if self.format() == object::BinaryFormat::MachO {
+                    &[
+                        Register::RDI,
+                        Register::RSI,
+                        Register::RDX,
+                        Register::RCX,
+                        Register::R8,
+                        Register::R9,
+                    ]
+                } else {
+                    &[Register::RCX, Register::RDX, Register::R8, Register::R9]
+                };
+                let register = *registers.get(parameter).ok_or("参数未通过寄存器传入")?;
+                let body = self.instructions(function)?;
+                let index = body
+                    .iter()
+                    .position(|instruction| instruction.ip() == site)
+                    .ok_or("找不到参数的调用指令")?;
+                literal(&body, index, register)
+            }
+            Architecture::Aarch64 => arm64::literal(self, function, site, parameter),
+            _ => Err("无法分析该架构的参数".into()),
+        }
+    }
+
     pub fn addresses(&self, function: &Range<u64>) -> Result<BTreeSet<u64>> {
         let mut addresses = BTreeSet::new();
         let mut record = |target, data| {

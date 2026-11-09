@@ -8,7 +8,7 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, assembly, calls, functions, literal},
+    image::{Image, References, Symbols, functions},
     progress::Progress,
     xlog,
 };
@@ -32,8 +32,21 @@ struct Scan {
     symbols: Symbols,
 }
 
+fn names(image: &Image<'_>) -> [&'static str; 3] {
+    let names = [SET, WRITE, READ];
+    if image.format() == object::BinaryFormat::MachO {
+        names.map(|name| name.rsplit("::").next().expect("function name"))
+    } else {
+        names
+    }
+}
+
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    xlog::find(image, &[SET, WRITE, READ], progress)
+    if image.format() == object::BinaryFormat::MachO {
+        xlog::literals(image, &names(image), progress)
+    } else {
+        xlog::find(image, &names(image), progress)
+    }
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
@@ -57,29 +70,29 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let setters = functions(SET, &self.symbols, references);
+        let [set, write, read] = names(image);
+        let setters = functions(set, &self.symbols, references);
         let [setter]: [_; 1] = setters
             .values()
             .cloned()
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| "无法唯一定位系统浏览器设置函数")?;
-        let body = image.instructions(&setter)?;
-        let writers = functions(WRITE, &self.symbols, references);
-        let keys = calls(&body)
+        let writers = functions(write, &self.symbols, references);
+        let keys = image
+            .calls(&setter)?
+            .into_iter()
             .filter(|(_, target)| writers.contains_key(target))
-            .map(|(index, _)| literal(&body, index, Register::RDX))
+            .map(|(site, _)| image.literal(&setter, site, 1))
             .collect::<Result<Vec<_>>>()?;
         let [key] = keys[..] else {
             return Err("无法唯一定位系统浏览器配置键".into());
         };
-        let readers = functions(READ, &self.symbols, references);
+        let readers = functions(read, &self.symbols, references);
         let mut getters = BTreeMap::new();
         for function in references.get(key).into_iter().flatten() {
-            let body = image.instructions(function)?;
-            if calls(&body).any(|(index, target)| {
-                readers.contains_key(&target)
-                    && literal(&body, index, Register::RDX).ok() == Some(key)
+            if image.calls(function)?.into_iter().any(|(site, target)| {
+                readers.contains_key(&target) && image.literal(function, site, 1).ok() == Some(key)
             }) {
                 getters.insert(function.start, function.clone());
             }
@@ -89,33 +102,70 @@ impl Analysis for Scan {
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| "无法唯一定位系统浏览器偏好读取函数")?;
-        let values = image
-            .instructions(&getter)?
-            .into_iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Movzx_r32_rm8
-                    && instruction.op0_register() == Register::EAX
-            })
-            .collect::<Vec<_>>();
-        let [value] = values[..] else {
-            return Err("无法唯一定位系统浏览器偏好返回值".into());
-        };
         let step = progress.activity("准备浏览器补丁");
-        let mut code = CodeAssembler::new(64)?;
-        code.mov(eax, 1)?;
-        let mut bytes = code.assemble(value.ip())?;
-        if bytes.len() > value.len() {
-            return Err("返回值指令空间不足".into());
-        }
-        bytes.resize(value.len(), 0x90);
-        let offset = image.offset(value.ip())?;
+        let (address, bytes) = match image.architecture() {
+            object::Architecture::X86_64 => {
+                let values = image
+                    .instructions(&getter)?
+                    .into_iter()
+                    .filter(|instruction| {
+                        instruction.code() == Code::Movzx_r32_rm8
+                            && instruction.op0_register() == Register::EAX
+                    })
+                    .collect::<Vec<_>>();
+                let [value] = values[..] else {
+                    return Err("无法唯一定位系统浏览器偏好返回值".into());
+                };
+                let mut code = CodeAssembler::new(64)?;
+                code.mov(eax, 1)?;
+                let mut bytes = code.assemble(value.ip())?;
+                if bytes.len() > value.len() {
+                    return Err("返回值指令空间不足".into());
+                }
+                bytes.resize(value.len(), 0x90);
+                (value.ip(), bytes)
+            }
+            object::Architecture::Aarch64 => {
+                use dynasmrt::{VecAssembler, aarch64::Aarch64Relocation, dynasm};
+                use exarmo_aarch64::{Mnemonic, Operand, Reg};
+                let body = image.data(getter.start, (getter.end - getter.start) as usize)?;
+                let values: Vec<_> = body
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, bytes)| {
+                        let instruction =
+                            exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok()?;
+                        if instruction.mnemonic() != Mnemonic::Ldrb {
+                            return None;
+                        }
+                        let operands = instruction.operands();
+                        let Some(Operand::Reg(operand)) = operands.first() else {
+                            return None;
+                        };
+                        matches!(operand.reg, Reg::W(register) if register.num() == 0)
+                            .then_some(getter.start + index as u64 * 4)
+                    })
+                    .collect();
+                let [address] = values[..] else {
+                    return Err("无法唯一定位系统浏览器偏好返回值".into());
+                };
+                let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
+                dynasm!(code; .arch aarch64; mov w0, 1);
+                (address, code.finalize()?)
+            }
+            _ => return Err("无法分析该架构的浏览器设置".into()),
+        };
+        let offset = image.offset(address)?;
         step.finish(format!(
-            "系统浏览器偏好；RVA 0x{:08X}；{} → mov eax,1",
-            value.ip() - image.base(),
-            assembly(image.data(value.ip(), value.len())?, value.ip()),
+            "系统浏览器偏好；RVA 0x{:08X}；{} → {}",
+            address - image.base(),
+            image.assembly(image.data(address, bytes.len())?, address),
+            image.assembly(&bytes, address),
         ));
         Ok(vec![Mode::enabled(vec![Edit {
-            range: offset..offset + value.len(),
+            range: offset..offset + bytes.len(),
             bytes,
         }])])
     }
