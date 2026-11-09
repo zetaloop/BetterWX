@@ -224,8 +224,8 @@ fn prepare(
         .filter(|part| part[0].op1_register() == register)
         .map(|part| part[1].ip())
         .collect();
-    let initialized = login::calls(&initialized);
-    let menu = login::calls(&image.instructions(&found[MENU])?);
+    let initialized = login::methods(image, &found[INIT])?;
+    let menu = login::methods(image, &found[MENU])?;
     let targets: Vec<_> = initialized
         .iter()
         .filter(|(target, sites)| {

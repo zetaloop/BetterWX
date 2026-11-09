@@ -100,7 +100,11 @@ impl Analysis for Scan {
         }
         let mut comparisons = BTreeMap::new();
         for (name, function) in &self.roots {
-            let mut targets: BTreeSet<_> = image.calls(function)?.into_iter().collect();
+            let mut targets: BTreeSet<_> = image
+                .calls(function)?
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect();
             targets.insert(function.start);
             let mut candidates = BTreeMap::new();
             for target in targets {

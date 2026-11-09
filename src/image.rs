@@ -325,11 +325,14 @@ impl<'a> Image<'a> {
         self.file.format()
     }
 
-    pub fn calls(&self, function: &Range<u64>) -> Result<Vec<u64>> {
+    pub fn calls(&self, function: &Range<u64>) -> Result<Vec<(u64, u64)>> {
         match self.architecture() {
-            Architecture::X86_64 => Ok(calls(&self.instructions(function)?)
-                .map(|(_, target)| target)
-                .collect()),
+            Architecture::X86_64 => {
+                let body = self.instructions(function)?;
+                Ok(calls(&body)
+                    .map(|(index, target)| (body[index].ip(), target))
+                    .collect())
+            }
             Architecture::Aarch64 => {
                 use exarmo_aarch64::{BranchKind, Operand};
 
@@ -351,7 +354,7 @@ impl<'a> Image<'a> {
                             .iter()
                             .find_map(|operand| match operand {
                                 Operand::Label { offset, pc } => {
-                                    Some(pc.target(address, *offset, 64))
+                                    Some((address, pc.target(address, *offset, 64)))
                                 }
                                 _ => None,
                             })
@@ -360,6 +363,72 @@ impl<'a> Image<'a> {
             }
             _ => Err("无法分析该架构的调用".into()),
         }
+    }
+
+    pub fn addresses(&self, function: &Range<u64>) -> Result<BTreeSet<u64>> {
+        let mut addresses = BTreeSet::new();
+        let mut record = |target, data| {
+            if data {
+                addresses.insert(target);
+            }
+            Ok(())
+        };
+        match self.architecture() {
+            Architecture::X86_64 => {
+                x64::analyze(
+                    self,
+                    function,
+                    &BTreeSet::new(),
+                    &mut InstructionInfoFactory::new(),
+                    |_, _, target, data| record(target, data),
+                )?;
+            }
+            Architecture::Aarch64 => {
+                arm64::analyze(self, function, &BTreeSet::new(), |_, target, data| {
+                    record(target, data)
+                })?;
+            }
+            _ => return Err("无法分析该架构的数据地址".into()),
+        }
+        Ok(addresses)
+    }
+
+    pub fn pointers(&self) -> Result<BTreeMap<u64, u64>> {
+        let mut pointers = BTreeMap::new();
+        let object::File::MachO64(file) = &self.file else {
+            return Ok(pointers);
+        };
+        let endian = file.endian();
+        let segments: Vec<_> = file.segments().collect();
+        let mut commands = file.macho_load_commands()?;
+        while let Some(command) = commands.next()? {
+            if command.cmd() != macho::LC_DYLD_CHAINED_FIXUPS {
+                continue;
+            }
+            let command = command.data::<macho::LinkeditDataCommand<object::Endianness>>()?;
+            let fixups = command.chained_fixups(endian, file.data())?;
+            for chain in fixups.segments(endian)? {
+                let chain = chain?;
+                let segment = segments
+                    .get(chain.index() as usize)
+                    .ok_or("找不到链式指针数据段")?;
+                for fixup in chain.fixups(endian, self.base(), segment.data()?) {
+                    let (offset, fixup) = fixup?;
+                    if let object::read::macho::Fixup::Rebase(fixup) = fixup {
+                        pointers.insert(
+                            segment
+                                .address()
+                                .checked_add(offset)
+                                .ok_or("指针地址溢出")?,
+                            self.base()
+                                .checked_add(fixup.target_offset)
+                                .ok_or("指针目标溢出")?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(pointers)
     }
 
     pub fn contains(&self, offset: usize) -> bool {

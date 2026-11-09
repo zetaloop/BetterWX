@@ -119,7 +119,11 @@ impl Analysis for Scan {
             return Err("无法唯一定位聊天时间显示函数".into());
         };
         let short = functions(SHORT, &self.symbols, references);
-        let targets = image.calls(view)?;
+        let targets: Vec<_> = image
+            .calls(view)?
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect();
         let found: Vec<_> = targets
             .iter()
             .copied()
@@ -162,7 +166,7 @@ impl Analysis for Scan {
                     if image
                         .calls(&function)?
                         .iter()
-                        .any(|target| space.contains_key(target))
+                        .any(|(_, target)| space.contains_key(target))
                     {
                         found.push(target);
                     }
@@ -177,7 +181,12 @@ impl Analysis for Scan {
         let mut targets = BTreeSet::from([short, full]);
         for target in [short, full] {
             let function = image.function(target)?.ok_or("找不到时间格式函数")?;
-            targets.extend(image.calls(&function)?);
+            targets.extend(
+                image
+                    .calls(&function)?
+                    .into_iter()
+                    .map(|(_, target)| target),
+            );
         }
         let seconds = *self.symbols[SECONDS].first().ok_or("找不到秒格式字符串")?;
         let step = progress.activity("准备时间格式");

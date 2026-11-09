@@ -24,6 +24,9 @@ struct Scan {
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
+    if image.format() == object::BinaryFormat::MachO {
+        return Ok(Symbols::new());
+    }
     xlog::find(image, &[CHECK, LIMIT], progress)
 }
 
@@ -48,6 +51,9 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
+        if self.symbols.is_empty() {
+            return Ok(Vec::new());
+        }
         let found = functions(CHECK, &self.symbols, references)
             .values()
             .cloned()

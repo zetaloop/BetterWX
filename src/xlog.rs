@@ -20,7 +20,12 @@ pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Resul
     if names.is_empty() || names.iter().any(|name| name.is_empty()) {
         return Err("缺少日志符号名称".into());
     }
-    let found = image.find_many(names.iter().map(|name| (*name, name.as_bytes())), progress)?;
+    let found = image.find_many(
+        names
+            .iter()
+            .map(|name| (*name, format!("{name}\0").into_bytes())),
+        progress,
+    )?;
     image.query(names);
     Ok(found)
 }
