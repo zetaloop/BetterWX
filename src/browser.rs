@@ -32,20 +32,12 @@ struct Scan {
     symbols: Symbols,
 }
 
-fn names(image: &Image<'_>) -> [&'static str; 3] {
-    let names = [SET, WRITE, READ];
-    if image.format() == object::BinaryFormat::MachO {
-        names.map(|name| name.rsplit("::").next().expect("function name"))
-    } else {
-        names
-    }
-}
-
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
+    let names = xlog::names(image, [SET, WRITE, READ]);
     if image.format() == object::BinaryFormat::MachO {
-        xlog::literals(image, &names(image), progress)
+        xlog::literals(image, &names, progress)
     } else {
-        xlog::find(image, &names(image), progress)
+        xlog::find(image, &names, progress)
     }
 }
 
@@ -70,7 +62,7 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let [set, write, read] = names(image);
+        let [set, write, read] = xlog::names(image, [SET, WRITE, READ]);
         let setters = functions(set, &self.symbols, references);
         let [setter]: [_; 1] = setters
             .values()

@@ -29,17 +29,8 @@ struct Scan {
     symbols: Symbols,
 }
 
-fn names(image: &Image<'_>) -> [&'static str; 2] {
-    let names = [INIT, LAUNCH];
-    if image.format() == object::BinaryFormat::MachO {
-        names.map(|name| name.rsplit("::").next().expect("function name"))
-    } else {
-        names
-    }
-}
-
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    let [init, launch] = names(image);
+    let [init, launch] = xlog::names(image, [INIT, LAUNCH]);
     if image.format() == object::BinaryFormat::MachO {
         xlog::literals(image, &[launch, FILE], progress)
     } else {
@@ -68,7 +59,7 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let [_, launch] = names(image);
+        let [_, launch] = xlog::names(image, [INIT, LAUNCH]);
         let macos = image.format() == object::BinaryFormat::MachO;
         let sources = macos.then(|| functions(FILE, &self.symbols, references));
         let found = functions(launch, &self.symbols, references)
