@@ -211,6 +211,7 @@ pub const FEATURES: &[Feature] = &[
     login::FEATURE,
     credentials::FEATURE,
     revoke::FEATURE,
+    #[cfg(windows)]
     notify::FEATURE,
     time::FEATURE,
     timestamps::FEATURE,
