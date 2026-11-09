@@ -114,6 +114,12 @@ struct Reference {
 }
 
 impl References {
+    pub fn addresses(&self, name: &str) -> impl Iterator<Item = u64> {
+        self.names.iter().filter_map(move |(address, names)| {
+            names.iter().any(|value| value == name).then_some(*address)
+        })
+    }
+
     pub fn get(&self, address: u64) -> Option<impl Iterator<Item = &Range<u64>>> {
         self.targets.get(&address).map(|callers| {
             let first = match callers {

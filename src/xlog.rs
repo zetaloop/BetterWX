@@ -8,6 +8,14 @@ use crate::{
 
 pub type Records = BTreeMap<usize, BTreeMap<Vec<u8>, Vec<u64>>>;
 
+pub fn names<'a, const N: usize>(image: &Image<'_>, names: [&'a str; N]) -> [&'a str; N] {
+    if image.format() == object::BinaryFormat::MachO {
+        names.map(|name| name.rsplit("::").next().expect("function name"))
+    } else {
+        names
+    }
+}
+
 pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
     if names.is_empty() || names.iter().any(|name| name.is_empty()) {
         return Err("缺少日志符号名称".into());
