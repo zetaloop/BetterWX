@@ -1,6 +1,6 @@
 use exarmo_aarch64::{
-    BranchKind, Instruction, Mnemonic, ModifierKind, Operand, Reg, Shift_Lsl0_Lsl12, Writeback,
-    XRegZr, operands::Offset,
+    BranchKind, DynRegZr, Instruction, Mnemonic, ModifierKind, Operand, Reg, Shift_Lsl0_Lsl12,
+    Writeback, XRegZr, operands::Offset,
 };
 
 use super::{
@@ -277,7 +277,7 @@ fn trace(
                     (
                         _,
                         Offset::Reg {
-                            reg: Reg::X(register),
+                            reg: Reg::X(register) | Reg::WX(DynRegZr::X(register)),
                             modifier,
                         },
                     ) if modifier.is_none_or(|modifier| modifier.kind == ModifierKind::Lsl) => {

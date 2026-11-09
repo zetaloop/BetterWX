@@ -1,7 +1,5 @@
 use std::ops::Range;
 
-use iced_x86::code_asm::{CodeAssembler, eax, rbp, rsp};
-
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
@@ -76,35 +74,7 @@ impl Analysis for Scan {
         };
         let step = progress.activity("准备扩展组件补丁");
         // Init returns 3 when XWeb startup is deferred.
-        let (bytes, unwind) = match image.architecture() {
-            object::Architecture::X86_64 => {
-                let mut code = CodeAssembler::new(64)?;
-                if macos {
-                    code.push(rbp)?;
-                    code.mov(rbp, rsp)?;
-                }
-                code.mov(eax, 3)?;
-                if macos {
-                    code.pop(rbp)?;
-                }
-                code.ret()?;
-                let unwind = if macos {
-                    0x0100_0000_u32.to_le_bytes()
-                } else {
-                    [1, 0, 0, 0]
-                };
-                (code.assemble(function.start)?, unwind)
-            }
-            object::Architecture::Aarch64 => {
-                use dynasmrt::{VecAssembler, aarch64::Aarch64Relocation, dynasm};
-                let mut code =
-                    VecAssembler::<Aarch64Relocation>::new(usize::try_from(function.start)?);
-                dynasm!(code; .arch aarch64; mov w0, 3; ret);
-                (code.finalize()?, 0x0200_0000_u32.to_le_bytes())
-            }
-            _ => return Err("无法分析该架构的扩展组件".into()),
-        };
-        let edits = image.replace_function(function, bytes, &unwind)?;
+        let edits = image.return_value(function, Some(3))?;
         step.finish(format!(
             "{LAUNCH}；RVA 0x{:08X}；返回 3",
             function.start - image.base(),

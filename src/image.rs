@@ -752,6 +752,48 @@ impl<'a> Image<'a> {
         Ok(self.base() + u32::from_le_bytes(entry[8..].try_into()?) as u64)
     }
 
+    pub fn return_value(&self, function: &Range<u64>, value: Option<u32>) -> Result<Vec<Edit>> {
+        let unwind = match (self.architecture(), self.format()) {
+            (Architecture::X86_64, object::BinaryFormat::Pe) => 1_u32,
+            (Architecture::X86_64, object::BinaryFormat::MachO) => 0x0100_0000,
+            (Architecture::Aarch64, object::BinaryFormat::MachO) => 0x0200_0000,
+            _ => return Err("无法生成该映像的函数返回指令".into()),
+        };
+        let bytes = match self.architecture() {
+            Architecture::X86_64 => {
+                use iced_x86::code_asm::{CodeAssembler, eax, rbp, rsp};
+                let mut code = CodeAssembler::new(64)?;
+                let frame = self.format() == object::BinaryFormat::MachO;
+                if frame {
+                    code.push(rbp)?;
+                    code.mov(rbp, rsp)?;
+                }
+                match value {
+                    Some(0) => code.xor(eax, eax)?,
+                    Some(value) => code.mov(eax, value)?,
+                    None => {}
+                }
+                if frame {
+                    code.pop(rbp)?;
+                }
+                code.ret()?;
+                code.assemble(function.start)?
+            }
+            Architecture::Aarch64 => {
+                use dynasmrt::{DynasmApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
+                let mut code =
+                    VecAssembler::<Aarch64Relocation>::new(usize::try_from(function.start)?);
+                if let Some(value) = value {
+                    dynasm!(code; .arch aarch64; mov w0, value);
+                }
+                dynasm!(code; .arch aarch64; ret);
+                code.finalize()?
+            }
+            _ => unreachable!(),
+        };
+        self.replace_function(function, bytes, &unwind.to_le_bytes())
+    }
+
     pub fn replace_function(
         &self,
         function: &Range<u64>,
