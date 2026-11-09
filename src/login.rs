@@ -145,32 +145,7 @@ impl Analysis for Scan {
             BinaryFormat::Pe => BTreeMap::from([(init.start, init)]),
             BinaryFormat::MachO => {
                 let get = named(GET, SERVICE)?;
-                let calls = image.calls(&init)?;
-                let found: Vec<_> = calls
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, target))| *target == get.start)
-                    .map(|(index, (address, _))| (index, *address))
-                    .collect();
-                let [(index, start)] = found[..] else {
-                    return Err("无法唯一定位账号信息读取调用".into());
-                };
-                let end = calls
-                    .get(index + 1)
-                    .map_or(init.end, |(address, _)| *address);
-                let pointers = image.pointers()?;
-                let mut callbacks = BTreeMap::new();
-                for address in image.addresses(&(start..end))? {
-                    let Some(&target) = pointers.get(&(address + 0x30)) else {
-                        continue;
-                    };
-                    if let Some(function) = image.function(target)?
-                        && function.start == target
-                    {
-                        callbacks.insert(target, function);
-                    }
-                }
-                callbacks
+                callbacks(image, &init, get.start)?
             }
             _ => return Err("无法分析该映像的登录流程".into()),
         };
@@ -220,6 +195,39 @@ impl Analysis for Scan {
             bytes,
         }])])
     }
+}
+
+pub fn callbacks(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    target: u64,
+) -> Result<BTreeMap<u64, Range<u64>>> {
+    let calls = image.calls(function)?;
+    let found: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, callee))| *callee == target)
+        .map(|(index, (address, _))| (index, *address))
+        .collect();
+    let [(index, start)] = found[..] else {
+        return Err("无法唯一定位异步请求调用".into());
+    };
+    let end = calls
+        .get(index + 1)
+        .map_or(function.end, |(address, _)| *address);
+    let pointers = image.pointers()?;
+    let mut callbacks = BTreeMap::new();
+    for address in image.addresses(&(start..end))? {
+        let Some(&target) = pointers.get(&(address + 0x30)) else {
+            continue;
+        };
+        if let Some(function) = image.function(target)?
+            && function.start == target
+        {
+            callbacks.insert(target, function);
+        }
+    }
+    Ok(callbacks)
 }
 
 pub fn methods(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64, Vec<u64>>> {

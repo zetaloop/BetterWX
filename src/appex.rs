@@ -65,7 +65,8 @@ impl Analysis for Scan {
         // Init returns 3 when XWeb startup is deferred.
         code.mov(eax, 3)?;
         code.ret()?;
-        let edits = image.replace_function(function, &mut code, &[1, 0, 0, 0])?;
+        let edits =
+            image.replace_function(function, code.assemble(function.start)?, &[1, 0, 0, 0])?;
         step.finish(format!(
             "{LAUNCH}；RVA 0x{:08X}；返回 3",
             function.start - image.base(),

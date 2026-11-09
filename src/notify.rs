@@ -881,7 +881,7 @@ fn finish(
         )
         .into());
     }
-    let mut edits = image.replace_function(function, &mut code, unwind)?;
+    let mut edits = image.replace_function(function, code.assemble(function.start)?, unwind)?;
     for (address, bytes) in constants.entries.into_iter().rev() {
         let offset = image.offset(address)?;
         edits.push(Edit {

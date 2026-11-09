@@ -476,10 +476,14 @@ fn prepare(
     group.db(PREFIX.as_bytes())?;
     edits.extend(image.replace_function(
         &bridge,
-        &mut assembler,
+        assembler.assemble(bridge.start)?,
         &[1, 5, 2, 0, 5, 0x52, 1, 0x60],
     )?);
-    edits.extend(image.replace_function(&cleanup, &mut group, &[1, 4, 1, 0, 4, 0x42, 0, 0])?);
+    edits.extend(image.replace_function(
+        &cleanup,
+        group.assemble(cleanup.start)?,
+        &[1, 4, 1, 0, 4, 0x42, 0, 0],
+    )?);
     for index in delete_sites {
         edits.push(call_patch(image, &root[index], bridge.start)?);
         step.record(format!(

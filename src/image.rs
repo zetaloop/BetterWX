@@ -10,7 +10,7 @@ use std::{
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FastFormatter, Instruction,
-    InstructionBlock, InstructionInfoFactory, Mnemonic, OpKind, Register, code_asm::CodeAssembler,
+    InstructionBlock, InstructionInfoFactory, Mnemonic, OpKind, Register,
 };
 use object::endian::LittleEndian as LE;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64, Section};
@@ -230,6 +230,7 @@ pub struct Image<'a> {
     end: u64,
     readonly: Vec<(u64, &'a [u8])>,
     functions: OnceCell<std::result::Result<Arc<[Range<u64>]>, String>>,
+    pointers: OnceCell<std::result::Result<BTreeMap<u64, u64>, String>>,
     pub logs: OnceCell<std::result::Result<Records, String>>,
     queries: RefCell<BTreeSet<String>>,
 }
@@ -310,6 +311,7 @@ impl<'a> Image<'a> {
                     end,
                     readonly,
                     functions: OnceCell::new(),
+                    pointers: OnceCell::new(),
                     logs: OnceCell::new(),
                     queries: RefCell::default(),
                 })
@@ -393,7 +395,14 @@ impl<'a> Image<'a> {
         Ok(addresses)
     }
 
-    pub fn pointers(&self) -> Result<BTreeMap<u64, u64>> {
+    pub fn pointers(&self) -> Result<&BTreeMap<u64, u64>> {
+        self.pointers
+            .get_or_init(|| self.read_pointers().map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(|error| error.clone().into())
+    }
+
+    fn read_pointers(&self) -> Result<BTreeMap<u64, u64>> {
         let mut pointers = BTreeMap::new();
         let object::File::MachO64(file) = &self.file else {
             return Ok(pointers);
@@ -678,10 +687,9 @@ impl<'a> Image<'a> {
     pub fn replace_function(
         &self,
         function: &Range<u64>,
-        code: &mut CodeAssembler,
+        bytes: Vec<u8>,
         unwind: &[u8],
     ) -> Result<Vec<Edit>> {
-        let bytes = code.assemble(function.start)?;
         let size = usize::try_from(function.end - function.start)?;
         if bytes.len() > size {
             return Err(format!(
@@ -696,6 +704,11 @@ impl<'a> Image<'a> {
             range: offset..offset + bytes.len(),
             bytes,
         }];
+        if self.format() == object::BinaryFormat::MachO {
+            edits
+                .push(self.compact_unwind(function.start, u32::from_le_bytes(unwind.try_into()?))?);
+            return Ok(edits);
+        }
         let address = self.unwind_info(function.start)?;
         if self.data(address, unwind.len())? != unwind {
             let header = self.data(address, 4)?;
@@ -720,6 +733,92 @@ impl<'a> Image<'a> {
             });
         }
         Ok(edits)
+    }
+
+    fn compact_unwind(&self, address: u64, encoding: u32) -> Result<Edit> {
+        use object::{U16, U32, read::ReadRef};
+
+        let section = self
+            .file
+            .section_by_name("__unwind_info")
+            .ok_or("找不到函数展开表")?;
+        let data = section.data()?;
+        let header = data
+            .read_at::<[U32<LE>; 7]>(0)
+            .map_err(|()| "无法读取函数展开表")?;
+        if header[0].get(LE) != 1 {
+            return Err("无法识别函数展开表".into());
+        }
+        let common = data
+            .read_slice_at::<U32<LE>>(u64::from(header[1].get(LE)), header[2].get(LE) as usize)
+            .map_err(|()| "无法读取共享展开编码")?;
+        let indexes = data
+            .read_slice_at::<[U32<LE>; 3]>(u64::from(header[5].get(LE)), header[6].get(LE) as usize)
+            .map_err(|()| "无法读取展开索引")?;
+        let rva = u32::try_from(address - self.base())?;
+        let index = indexes
+            .partition_point(|entry| entry[0].get(LE) <= rva)
+            .checked_sub(1)
+            .ok_or("找不到函数展开索引")?;
+        let page = u64::from(indexes[index][1].get(LE));
+        let kind = data
+            .read_at::<U32<LE>>(page)
+            .map_err(|()| "无法读取展开页")?
+            .get(LE);
+        let header = data
+            .read_at::<[U16<LE>; 2]>(page + 4)
+            .map_err(|()| "无法读取展开页索引")?;
+        let start = page + u64::from(header[0].get(LE));
+        let count = usize::from(header[1].get(LE));
+        let (position, value) = match kind {
+            2 => {
+                let entries = data
+                    .read_slice_at::<[U32<LE>; 2]>(start, count)
+                    .map_err(|()| "无法读取函数展开记录")?;
+                let index = entries
+                    .iter()
+                    .position(|entry| entry[0].get(LE) == rva)
+                    .ok_or("找不到函数展开记录")?;
+                (start + index as u64 * 8 + 4, encoding)
+            }
+            3 => {
+                let entries = data
+                    .read_slice_at::<U32<LE>>(start, count)
+                    .map_err(|()| "无法读取函数展开记录")?;
+                let base = indexes[index][0].get(LE);
+                let index = entries
+                    .iter()
+                    .position(|entry| {
+                        u64::from(base) + u64::from(entry.get(LE) & 0x00ff_ffff) == u64::from(rva)
+                    })
+                    .ok_or("找不到函数展开记录")?;
+                let header = data
+                    .read_at::<[U16<LE>; 2]>(page + 8)
+                    .map_err(|()| "无法读取展开编码索引")?;
+                let local = data
+                    .read_slice_at::<U32<LE>>(
+                        page + u64::from(header[0].get(LE)),
+                        usize::from(header[1].get(LE)),
+                    )
+                    .map_err(|()| "无法读取展开编码")?;
+                let code = common
+                    .iter()
+                    .chain(local)
+                    .position(|value| value.get(LE) == encoding)
+                    .ok_or("找不到对应的函数展开编码")?;
+                let code = u32::from(u8::try_from(code)?);
+                (
+                    start + index as u64 * 4,
+                    (entries[index].get(LE) & 0x00ff_ffff) | (code << 24),
+                )
+            }
+            _ => return Err("无法识别函数展开页".into()),
+        };
+        let offset = self.offset(section.address() + position)?;
+        Ok(Edit {
+            range: offset..offset + 4,
+            bytes: value.to_le_bytes().to_vec(),
+        })
     }
 
     pub fn exception_states(&self, address: u64) -> Result<Vec<ExceptionState>> {
