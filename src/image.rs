@@ -27,11 +27,35 @@ use crate::{
     xlog::{self, Records},
 };
 
-mod arm64;
+pub mod arm64;
 mod constants;
 mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
+
+struct CompactUnwind {
+    offset: usize,
+    encoding: u32,
+    compressed: Option<(u32, Vec<u32>)>,
+}
+
+impl CompactUnwind {
+    fn edit(&self, encoding: u32) -> Result<Edit> {
+        let value = if let Some((entry, encodings)) = &self.compressed {
+            let index = encodings
+                .iter()
+                .position(|value| *value == encoding)
+                .ok_or("找不到对应的函数展开编码")?;
+            (entry & 0x00ff_ffff) | (u32::from(u8::try_from(index)?) << 24)
+        } else {
+            encoding
+        };
+        Ok(Edit {
+            range: self.offset..self.offset + 4,
+            bytes: value.to_le_bytes().to_vec(),
+        })
+    }
+}
 
 pub struct ExceptionState {
     pub instruction: u64,
@@ -48,11 +72,15 @@ pub struct ExceptionSite {
 
 impl ExceptionSite {
     pub fn clear(&self, function: u64, end: u64) -> Result<Edit> {
+        self.edit(function, self.range.start..end, 0)
+    }
+
+    pub fn edit(&self, function: u64, range: Range<u64>, landing: u64) -> Result<Edit> {
         let mut bytes = Vec::new();
         for mut value in [
-            self.range.start - function,
-            end - self.range.start,
-            0,
+            range.start - function,
+            range.end - range.start,
+            if landing == 0 { 0 } else { landing - function },
             self.action,
         ] {
             loop {
@@ -752,6 +780,43 @@ impl<'a> Image<'a> {
         Ok(self.base() + u32::from_le_bytes(entry[8..].try_into()?) as u64)
     }
 
+    pub fn prologue(&self, function: &Range<u64>) -> Result<usize> {
+        match (self.architecture(), self.format()) {
+            (Architecture::X86_64, object::BinaryFormat::Pe) => {
+                let header = self.data(self.unwind_info(function.start)?, 4)?;
+                Ok(usize::from(header[1]))
+            }
+            (Architecture::X86_64, object::BinaryFormat::MachO) => {
+                let encoding = self.compact_unwind(function.start)?.encoding;
+                let mode = encoding & 0x0f00_0000;
+                if !matches!(mode, 0x0100_0000 | 0x0200_0000 | 0x0300_0000) {
+                    return Err(format!("无法重排展开编码 {encoding:#010x}").into());
+                }
+                let body = self.instructions(function)?;
+                let mut size: usize = body
+                    .iter()
+                    .take_while(|instruction| match instruction.mnemonic() {
+                        Mnemonic::Push | Mnemonic::Nop | Mnemonic::Endbr64 => true,
+                        Mnemonic::Mov => {
+                            instruction.op0_register() == Register::RBP
+                                && instruction.op1_register() == Register::RSP
+                        }
+                        Mnemonic::Sub | Mnemonic::And => {
+                            instruction.op0_register() == Register::RSP
+                        }
+                        _ => false,
+                    })
+                    .map(|instruction| instruction.len())
+                    .sum();
+                if mode == 0x0300_0000 {
+                    size = size.max(((encoding >> 16) & 0xff) as usize + 4);
+                }
+                Ok(size)
+            }
+            _ => Err("无法读取该映像的函数序言".into()),
+        }
+    }
+
     pub fn return_value(&self, function: &Range<u64>, value: Option<u32>) -> Result<Vec<Edit>> {
         let unwind = match (self.architecture(), self.format()) {
             (Architecture::X86_64, object::BinaryFormat::Pe) => 1_u32,
@@ -815,8 +880,10 @@ impl<'a> Image<'a> {
             bytes,
         }];
         if self.format() == object::BinaryFormat::MachO {
-            edits
-                .push(self.compact_unwind(function.start, u32::from_le_bytes(unwind.try_into()?))?);
+            edits.push(
+                self.compact_unwind(function.start)?
+                    .edit(u32::from_le_bytes(unwind.try_into()?))?,
+            );
             return Ok(edits);
         }
         let address = self.unwind_info(function.start)?;
@@ -845,7 +912,7 @@ impl<'a> Image<'a> {
         Ok(edits)
     }
 
-    fn compact_unwind(&self, address: u64, encoding: u32) -> Result<Edit> {
+    fn compact_unwind(&self, address: u64) -> Result<CompactUnwind> {
         use object::{U16, U32, read::ReadRef};
 
         let section = self
@@ -880,7 +947,7 @@ impl<'a> Image<'a> {
             .map_err(|()| "无法读取展开页索引")?;
         let start = page + u64::from(header[0].get(LE));
         let count = usize::from(header[1].get(LE));
-        let (position, value) = match kind {
+        let (position, encoding, compressed) = match kind {
             2 => {
                 let entries = data
                     .read_slice_at::<[U32<LE>; 2]>(start, count)
@@ -889,7 +956,11 @@ impl<'a> Image<'a> {
                     .iter()
                     .position(|entry| entry[0].get(LE) == rva)
                     .ok_or("找不到函数展开记录")?;
-                (start + index as u64 * 8 + 4, encoding)
+                (
+                    start + index as u64 * 8 + 4,
+                    entries[index][1].get(LE),
+                    None,
+                )
             }
             3 => {
                 let entries = data
@@ -911,23 +982,24 @@ impl<'a> Image<'a> {
                         usize::from(header[1].get(LE)),
                     )
                     .map_err(|()| "无法读取展开编码")?;
-                let code = common
+                let encodings: Vec<_> = common
                     .iter()
                     .chain(local)
-                    .position(|value| value.get(LE) == encoding)
-                    .ok_or("找不到对应的函数展开编码")?;
-                let code = u32::from(u8::try_from(code)?);
-                (
-                    start + index as u64 * 4,
-                    (entries[index].get(LE) & 0x00ff_ffff) | (code << 24),
-                )
+                    .map(|value| value.get(LE))
+                    .collect();
+                let entry = entries[index].get(LE);
+                let encoding = *encodings
+                    .get((entry >> 24) as usize)
+                    .ok_or("函数展开编码索引无效")?;
+                (start + index as u64 * 4, encoding, Some((entry, encodings)))
             }
             _ => return Err("无法识别函数展开页".into()),
         };
         let offset = self.offset(section.address() + position)?;
-        Ok(Edit {
-            range: offset..offset + 4,
-            bytes: value.to_le_bytes().to_vec(),
+        Ok(CompactUnwind {
+            offset,
+            encoding,
+            compressed,
         })
     }
 
@@ -961,10 +1033,9 @@ impl<'a> Image<'a> {
         let entries = data
             .read_slice_at::<[U32<LE>; 2]>(u64::from(start), size as usize / 8)
             .map_err(|()| "无法读取异常索引")?;
-        let entry = entries
-            .iter()
-            .find(|entry| entry[0].get(LE) == rva)
-            .ok_or("找不到函数异常表")?;
+        let Some(entry) = entries.iter().find(|entry| entry[0].get(LE) == rva) else {
+            return Ok(Vec::new());
+        };
         let table = self.base() + u64::from(entry[1].get(LE));
         let data = self
             .sections()?
@@ -1080,8 +1151,7 @@ impl<'a> Image<'a> {
             )
             .into());
         }
-        let unwind = self.data(self.unwind_info(function.start)?, 4)?;
-        let prologue = usize::from(unwind[1]);
+        let prologue = self.prologue(function)?;
         if bytes.get(..prologue) != Some(self.data(function.start, prologue)?) {
             return Err("重排后的函数序言与展开信息不符".into());
         }
@@ -1103,19 +1173,42 @@ impl<'a> Image<'a> {
             range: offset..offset + bytes.len(),
             bytes,
         }];
-        for state in self.exception_states(function.start)? {
-            if !function.contains(&state.instruction) && state.instruction != function.end {
-                continue;
+        match self.format() {
+            object::BinaryFormat::Pe => {
+                for state in self.exception_states(function.start)? {
+                    if !function.contains(&state.instruction) && state.instruction != function.end {
+                        continue;
+                    }
+                    let address = *locations
+                        .get(&state.instruction)
+                        .ok_or("找不到异常状态对应的指令")?;
+                    if address != state.instruction {
+                        edits.push(Edit {
+                            range: state.offset..state.offset + 4,
+                            bytes: u32::try_from(address - self.base())?.to_le_bytes().to_vec(),
+                        });
+                    }
+                }
             }
-            let address = *locations
-                .get(&state.instruction)
-                .ok_or("找不到异常状态对应的指令")?;
-            if address != state.instruction {
-                edits.push(Edit {
-                    range: state.offset..state.offset + 4,
-                    bytes: u32::try_from(address - self.base())?.to_le_bytes().to_vec(),
-                });
+            object::BinaryFormat::MachO => {
+                for site in self.exception_sites(function.start)? {
+                    let start = *locations
+                        .get(&site.range.start)
+                        .ok_or("找不到异常调用范围起点")?;
+                    let end = *locations
+                        .get(&site.range.end)
+                        .ok_or("找不到异常调用范围终点")?;
+                    let landing = if site.landing == 0 {
+                        0
+                    } else {
+                        *locations.get(&site.landing).ok_or("找不到异常清理入口")?
+                    };
+                    if (start..end) != site.range || landing != site.landing {
+                        edits.push(site.edit(function.start, start..end, landing)?);
+                    }
+                }
             }
+            _ => return Err("无法重排该映像的异常信息".into()),
         }
         Ok(edits)
     }

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, Instruction, MemoryOperand, Mnemonic, OpKind, Register,
@@ -8,10 +11,12 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, argument, functions},
     progress::Progress,
     xlog,
 };
+
+mod arm64;
 
 const IMAGE: &str = "kernel::manager::ImageMessageHandler::HandlePredownloadOnAddMessage";
 const VIDEO: &str = "virtual kernel::manager::VideoMessageHandler::CoHandleReceiveAddMessage";
@@ -30,6 +35,15 @@ const TRANSFERS: &[&str] = &[
     "virtual kernel::manager::MessageFileResourceDownloadTask::ResumeDownloadTask",
 ];
 
+const CONTEXTS: &[(&str, &str)] = &[
+    (VIDEO, "video_message_handler.cc"),
+    (LOAD, "predownload_tasks"),
+    (RESUME, "message_resource_download_task.cc"),
+    (TRANSFERS[0], "message_image_resource_download_task.cc"),
+    (TRANSFERS[1], "message_video_resource_download_task.cc"),
+    (TRANSFERS[2], "message_file_resource_download_task.cc"),
+];
+
 pub const FEATURE: Feature = Feature {
     id: "resources",
     name: "防止文件过期",
@@ -45,10 +59,22 @@ struct Scan {
     symbols: Symbols,
 }
 
+fn names() -> impl Iterator<Item = &'static str> {
+    [IMAGE, VIDEO, DOWNLOAD, ALL, SAVE, LOAD, RESUME, NOTIFY]
+        .into_iter()
+        .chain(TRANSFERS.iter().copied())
+}
+
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    let mut names = vec![IMAGE, VIDEO, DOWNLOAD, ALL, SAVE, LOAD, RESUME, NOTIFY];
-    names.extend_from_slice(TRANSFERS);
-    xlog::find(image, &names, progress)
+    let mut names: Vec<_> = names().map(|name| xlog::names(image, [name])[0]).collect();
+    match image.format() {
+        object::BinaryFormat::Pe => xlog::find(image, &names, progress),
+        object::BinaryFormat::MachO => {
+            names.extend(CONTEXTS.iter().map(|(_, context)| *context));
+            xlog::literals(image, &names, progress)
+        }
+        _ => Err("无法分析该映像的资源下载流程".into()),
+    }
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
@@ -74,6 +100,11 @@ fn calls(body: &[Instruction], target: u64) -> Vec<usize> {
 }
 
 fn getters(image: &Image<'_>, body: &[Instruction]) -> Result<Vec<usize>> {
+    let receiver = match image.format() {
+        object::BinaryFormat::Pe => Register::RCX,
+        object::BinaryFormat::MachO => Register::RDI,
+        _ => return Err("无法识别字段读取的调用约定".into()),
+    };
     let mut found = Vec::new();
     for (index, instruction) in body.iter().enumerate() {
         if instruction.code() != Code::Call_rel32_64 {
@@ -82,14 +113,35 @@ fn getters(image: &Image<'_>, body: &[Instruction]) -> Result<Vec<usize>> {
         let target = instruction.near_branch_target();
         let bytes = image.data(target, 8)?;
         let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
-        let value = decoder.decode();
-        if value.code() == Code::Mov_r32_rm32
-            && value.op0_register() == Register::EAX
-            && value.op1_kind() == OpKind::Memory
-            && value.memory_base() == Register::RCX
-            && value.memory_index() == Register::None
-            && decoder.decode().code() == Code::Retnq
+        let mut value = decoder.decode();
+        let framed = value.code() == Code::Push_r64 && value.op0_register() == Register::RBP;
+        if framed {
+            let frame = decoder.decode();
+            if frame.mnemonic() != Mnemonic::Mov
+                || frame.op0_register() != Register::RBP
+                || frame.op1_register() != Register::RSP
+            {
+                continue;
+            }
+            let address = decoder.ip();
+            decoder = Decoder::with_ip(64, image.data(address, 8)?, address, DecoderOptions::NONE);
+            value = decoder.decode();
+        }
+        if value.code() != Code::Mov_r32_rm32
+            || value.op0_register() != Register::EAX
+            || value.op1_kind() != OpKind::Memory
+            || value.memory_base() != receiver
+            || value.memory_index() != Register::None
         {
+            continue;
+        }
+        if framed {
+            let frame = decoder.decode();
+            if frame.code() != Code::Pop_r64 || frame.op0_register() != Register::RBP {
+                continue;
+            }
+        }
+        if decoder.decode().code() == Code::Retnq {
             found.push(index);
         }
     }
@@ -152,8 +204,7 @@ fn reencode(
     function: &Range<u64>,
     body: &mut [Instruction],
 ) -> Result<Vec<Edit>> {
-    let header = image.data(image.unwind_info(function.start)?, 4)?;
-    let prologue = function.start + u64::from(header[1]);
+    let prologue = function.start + image.prologue(function)? as u64;
     for instruction in body.iter_mut() {
         if instruction.ip() >= prologue && instruction.mnemonic() == Mnemonic::Nop {
             assign(instruction, Instruction::with(Code::Zero_bytes));
@@ -187,35 +238,89 @@ fn receive(image: &Image<'_>, body: &[Instruction], download: u64, all: u64) -> 
         .rev()
         .find(|&index| matches!(body[index].mnemonic(), Mnemonic::Jne | Mnemonic::Jle))
         .ok_or("找不到收件预下载的条件分支")?;
-    let priority = body[end + 1..first]
-        .iter()
-        .rev()
-        .find(|instruction| {
-            instruction.code() == Code::Mov_rm32_r32
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_base() == Register::RSP
-                && instruction.memory_displacement64() == 32
-        })
-        .ok_or("找不到收件下载的优先级参数")?
-        .op1_register();
     let mut code = CodeAssembler::new(64)?;
-    code.add_instruction(Instruction::with2(Code::Mov_r32_imm32, priority, 300u32)?)?;
-    if downloads.len() == 2 {
-        let value = body[last + 1..end]
-            .iter()
-            .find(|instruction| instruction.mnemonic() != Mnemonic::Nop)
-            .ok_or("找不到原图预下载条件")?;
-        if value.mnemonic() != Mnemonic::Mov || value.op1_register() != Register::EAX {
-            return Err("无法识别原图预下载条件".into());
+    let mut edits = Vec::new();
+    let resource = match image.format() {
+        object::BinaryFormat::Pe => {
+            let priority = body[end + 1..first]
+                .iter()
+                .rev()
+                .find(|instruction| {
+                    instruction.code() == Code::Mov_rm32_r32
+                        && instruction.op0_kind() == OpKind::Memory
+                        && instruction.memory_base() == Register::RSP
+                        && instruction.memory_displacement64() == 32
+                })
+                .ok_or("找不到收件下载的优先级参数")?
+                .op1_register();
+            code.add_instruction(Instruction::with2(Code::Mov_r32_imm32, priority, 300u32)?)?;
+            if downloads.len() == 2 {
+                let value = body[last + 1..end]
+                    .iter()
+                    .find(|instruction| instruction.mnemonic() != Mnemonic::Nop)
+                    .ok_or("找不到原图预下载条件")?;
+                if value.mnemonic() != Mnemonic::Mov || value.op1_register() != Register::EAX {
+                    return Err("无法识别原图预下载条件".into());
+                }
+                let register = value.op0_register();
+                code.add_instruction(Instruction::with2(Code::Xor_r32_rm32, register, register)?)?;
+            }
+            Register::R9D
         }
-        let register = value.op0_register();
-        code.add_instruction(Instruction::with2(Code::Xor_r32_rm32, register, register)?)?;
-    }
-    let resource = &body[first - 1];
-    if resource.code() != Code::Mov_r32_imm32 || resource.op0_register() != Register::R9D {
+        object::BinaryFormat::MachO => {
+            let priority = unique(
+                body[last + 1..first]
+                    .iter()
+                    .filter(|instruction| {
+                        instruction.code() == Code::Mov_r32_imm32
+                            && instruction.immediate32() == 400
+                    })
+                    .copied()
+                    .collect(),
+                "收件下载的优先级参数",
+            )?;
+            if priority.ip() < body[end].ip() {
+                code.add_instruction(Instruction::with2(
+                    Code::Mov_r32_imm32,
+                    priority.op0_register(),
+                    300u32,
+                )?)?;
+            } else {
+                for instruction in &body[end + 1..first] {
+                    if instruction.code() == Code::Mov_r32_imm32
+                        && matches!(instruction.immediate32(), 390 | 400)
+                    {
+                        let mut priority = *instruction;
+                        priority.set_immediate32(300);
+                        edits.push(replace(image, instruction, priority)?);
+                    }
+                }
+            }
+            if downloads.len() == 2 {
+                let register = unique(
+                    body[last + 1..end]
+                        .windows(2)
+                        .filter_map(|window| {
+                            (window[0].mnemonic() == Mnemonic::Test
+                                && window[0].op0_register() == Register::EAX
+                                && window[0].op1_register() == Register::EAX
+                                && window[1].mnemonic() == Mnemonic::Setg)
+                                .then_some(window[1].op0_register().full_register32())
+                        })
+                        .collect(),
+                    "原图预下载条件",
+                )?;
+                code.add_instruction(Instruction::with2(Code::Xor_r32_rm32, register, register)?)?;
+            }
+            Register::ECX
+        }
+        _ => return Err("无法识别收件下载的调用约定".into()),
+    };
+    let resource = argument(body, first, resource)?;
+    if resource.code() != Code::Mov_r32_imm32 {
         return Err("无法识别收件下载的资源类型参数".into());
     }
-    Ok(vec![
+    edits.extend([
         patch(
             image,
             body[start].ip()..body[end].next_ip(),
@@ -223,11 +328,12 @@ fn receive(image: &Image<'_>, body: &[Instruction], download: u64, all: u64) -> 
         )?,
         replace(
             image,
-            resource,
-            Instruction::with2(Code::Mov_r32_imm32, Register::R9D, 0u32)?,
+            &resource,
+            Instruction::with2(Code::Mov_r32_imm32, resource.op0_register(), 0u32)?,
         )?,
         redirect(image, &body[first], all)?,
-    ])
+    ]);
+    Ok(edits)
 }
 
 fn download_all(
@@ -247,32 +353,37 @@ fn download_all(
         .filter(|(_, instruction)| instruction.mnemonic() != Mnemonic::Nop)
         .map(|(index, instruction)| (call + 1 + index, *instruction))
         .collect::<Vec<_>>();
-    let [(receiver, _), (result, output), (future, input)] = arguments[..] else {
+    let [first, second, third] = arguments[..] else {
         return Err("无法识别资源下载结果参数".into());
     };
-    if output.mnemonic() != Mnemonic::Mov
-        || output.op0_register() != Register::RDX
-        || output.op1_kind() != OpKind::Register
+    let (output, result, future) = match image.format() {
+        object::BinaryFormat::Pe => (second.1, Register::RDX, Register::R8),
+        object::BinaryFormat::MachO => (first.1, Register::RDI, Register::RDX),
+        _ => return Err("无法识别资源下载结果的调用约定".into()),
+    };
+    let input = third.1;
+    if output.op0_register() != result
+        || !matches!(output.mnemonic(), Mnemonic::Mov | Mnemonic::Lea)
         || input.mnemonic() != Mnemonic::Mov
-        || input.op0_register() != Register::R8
+        || input.op0_register() != future
         || input.op1_kind() != OpKind::Register
     {
         return Err("无法识别资源下载结果存储".into());
     }
     let destination = (0..call)
         .rev()
-        .find(|&index| body[index].op0_register() == Register::RDX)
+        .find(|&index| body[index].op0_register() == result)
         .ok_or("找不到资源下载输出参数")?;
     if body[destination].mnemonic() != Mnemonic::Mov {
         return Err("无法识别资源下载输出参数".into());
     }
-    body[destination].set_op1_register(output.op1_register());
+    assign(&mut body[destination], output);
     body[call].set_near_branch64(coroutine);
     assign(
-        &mut body[receiver],
+        &mut body[first.0],
         Instruction::with2(Code::Xor_r32_rm32, Register::EAX, Register::EAX)?,
     );
-    for (index, displacement) in [(result, 0), (future, 8)] {
+    for (index, displacement) in [(second.0, 0), (third.0, 8)] {
         assign(
             &mut body[index],
             Instruction::with2(
@@ -284,7 +395,7 @@ fn download_all(
     }
     assign(&mut body[await_call], Instruction::with(Code::Zero_bytes));
     let check = unique(
-        body.windows(3)
+        body.windows(2)
             .enumerate()
             .filter_map(|(index, window)| {
                 (window[0].code() == Code::Mov_r32_rm32
@@ -292,23 +403,32 @@ fn download_all(
                     && window[0].memory_displacement64() == 4
                     && window[1].code() == Code::Or_r32_rm32
                     && window[1].memory_base() == window[0].memory_base()
-                    && window[1].memory_displacement64() == 0
-                    && window[2].mnemonic() == Mnemonic::Jne)
+                    && window[1].memory_displacement64() == 0)
                     .then_some(index)
             })
             .collect(),
         "完整资源下载的完成条件",
     )?;
-    let failure = body[check + 2].near_branch_target();
-    let next = body[check + 2].next_ip();
     let pointer = body[check + 1].memory_base();
-    body[check + 2].set_code(Code::Je_rel32_64);
-    body[check + 2].set_near_branch64(next);
+    let branch = (check + 2..body.len())
+        .find(|&index| {
+            body[index].mnemonic() != Mnemonic::Nop
+                && !(body[index].mnemonic() == Mnemonic::Lea
+                    && body[index].op0_register() != pointer)
+        })
+        .ok_or("找不到完整资源下载的结果分支")?;
+    if body[branch].mnemonic() != Mnemonic::Jne {
+        return Err("无法识别完整资源下载的结果分支".into());
+    }
+    let failure = body[branch].near_branch_target();
+    let next = body[branch].next_ip();
+    body[branch].set_code(Code::Je_rel32_64);
+    body[branch].set_near_branch64(next);
     // The native coroutine reports queued work as (5500, 9).
     insert(
         image,
         &mut body,
-        check + 3,
+        branch + 1,
         vec![
             Instruction::with2(
                 Code::Cmp_rm32_imm32,
@@ -328,13 +448,18 @@ fn download_all(
 }
 
 fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
+    let (parameter, displacement) = match image.format() {
+        object::BinaryFormat::Pe => (Register::R8D, 0x1c0),
+        object::BinaryFormat::MachO => (Register::EDX, 0x1a8),
+        _ => return Err("无法识别任务查询的调用约定".into()),
+    };
     let body = image.instructions(function)?;
     let query = unique(
         body.windows(2)
             .enumerate()
             .filter_map(|(index, window)| {
                 (window[0].code() == Code::Mov_r32_imm32
-                    && window[0].op0_register() == Register::R8D
+                    && window[0].op0_register() == parameter
                     && window[0].immediate32() == 400
                     && window[1].code() == Code::Call_rel32_64)
                     .then_some(index)
@@ -345,7 +470,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let mut edits = vec![replace(
         image,
         &body[query],
-        Instruction::with2(Code::Mov_r32_imm32, Register::R8D, 0u32)?,
+        Instruction::with2(Code::Mov_r32_imm32, parameter, 0u32)?,
     )?];
     let size = unique(
         body.windows(2)
@@ -384,7 +509,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             .filter_map(|(index, window)| {
                 (window[0].code() == Code::Cmp_rm32_r32
                     && window[0].op0_kind() == OpKind::Memory
-                    && window[0].memory_displacement64() == 0x1c0
+                    && window[0].memory_displacement64() == displacement
                     && window[1].mnemonic() == Mnemonic::Jne)
                     .then_some(index)
             })
@@ -453,8 +578,30 @@ fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
 fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<Edit>> {
     let function = &found[RESUME];
     let mut body = image.instructions(function)?;
+    let (parameters, returned, base, tail) = match image.format() {
+        object::BinaryFormat::Pe => (
+            &[Register::RCX, Register::RDX, Register::R8, Register::R9][..],
+            Register::RDX,
+            0x68,
+            15_i32,
+        ),
+        object::BinaryFormat::MachO => (
+            &[
+                Register::RDI,
+                Register::RSI,
+                Register::RDX,
+                Register::RCX,
+                Register::R8,
+                Register::R9,
+            ][..],
+            Register::RDI,
+            0x70,
+            0_i32,
+        ),
+        _ => return Err("无法识别下载任务的调用约定".into()),
+    };
     let mut methods = BTreeMap::new();
-    for offset in [0x68, 0x70] {
+    for offset in [base, base + 8] {
         let index = unique(
             body.iter()
                 .enumerate()
@@ -469,21 +616,24 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
         )?;
         methods.insert(offset, index);
     }
-    let check = methods[&0x68];
-    let transfer = methods[&0x70];
-    let receiver = body[check - 2];
-    let table = body[check - 3];
-    let output = body[transfer - 3];
+    let check = methods[&base];
+    let transfer = methods[&(base + 8)];
+    let receiver = argument(&body, check, parameters[0])?;
+    let table = argument(&body, check, Register::RAX)?;
+    let checked = argument(&body, check, parameters[1])?;
+    let start = receiver.ip().min(table.ip()).min(checked.ip());
+    let mut output = argument(&body, transfer, returned)?;
+    if output.mnemonic() == Mnemonic::Mov && output.op1_kind() == OpKind::Register {
+        output = argument(&body, transfer, output.op1_register())?;
+    }
     if receiver.mnemonic() != Mnemonic::Mov
-        || receiver.op0_register() != Register::RCX
         || receiver.op1_kind() != OpKind::Register
         || table.code() != Code::Mov_r64_rm64
-        || table.op0_register() != Register::RAX
         || table.memory_base() != receiver.op1_register()
         || table.memory_displacement64() != 0
         || output.code() != Code::Lea_r64_m
-        || body[transfer - 1].op0_register() != Register::RDX
-        || body[transfer - 1].op1_register() != output.op0_register()
+        || !matches!(output.memory_base(), Register::RSP | Register::RBP)
+        || output.memory_index() != Register::None
     {
         return Err("无法识别下载任务调用参数".into());
     }
@@ -495,24 +645,44 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
         .find(|instruction| {
             instruction.code() == Code::Mov_r64_rm64
                 && instruction.op0_register() == Register::RCX
-                && instruction.memory_base() == task
+                && (instruction.memory_base() == task || instruction.memory_base() == parameters[0])
         })
         .ok_or("找不到下载任务资源信息")?;
-    let result = image
-        .instructions(&found[ALL])?
-        .iter()
-        .find(|instruction| instruction.code() == Code::Call_rel32_64)
-        .ok_or("找不到下载结果构造函数")?
-        .near_branch_target();
-    let prefix = vec![
+    let result = match image.format() {
+        object::BinaryFormat::Pe => image
+            .instructions(&found[ALL])?
+            .iter()
+            .find(|instruction| instruction.code() == Code::Call_rel32_64)
+            .ok_or("找不到下载结果构造函数")?
+            .near_branch_target(),
+        object::BinaryFormat::MachO => {
+            let body = image.instructions(&found[DOWNLOAD])?;
+            let mut found = BTreeSet::new();
+            for (index, instruction) in body.iter().enumerate() {
+                if instruction.code() == Code::Call_rel32_64
+                    && argument(&body, index, Register::ESI).is_ok_and(|value| {
+                        value.code() == Code::Mov_r32_imm32 && value.immediate32() == 5500
+                    })
+                    && argument(&body, index, Register::EDX).is_ok_and(|value| {
+                        value.code() == Code::Mov_r32_imm32 && value.immediate32() == 1
+                    })
+                {
+                    found.insert(instruction.near_branch_target());
+                }
+            }
+            unique(found.into_iter().collect(), "下载结果构造函数")?
+        }
+        _ => unreachable!(),
+    };
+    let mut prefix = vec![
         receiver,
         table,
         Instruction::with1(
             Code::Call_rm64,
-            MemoryOperand::with_base_displ(Register::RAX, 0x78),
+            MemoryOperand::with_base_displ(Register::RAX, (base + 16) as i64),
         )?,
         Instruction::with2(Code::Test_rm8_r8, Register::AL, Register::AL)?,
-        Instruction::with_branch(Code::Je_rel32_64, table.ip())?,
+        Instruction::with_branch(Code::Je_rel32_64, start)?,
         output,
         Instruction::with2(Code::Xor_r32_rm32, Register::EAX, Register::EAX)?,
         Instruction::with2(
@@ -533,29 +703,45 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
         Instruction::with2(
             Code::Mov_rm64_imm32,
             MemoryOperand::with_base_displ(slot, 24),
-            15i32,
+            tail,
         )?,
-        Instruction::with2(
+    ];
+    if let Some(&parameter) = parameters.get(4) {
+        let mut message = output;
+        message.set_op0_register(parameter);
+        prefix.push(message);
+    } else {
+        prefix.push(Instruction::with2(
             Code::Mov_rm64_r64,
             MemoryOperand::with_base_displ(Register::RSP, 32),
             slot,
-        )?,
+        )?);
+    }
+    let mut destination = output;
+    destination.set_op0_register(parameters[0]);
+    let first = parameters[1].full_register32();
+    let second = parameters[2].full_register32();
+    prefix.extend([
         receiver,
         Instruction::with2(
             Code::Mov_r64_rm64,
-            Register::RDX,
+            parameters[1],
             MemoryOperand::with_base_displ(task, info.memory_displacement64() as i64),
         )?,
-        Instruction::with2(Code::Mov_r32_imm32, Register::R8D, 2u32)?,
-        Instruction::with2(Code::Mov_r32_imm32, Register::R9D, 1u32)?,
+        Instruction::with2(Code::Mov_r32_imm32, parameters[2].full_register32(), 2u32)?,
+        Instruction::with2(Code::Mov_r32_imm32, parameters[3].full_register32(), 1u32)?,
         Instruction::with_branch(Code::Call_rel32_64, found[NOTIFY].start)?,
-        Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot)?,
-        Instruction::with2(Code::Xor_r32_rm32, Register::EDX, Register::EDX)?,
-        Instruction::with2(Code::Xor_r32_rm32, Register::R8D, Register::R8D)?,
+        destination,
+        Instruction::with2(Code::Xor_r32_rm32, first, first)?,
+        Instruction::with2(Code::Xor_r32_rm32, second, second)?,
         Instruction::with_branch(Code::Call_rel32_64, result)?,
         Instruction::with_branch(Code::Jmp_rel32_64, body[transfer].next_ip())?,
-    ];
-    insert(image, &mut body, check - 3, prefix);
+    ]);
+    let start = body
+        .iter()
+        .position(|instruction| instruction.ip() == start)
+        .expect("call setup");
+    insert(image, &mut body, start, prefix);
     let mut edits = reencode(image, function, &mut body)?;
     for name in TRANSFERS {
         let body = image.instructions(&found[name])?;
@@ -565,22 +751,16 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
                 .filter_map(|(index, instruction)| {
                     (instruction.code() == Code::Call_rm64
                         && instruction.memory_base() == Register::RAX
-                        && instruction.memory_displacement64() == 0x78)
+                        && instruction.memory_displacement64() == base + 16)
                         .then_some(index)
                 })
                 .collect(),
             "下载任务的本地复用调用",
         )?;
-        let branch = body[call + 1..]
-            .iter()
-            .find(|instruction| instruction.mnemonic() == Mnemonic::Je)
-            .ok_or("找不到本地复用失败分支")?;
-        let mut code = CodeAssembler::new(64)?;
-        code.jmp(branch.near_branch_target())?;
-        edits.push(patch(
+        edits.push(replace(
             image,
-            body[call].ip()..branch.next_ip(),
-            &code.assemble(body[call].ip())?,
+            &body[call],
+            Instruction::with2(Code::Xor_r32_rm32, Register::EAX, Register::EAX)?,
         )?);
     }
     Ok(edits)
@@ -603,15 +783,25 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let found: BTreeMap<_, _> = self
-            .symbols
-            .keys()
+        let found: BTreeMap<_, _> = names()
             .map(|name| {
+                let [query] = xlog::names(image, [name]);
+                let context = CONTEXTS
+                    .iter()
+                    .find(|(target, _)| *target == name)
+                    .filter(|_| image.format() == object::BinaryFormat::MachO)
+                    .map(|(_, context)| functions(context, &self.symbols, references));
+                let found = functions(query, &self.symbols, references);
                 Ok((
-                    name.as_str(),
+                    name,
                     unique(
-                        functions(name, &self.symbols, references)
+                        found
                             .values()
+                            .filter(|function| {
+                                context
+                                    .as_ref()
+                                    .is_none_or(|context| context.contains_key(&function.start))
+                            })
                             .cloned()
                             .collect(),
                         name,
@@ -620,13 +810,23 @@ impl Analysis for Scan {
             })
             .collect::<Result<_>>()?;
         let step = progress.activity("准备资源补丁");
+        if image.architecture() == object::Architecture::Aarch64 {
+            let edits = arm64::prepare(image, &found)?;
+            step.finish(format!("{} 处修改", edits.len()));
+            return Ok(vec![Mode::enabled(edits)]);
+        }
         let received = image.instructions(&found[IMAGE])?;
+        let resource = match image.format() {
+            object::BinaryFormat::Pe => Register::R9D,
+            object::BinaryFormat::MachO => Register::ECX,
+            _ => return Err("无法识别资源下载的调用约定".into()),
+        };
         let download = unique(
             received
                 .windows(2)
                 .filter_map(|window| {
                     (window[0].code() == Code::Mov_r32_imm32
-                        && window[0].op0_register() == Register::R9D
+                        && window[0].op0_register() == resource
                         && window[0].immediate32() == 2
                         && window[1].code() == Code::Call_rel32_64)
                         .then_some(window[1].near_branch_target())
@@ -665,11 +865,20 @@ impl Analysis for Scan {
         let priority = unique(
             load.iter()
                 .filter(|instruction| {
-                    instruction.code() == Code::Mov_rm32_imm32
-                        && instruction.op0_kind() == OpKind::Memory
-                        && instruction.memory_base() == Register::RSP
-                        && instruction.memory_displacement64() == 32
-                        && instruction.immediate32() == 400
+                    instruction.immediate32() == 400
+                        && match image.format() {
+                            object::BinaryFormat::Pe => {
+                                instruction.code() == Code::Mov_rm32_imm32
+                                    && instruction.op0_kind() == OpKind::Memory
+                                    && instruction.memory_base() == Register::RSP
+                                    && instruction.memory_displacement64() == 32
+                            }
+                            object::BinaryFormat::MachO => {
+                                instruction.code() == Code::Mov_r32_imm32
+                                    && instruction.op0_register() == Register::R8D
+                            }
+                            _ => false,
+                        }
                 })
                 .copied()
                 .collect(),
