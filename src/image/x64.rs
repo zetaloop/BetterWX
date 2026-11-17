@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::cell::Cell;
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
@@ -8,48 +8,79 @@ use iced_x86::{
 use super::{
     Image,
     constants::{Constants, Literals},
+    flow::Flow,
 };
 use crate::Result;
 
+pub struct Analysis {
+    body: Vec<Instruction>,
+    flow: Flow<u64>,
+    factory: InstructionInfoFactory,
+    values: Values,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Self {
+            body: Vec::new(),
+            flow: Flow::default(),
+            factory: InstructionInfoFactory::new(),
+            values: Values::default(),
+        }
+    }
+}
+
+#[derive(Default)]
 struct Values {
     scalars: [u64; 16],
     vectors: [[Option<u8>; 16]; 32],
     integers: u16,
     simd: u32,
+    reads: Cell<u16>,
+    writes: u16,
 }
 
 impl Values {
     fn get(&self, register: Register) -> Option<u64> {
         match register {
             Register::None | Register::CS | Register::DS | Register::ES | Register::SS => Some(0),
-            register if register.is_gpr() => {
-                let index = register.full_register().number();
+            _ if self.integers == 0 => None,
+            _ => {
+                let narrow = register.is_gpr32();
+                if !narrow && !register.is_gpr64() {
+                    return None;
+                }
+                let index = register.number();
                 if self.integers & (1 << index) == 0 {
                     return None;
                 }
-                if register.is_gpr64() {
-                    Some(self.scalars[index])
-                } else if register.is_gpr32() {
-                    Some(u64::from(self.scalars[index] as u32))
+                self.reads
+                    .set(self.reads.get() | ((1 << index) & !self.writes));
+                let value = self.scalars[index];
+                Some(if narrow {
+                    u64::from(value as u32)
                 } else {
-                    None
-                }
+                    value
+                })
             }
-            _ => None,
         }
     }
 
     fn set(&mut self, register: Register, value: Option<u64>) {
-        let index = register.full_register().number();
-        if let Some(value) = value.filter(|_| register.is_gpr32() || register.is_gpr64()) {
-            self.scalars[index] = if register.is_gpr32() {
+        let narrow = register.is_gpr32();
+        if let Some(value) = value.filter(|_| narrow || register.is_gpr64()) {
+            let index = register.number();
+            self.writes |= 1 << index;
+            self.scalars[index] = if narrow {
                 u64::from(value as u32)
             } else {
                 value
             };
             self.integers |= 1 << index;
-        } else {
-            self.integers &= !(1 << index);
+        } else if self.integers != 0 {
+            let mask = 1 << register.full_register().number();
+            self.writes |= mask;
+            self.integers &= !mask;
         }
     }
 
@@ -71,9 +102,11 @@ impl Values {
     }
 
     fn forget(&mut self, register: Register) {
-        if register.is_gpr() {
-            self.integers &= !(1 << register.full_register().number());
-        } else if register.is_xmm() || register.is_ymm() || register.is_zmm() {
+        if self.integers != 0 && register.is_gpr() {
+            let mask = 1 << register.full_register().number();
+            self.writes |= mask;
+            self.integers &= !mask;
+        } else if self.simd != 0 && (register.is_xmm() || register.is_ymm() || register.is_zmm()) {
             self.simd &= !(1 << register.number());
         }
     }
@@ -99,58 +132,77 @@ pub fn analyze(
     image: &Image<'_>,
     function: &std::ops::Range<u64>,
     queries: &std::collections::BTreeSet<String>,
-    factory: &mut InstructionInfoFactory,
+    analysis: &mut Analysis,
     mut record: impl FnMut(u64, usize, u64, bool) -> Result<()>,
 ) -> Result<Literals> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-    let mut values = Values {
-        scalars: [0; 16],
-        vectors: [[None; 16]; 32],
-        integers: 0,
-        simd: 0,
-    };
-    let mut constants = Constants::new(queries);
-    let body: Vec<_> = Decoder::with_ip(64, bytes, function.start, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
-    if body.is_empty() {
-        return Ok(constants.finish());
-    }
-    let mut starts = BTreeSet::from([0, body.len()]);
-    for (index, instruction) in body.iter().enumerate() {
-        if matches!(
-            instruction.flow_control(),
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
-        ) && let Ok(target) =
-            body.binary_search_by_key(&instruction.near_branch_target(), Instruction::ip)
-        {
-            starts.insert(target);
+    let Analysis {
+        body,
+        flow,
+        factory,
+        values,
+    } = analysis;
+    flow.clear();
+    let mut decoder = Decoder::with_ip(64, bytes, function.start, DecoderOptions::NONE);
+    let mut count = 0;
+    while decoder.can_decode() {
+        if count == body.len() {
+            body.push(Instruction::default());
         }
-        if !matches!(
-            instruction.flow_control(),
+        let instruction = &mut body[count];
+        decoder.decode_out(instruction);
+        count += 1;
+        let control = instruction.flow_control();
+        if matches!(
+            control,
             FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
         ) {
-            starts.insert(index + 1);
+            continue;
         }
+        let target = matches!(
+            control,
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        )
+        .then(|| instruction.near_branch_target().checked_sub(function.start))
+        .flatten()
+        .filter(|&target| target < bytes.len() as u64)
+        .map(|target| target as usize);
+        flow.branch(count, target, control == FlowControl::ConditionalBranch);
     }
-    let starts: Vec<_> = starts.into_iter().collect();
-    let mut inputs = vec![None; starts.len() - 1];
-    inputs[0] = Some(([0; 16], 0_u16));
-    let mut pending = VecDeque::from([0]);
-    let mut remaining = 0..inputs.len();
-    while let Some(block) = pending.pop_front().or_else(|| {
-        let block = remaining.find(|&block| inputs[block].is_none())?;
-        inputs[block] = Some(([0; 16], 0));
-        Some(block)
-    }) {
-        (values.scalars, values.integers) = inputs[block].expect("block input");
+    let body = &body[..count];
+    flow.finish(body.len(), |target| {
+        body.binary_search_by_key(&(function.start + target as u64), Instruction::ip)
+            .ok()
+    });
+    let mut volatile = [
+        Register::RAX,
+        Register::RCX,
+        Register::RDX,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+        Register::RSP,
+    ]
+    .into_iter()
+    .fold(0_u16, |mask, register| mask | (1 << register.number()));
+    if image.format() == object::BinaryFormat::MachO {
+        volatile |= (1 << Register::RSI.number()) | (1 << Register::RDI.number());
+    }
+    let mut constants = Constants::new(queries);
+    while let Some(block) = flow.next() {
+        values.integers = flow.load(block, &mut values.scalars) as u16;
         values.simd = 0;
-        for &instruction in &body[starts[block]..starts[block + 1]] {
+        values.reads.set(0);
+        values.writes = 0;
+        let range = &flow.blocks[block].instructions;
+        for instruction in &body[range.start as usize..range.end as usize] {
             let memory = if instruction.is_ip_rel_memory_operand() {
                 Some(instruction.ip_rel_memory_address())
             } else {
                 (0..instruction.op_count())
                     .find(|index| instruction.op_kind(*index) == OpKind::Memory)
+                    .filter(|_| values.get(instruction.memory_base()).is_some())
                     .and_then(|index| {
                         instruction.virtual_address(index, 0, |register, _, _| values.get(register))
                     })
@@ -168,30 +220,17 @@ pub fn analyze(
             }
             match instruction.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
-                    for register in [
-                        Register::RAX,
-                        Register::RCX,
-                        Register::RDX,
-                        Register::R8,
-                        Register::R9,
-                        Register::R10,
-                        Register::R11,
-                        Register::RSP,
-                    ] {
-                        values.forget(register);
-                    }
-                    if image.format() == object::BinaryFormat::MachO {
-                        values.forget(Register::RSI);
-                        values.forget(Register::RDI);
-                    }
+                    values.writes |= volatile;
+                    values.integers &= !volatile;
                     values.simd = 0;
                     constants.flush();
                     continue;
                 }
-                FlowControl::Next
-                | FlowControl::ConditionalBranch
-                | FlowControl::UnconditionalBranch => {}
+                FlowControl::UnconditionalBranch => continue,
+                FlowControl::ConditionalBranch if instruction.is_jcc_short_or_near() => continue,
+                FlowControl::Next | FlowControl::ConditionalBranch => {}
                 _ => {
+                    values.writes = u16::MAX;
                     values.integers = 0;
                     values.simd = 0;
                     constants.flush();
@@ -250,12 +289,12 @@ pub fn analyze(
                             }))
                         })
                     } else {
-                        operand(&instruction, 1, &values)
+                        operand(instruction, 1, values)
                     };
                     values.set(destination, value);
                     continue;
                 }
-                let scalar = operand(&instruction, 1, &values).map(u64::to_le_bytes);
+                let scalar = operand(instruction, 1, values).map(u64::to_le_bytes);
                 let bytes = (instruction.op1_kind() == OpKind::Memory)
                     .then(|| memory.and_then(|address| image.constant(address, size)))
                     .flatten();
@@ -302,8 +341,8 @@ pub fn analyze(
                     {
                         Some(0)
                     } else {
-                        operand(&instruction, 0, &values)
-                            .zip(operand(&instruction, 1, &values))
+                        operand(instruction, 0, values)
+                            .zip(operand(instruction, 1, values))
                             .map(|(left, right)| match mnemonic {
                                 Mnemonic::Add => left.wrapping_add(right),
                                 Mnemonic::Sub => left.wrapping_sub(right),
@@ -349,7 +388,7 @@ pub fn analyze(
                 } else {
                     InstructionInfoOptions::NO_MEMORY_USAGE
                 };
-                let info = factory.info_options(&instruction, options);
+                let info = factory.info_options(instruction, options);
                 for used in info.used_registers() {
                     if matches!(
                         used.access(),
@@ -377,43 +416,9 @@ pub fn analyze(
             }
         }
         constants.flush();
-        let last = &body[starts[block + 1] - 1];
-        let target = matches!(
-            last.flow_control(),
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
-        )
-        .then(|| {
-            body.binary_search_by_key(&last.near_branch_target(), Instruction::ip)
-                .ok()
-        })
-        .flatten()
-        .and_then(|index| starts.binary_search(&index).ok());
-        let following = matches!(
-            last.flow_control(),
-            FlowControl::Next
-                | FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::ConditionalBranch
-        )
-        .then_some(block + 1)
-        .filter(|index| *index < inputs.len());
-        for target in [target, following].into_iter().flatten() {
-            let Some((scalars, integers)) = &mut inputs[target] else {
-                inputs[target] = Some((values.scalars, values.integers));
-                pending.push_back(target);
-                continue;
-            };
-            let mut common = *integers & values.integers;
-            for (index, (left, right)) in scalars.iter().zip(values.scalars).enumerate() {
-                if *left != right {
-                    common &= !(1 << index);
-                }
-            }
-            if common != *integers {
-                *integers = common;
-                pending.push_back(target);
-            }
-        }
+        flow.blocks[block].reads = u32::from(values.reads.get());
+        flow.blocks[block].writes = u32::from(values.writes);
+        flow.submit(block, &values.scalars, u32::from(values.integers));
     }
     Ok(constants.finish())
 }

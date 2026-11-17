@@ -10,7 +10,7 @@ use std::{
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FastFormatter, Instruction,
-    InstructionBlock, InstructionInfoFactory, Mnemonic, OpKind, Register,
+    InstructionBlock, Mnemonic, OpKind, Register,
 };
 use object::endian::LittleEndian as LE;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64, Section};
@@ -29,6 +29,7 @@ use crate::{
 
 pub mod arm64;
 mod constants;
+mod flow;
 mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
@@ -477,14 +478,18 @@ impl<'a> Image<'a> {
                     self,
                     function,
                     &BTreeSet::new(),
-                    &mut InstructionInfoFactory::new(),
+                    &mut x64::Analysis::default(),
                     |_, _, target, data| record(target, data),
                 )?;
             }
             Architecture::Aarch64 => {
-                arm64::analyze(self, function, &BTreeSet::new(), |_, target, data| {
-                    record(target, data)
-                })?;
+                arm64::analyze(
+                    self,
+                    function,
+                    &BTreeSet::new(),
+                    &mut arm64::Analysis::default(),
+                    |_, target, data| record(target, data),
+                )?;
             }
             _ => return Err("无法分析该架构的数据地址".into()),
         }
@@ -1371,7 +1376,8 @@ impl<'a> Image<'a> {
         sections.sort_by_key(|(address, _)| *address);
         let step = progress.start("分析代码引用", references.functions.len() as u64, "函数");
         step.detail(name);
-        let mut factory = InstructionInfoFactory::new();
+        let mut x64 = x64::Analysis::default();
+        let mut arm64 = arm64::Analysis::default();
         for index in 0..references.functions.len() {
             let function = references.functions[index].clone();
             progress.check()?;
@@ -1418,13 +1424,15 @@ impl<'a> Image<'a> {
             };
             let found = match self.architecture() {
                 Architecture::X86_64 => {
-                    x64::analyze(self, &function, &queries, &mut factory, &mut record)?
+                    x64::analyze(self, &function, &queries, &mut x64, &mut record)?
                 }
-                Architecture::Aarch64 => {
-                    arm64::analyze(self, &function, &queries, |address, target, data| {
-                        record(address, 4, target, data)
-                    })?
-                }
+                Architecture::Aarch64 => arm64::analyze(
+                    self,
+                    &function,
+                    &queries,
+                    &mut arm64,
+                    |address, target, data| record(address, 4, target, data),
+                )?,
                 _ => return Err("无法分析该架构的代码引用".into()),
             };
             for (value, addresses) in found {

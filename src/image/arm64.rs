@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeSet, VecDeque},
-    ops::Range,
-};
+use std::{cell::Cell, ops::Range};
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
 
@@ -13,10 +10,18 @@ use exarmo_aarch64::{
 use super::{
     Image,
     constants::{Constants, Literals},
+    flow::Flow,
 };
 use crate::{Result, feature::Edit};
 
 pub type Assembler = VecAssembler<Aarch64Relocation>;
+
+#[derive(Default)]
+pub struct Analysis {
+    body: Vec<Option<Instruction>>,
+    flow: Flow<Value>,
+    values: Values,
+}
 
 #[derive(Clone, Copy)]
 pub struct Op {
@@ -305,25 +310,38 @@ struct Value {
     pointer: bool,
 }
 
+#[derive(Default)]
 struct Values {
     scalars: [Value; 32],
     vectors: [[Option<u8>; 16]; 32],
     integers: u32,
     simd: u32,
+    reads: Cell<u32>,
+    writes: u32,
 }
 
 impl Values {
     fn get(&self, index: usize) -> Option<Value> {
-        (self.integers & (1 << index) != 0).then(|| self.scalars[index])
+        (self.integers & (1 << index) != 0).then(|| {
+            self.reads
+                .set(self.reads.get() | ((1 << index) & !self.writes));
+            self.scalars[index]
+        })
     }
 
     fn set(&mut self, index: usize, value: Value) {
+        self.writes |= 1 << index;
         self.scalars[index] = value;
         self.integers |= 1 << index;
     }
 
     fn forget(&mut self, index: usize) {
-        self.integers &= !(1 << index);
+        self.forget_mask(1 << index);
+    }
+
+    fn forget_mask(&mut self, mask: u32) {
+        self.writes |= mask;
+        self.integers &= !mask;
     }
 
     fn vector(&self, index: usize) -> &[Option<u8>; 16] {
@@ -358,6 +376,7 @@ fn constant(register: XRegZr, values: &Values) -> Option<Value> {
 fn trace(
     bytes: &[u8],
     address: u64,
+    analysis: &mut Analysis,
     mut record: impl FnMut(u64, u64, bool) -> Result<()>,
     mut observe: impl FnMut(
         u64,
@@ -366,64 +385,55 @@ fn trace(
         &mut Values,
     ),
 ) -> Result<()> {
-    let mut values = Values {
-        scalars: [Value::default(); 32],
-        vectors: [[None; 16]; 32],
-        integers: 0,
-        simd: 0,
-    };
-    let body: Vec<_> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok())
-        .collect();
-    if body.is_empty() {
-        return Ok(());
-    }
-    let mut starts = BTreeSet::from([0, body.len()]);
-    for (index, instruction) in body.iter().enumerate() {
-        let Some(instruction) = instruction else {
-            starts.insert(index + 1);
-            continue;
-        };
-        let branch = instruction.at(address + index as u64 * 4).branch();
-        if branch.kind == BranchKind::Direct
-            && let Some(target) = branch.target.and_then(|target| target.checked_sub(address))
-            && target % 4 == 0
-            && target / 4 < body.len() as u64
-        {
-            starts.insert((target / 4) as usize);
+    let Analysis { body, flow, values } = analysis;
+    let words = bytes.as_chunks::<4>().0;
+    flow.clear();
+    for (index, word) in words.iter().enumerate() {
+        let offset = index as u32 * 4;
+        let instruction = exarmo_aarch64::decode_word(u32::from_le_bytes(*word)).ok();
+        if let Some(instruction) = instruction {
+            let branch = instruction.at(address + u64::from(offset)).branch();
+            if !matches!(
+                branch.kind,
+                BranchKind::None | BranchKind::DirectCall | BranchKind::IndirectCall
+            ) {
+                let target = (branch.kind == BranchKind::Direct)
+                    .then_some(branch.target)
+                    .flatten()
+                    .and_then(|target| target.checked_sub(address))
+                    .filter(|target| target % 4 == 0 && target / 4 < words.len() as u64);
+                flow.branch(
+                    index + 1,
+                    target.map(|target| target as usize / 4),
+                    branch.conditional,
+                );
+            }
+        } else {
+            flow.branch(index + 1, None, false);
         }
-        if !matches!(
-            branch.kind,
-            BranchKind::None | BranchKind::DirectCall | BranchKind::IndirectCall
-        ) {
-            starts.insert(index + 1);
+        if let Some(slot) = body.get_mut(index) {
+            *slot = instruction;
+        } else {
+            body.push(instruction);
         }
     }
-    let starts: Vec<_> = starts.into_iter().collect();
-    let mut inputs = vec![None; starts.len() - 1];
-    inputs[0] = Some(([Value::default(); 32], 0_u32));
-    let mut pending = VecDeque::from([0]);
-    let mut remaining = 0..inputs.len();
-    while let Some(block) = pending.pop_front().or_else(|| {
-        let block = remaining.find(|&block| inputs[block].is_none())?;
-        inputs[block] = Some(([Value::default(); 32], 0));
-        Some(block)
-    }) {
-        (values.scalars, values.integers) = inputs[block].expect("block input");
+    let body = &body[..words.len()];
+    flow.finish(body.len(), Some);
+    while let Some(block) = flow.next() {
+        values.integers = flow.load(block, &mut values.scalars);
         values.simd = 0;
+        values.reads.set(0);
+        values.writes = 0;
         for (index, &instruction) in body
             .iter()
             .enumerate()
-            .take(starts[block + 1])
-            .skip(starts[block])
+            .take(flow.blocks[block].instructions.end as usize)
+            .skip(flow.blocks[block].instructions.start as usize)
         {
             let address = address + index as u64 * 4;
             let Some(instruction) = instruction else {
-                values.integers = 0;
-                observe(address, None, None, &mut values);
+                values.forget_mask(u32::MAX);
+                observe(address, None, None, values);
                 continue;
             };
             let branch = instruction.branch();
@@ -493,8 +503,8 @@ fn trace(
                     amount: 0,
                     ..
                 } if !Xd.is_zr() => {
-                    constant(Xn, &values)
-                        .zip(constant(Xm, &values))
+                    constant(Xn, values)
+                        .zip(constant(Xm, values))
                         .map(|(left, right)| {
                             (
                                 Xd.num() as usize,
@@ -505,7 +515,7 @@ fn trace(
                             )
                         })
                 }
-                Instruction::And64LogImm { Xd, Xn, imm } => constant(Xn, &values).map(|value| {
+                Instruction::And64LogImm { Xd, Xn, imm } => constant(Xn, values).map(|value| {
                     (
                         Xd.num() as usize,
                         Value {
@@ -575,7 +585,7 @@ fn trace(
                                 modifier,
                             },
                         ) if modifier.is_none_or(|modifier| modifier.kind == ModifierKind::Lsl) => {
-                            constant(register, &values).map(|value| {
+                            constant(register, values).map(|value| {
                                 value.number.wrapping_shl(
                                     modifier.and_then(|modifier| modifier.amount).unwrap_or(0),
                                 ) as i64
@@ -638,61 +648,29 @@ fn trace(
                 address,
                 Some((&instruction, operands, branch.kind)),
                 memory_address,
-                &mut values,
+                values,
             );
             if matches!(
                 branch.kind,
                 BranchKind::DirectCall | BranchKind::IndirectCall
             ) {
-                values.integers &= u32::MAX << 19;
+                values.forget_mask(!(u32::MAX << 19));
                 values.forget(30);
             } else if !matches!(branch.kind, BranchKind::None | BranchKind::Direct)
                 || operands.is_empty() && instruction.mnemonic() != Mnemonic::Nop
             {
-                values.integers = 0;
+                values.forget_mask(u32::MAX);
             }
         }
         observe(
-            address + starts[block + 1] as u64 * 4,
+            address + flow.blocks[block].instructions.end as u64 * 4,
             None,
             None,
-            &mut values,
+            values,
         );
-        let last = starts[block + 1] - 1;
-        let Some(instruction) = body[last] else {
-            continue;
-        };
-        let branch = instruction.at(address + last as u64 * 4).branch();
-        let target = (branch.kind == BranchKind::Direct)
-            .then_some(branch.target)
-            .flatten()
-            .and_then(|target| target.checked_sub(address))
-            .filter(|target| target % 4 == 0 && target / 4 < body.len() as u64)
-            .and_then(|target| starts.binary_search(&((target / 4) as usize)).ok());
-        let following = (branch.conditional
-            || matches!(
-                branch.kind,
-                BranchKind::None | BranchKind::DirectCall | BranchKind::IndirectCall
-            ))
-        .then_some(block + 1)
-        .filter(|index| *index < inputs.len());
-        for target in [target, following].into_iter().flatten() {
-            let Some((scalars, integers)) = &mut inputs[target] else {
-                inputs[target] = Some((values.scalars, values.integers));
-                pending.push_back(target);
-                continue;
-            };
-            let mut common = *integers & values.integers;
-            for (index, (left, right)) in scalars.iter().zip(values.scalars).enumerate() {
-                if *left != right {
-                    common &= !(1 << index);
-                }
-            }
-            if common != *integers {
-                *integers = common;
-                pending.push_back(target);
-            }
-        }
+        flow.blocks[block].reads = values.reads.get();
+        flow.blocks[block].writes = values.writes;
+        flow.submit(block, &values.scalars, values.integers);
     }
     Ok(())
 }
@@ -762,6 +740,7 @@ pub fn literal(
     trace(
         bytes,
         function.start,
+        &mut Analysis::default(),
         |_, _, _| Ok(()),
         |address, decoded, _, values| {
             if address == site && decoded.is_some() {
@@ -779,6 +758,7 @@ pub fn analyze(
     image: &Image<'_>,
     function: &std::ops::Range<u64>,
     queries: &std::collections::BTreeSet<String>,
+    analysis: &mut Analysis,
     record: impl FnMut(u64, u64, bool) -> Result<()>,
 ) -> Result<Literals> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
@@ -786,6 +766,7 @@ pub fn analyze(
     trace(
         bytes,
         function.start,
+        analysis,
         record,
         |_address, decoded, memory, values| {
             let Some((instruction, operands, branch)) = decoded else {

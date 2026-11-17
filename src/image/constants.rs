@@ -49,6 +49,9 @@ impl<'a> Constants<'a> {
     }
 
     pub fn flush(&mut self) {
+        if self.bytes.is_empty() {
+            return;
+        }
         let mut text = Vec::new();
         let mut previous = None;
         for (address, byte) in std::mem::take(&mut self.bytes) {
