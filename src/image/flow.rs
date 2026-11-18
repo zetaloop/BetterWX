@@ -24,7 +24,7 @@ struct Input {
 #[derive(Default)]
 pub struct Flow<T> {
     leaders: Vec<u64>,
-    starts: Vec<u32>,
+    ranks: Vec<usize>,
     exits: Vec<Exit>,
     pub blocks: Vec<Block>,
     values: Vec<T>,
@@ -35,7 +35,7 @@ pub struct Flow<T> {
 impl<T: Copy + Eq> Flow<T> {
     pub fn clear(&mut self) {
         self.leaders.clear();
-        self.starts.clear();
+        self.ranks.clear();
         self.exits.clear();
         self.blocks.clear();
         self.values.clear();
@@ -65,43 +65,42 @@ impl<T: Copy + Eq> Flow<T> {
                 self.leaders[target / 64] |= 1 << (target % 64);
             }
         }
-        for (index, &word) in self.leaders.iter().enumerate() {
-            let mut remaining = word;
-            while remaining != 0 {
-                self.starts
-                    .push((index * 64 + remaining.trailing_zeros() as usize) as u32);
-                remaining &= remaining - 1;
-            }
+        let mut rank = 0;
+        for &word in &self.leaders {
+            self.ranks.push(rank);
+            rank += word.count_ones() as usize;
         }
-        let mut exit = 0;
-        for block in 0..self.starts.len() - 1 {
-            let end = self.starts[block + 1];
-            let following = (block + 2 < self.starts.len())
-                .then(|| NonZero::new(block as u32 + 2).expect("block index"));
-            let next = if let Some(branch) = self.exits.get(exit)
-                && branch.end == end
-            {
-                exit += 1;
-                [
-                    branch.target.map(|target| {
-                        let index = self
-                            .starts
-                            .binary_search(&(target as u32))
-                            .expect("target block");
-                        NonZero::new(index as u32 + 1).expect("block index")
-                    }),
-                    if branch.following { following } else { None },
-                ]
-            } else {
-                [None, following]
-            };
-            self.blocks.push(Block {
-                instructions: self.starts[block]..end,
-                reads: 0,
-                writes: 0,
-                next,
-                input: None,
-            });
+        let mut exits = self.exits.iter().peekable();
+        let mut start = 0;
+        for (index, &word) in self.leaders.iter().enumerate() {
+            // Each leader after instruction zero also ends the preceding block.
+            let mut ends = word & !u64::from(index == 0);
+            while ends != 0 {
+                let end = (index * 64 + ends.trailing_zeros() as usize) as u32;
+                ends &= ends - 1;
+                let mut following = (end as usize != instructions)
+                    .then(|| NonZero::new(self.blocks.len() as u32 + 2).expect("block index"));
+                let target = exits.next_if(|exit| exit.end == end).and_then(|exit| {
+                    if !exit.following {
+                        following = None;
+                    }
+                    exit.target.map(|target| {
+                        let word = target / 64;
+                        let below = (1_u64 << (target % 64)) - 1;
+                        let block =
+                            self.ranks[word] + (self.leaders[word] & below).count_ones() as usize;
+                        NonZero::new(block as u32 + 1).expect("block index")
+                    })
+                });
+                self.blocks.push(Block {
+                    instructions: start..end,
+                    reads: 0,
+                    writes: 0,
+                    next: [target, following],
+                    input: None,
+                });
+                start = end;
+            }
         }
     }
 
@@ -173,17 +172,21 @@ impl<T: Copy + Eq> Flow<T> {
 
     #[inline(always)]
     pub fn submit(&mut self, block: usize, values: &[T], known: u32) {
+        let mut snapshot = None;
         for next in self.blocks[block].next {
             let Some(next) = next else { continue };
             let next = next.get() - 1;
             let Some(input) = &mut self.blocks[next as usize].input else {
-                let start = u32::try_from(self.values.len()).expect("value index overflow");
-                let mut remaining = known;
-                while remaining != 0 {
-                    let index = remaining.trailing_zeros() as usize;
-                    remaining &= remaining - 1;
-                    self.values.push(values[index]);
-                }
+                let start = *snapshot.get_or_insert_with(|| {
+                    let start = u32::try_from(self.values.len()).expect("value index overflow");
+                    let mut remaining = known;
+                    while remaining != 0 {
+                        let index = remaining.trailing_zeros() as usize;
+                        remaining &= remaining - 1;
+                        self.values.push(values[index]);
+                    }
+                    start
+                });
                 self.blocks[next as usize].input = Some(Input {
                     start,
                     source: known,
