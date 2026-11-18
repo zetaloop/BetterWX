@@ -1396,6 +1396,7 @@ impl<'a> Image<'a> {
             }
         }
         let queries = self.queries.borrow().clone();
+        let matcher = xlog::Matcher::new(&queries);
         let mut seen = FxHashSet::default();
         let mut sections = self.sections()?;
         sections.retain(|(_, bytes)| !bytes.is_empty());
@@ -1412,7 +1413,7 @@ impl<'a> Image<'a> {
             let mut record = |address, length, target, data| -> Result<()> {
                 let discovered = references.insert(target, index, &mut changed);
                 if data && !queries.is_empty() && seen.insert(target) {
-                    for (name, addresses) in xlog::resolve(&queries, &sections, target) {
+                    for (name, addresses) in matcher.resolve(&sections, target) {
                         resolved.entry(name).or_default().extend(addresses);
                     }
                 }

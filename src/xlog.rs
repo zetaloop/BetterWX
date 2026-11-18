@@ -30,48 +30,93 @@ pub fn literals(image: &Image<'_>, names: &[&str], progress: &Progress) -> Resul
     Ok(found)
 }
 
-pub fn resolve(names: &BTreeSet<String>, sections: &[(u64, &[u8])], address: u64) -> Symbols {
-    let mut found = Symbols::new();
-    let section = sections.partition_point(|(base, _)| *base <= address);
-    let Some((base, data)) = section.checked_sub(1).and_then(|index| sections.get(index)) else {
-        return found;
-    };
-    let Ok(offset) = usize::try_from(address - base) else {
-        return found;
-    };
-    if offset >= data.len() {
-        return found;
+pub struct Matcher<'a> {
+    groups: [Vec<&'a str>; 128],
+    short: Vec<&'a str>,
+}
+
+fn low_bits(bytes: &[u8; 8]) -> u8 {
+    let bits = u64::from_le_bytes(*bytes) & 0x0101_0101_0101_0101;
+    (bits.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+// Adding a constant to every byte flips all low bits or none. Relative to bit zero,
+// the other seven bits therefore match in the plaintext and in (payload ^ key).
+fn group(bits: u8) -> usize {
+    usize::from((if bits & 1 == 0 { bits } else { !bits }) >> 1)
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(names: &'a BTreeSet<String>) -> Self {
+        let mut groups: [Vec<_>; 128] = std::array::from_fn(|_| Vec::new());
+        let mut short = Vec::new();
+        for name in names {
+            let bytes = name.as_bytes();
+            let len = bytes.len().min(8);
+            let mut prefix = [0; 8];
+            prefix[..len].copy_from_slice(&bytes[..len]);
+            // The terminating NUL also contributes a bit for names shorter than eight bytes.
+            let stride = 1 << len.min(7);
+            let first = group(low_bits(&prefix)) % stride;
+            for index in (first..groups.len()).step_by(stride) {
+                groups[index].push(name.as_str());
+            }
+            if len < 7 {
+                short.push(name.as_str());
+            }
+        }
+        Self { groups, short }
     }
-    for key in [16, 20] {
-        for start in [Some(offset), offset.checked_sub(key)]
-            .into_iter()
-            .flatten()
-        {
-            for name in names {
-                let bytes = name.as_bytes();
-                let Some(record) = data.get(start..start + key + bytes.len() + 1) else {
+
+    pub fn resolve(&self, sections: &[(u64, &[u8])], address: u64) -> Symbols {
+        let mut found = Symbols::new();
+        let section = sections.partition_point(|(base, _)| *base <= address);
+        let Some((base, data)) = section.checked_sub(1).and_then(|index| sections.get(index))
+        else {
+            return found;
+        };
+        let Ok(offset) = usize::try_from(address - base) else {
+            return found;
+        };
+        if offset >= data.len() {
+            return found;
+        }
+        for width in [16, 20] {
+            for start in [Some(offset), offset.checked_sub(width)]
+                .into_iter()
+                .flatten()
+            {
+                let Some((key, payload)) = data[start..].split_at_checked(width) else {
                     continue;
                 };
-                let delta = record[key].wrapping_sub(record[0] ^ bytes[0]);
-                if bytes
-                    .iter()
-                    .copied()
-                    .chain([0])
-                    .enumerate()
-                    .all(|(index, byte)| {
-                        record[key + index].wrapping_sub(delta) ^ record[index % key] == byte
-                    })
-                {
-                    let target = base + start as u64;
-                    found
-                        .entry(name.clone())
-                        .or_default()
-                        .extend([target, target + key as u64]);
+                let names = match payload.first_chunk() {
+                    Some(prefix) => {
+                        &self.groups[group(low_bits(prefix) ^ low_bits(key.first_chunk().unwrap()))]
+                    }
+                    None => &self.short,
+                };
+                for &name in names {
+                    let bytes = name.as_bytes();
+                    let Some(record) = payload.get(..=bytes.len()) else {
+                        continue;
+                    };
+                    let delta = record[0].wrapping_sub(key[0] ^ bytes[0]);
+                    if record[bytes.len()].wrapping_sub(delta) == key[bytes.len() % width]
+                        && bytes.iter().enumerate().all(|(index, &byte)| {
+                            record[index].wrapping_sub(delta) ^ key[index % width] == byte
+                        })
+                    {
+                        let target = base + start as u64;
+                        found
+                            .entry(name.to_owned())
+                            .or_default()
+                            .extend([target, target + width as u64]);
+                    }
                 }
             }
         }
+        found
     }
-    found
 }
 
 fn decode(data: &[u8]) -> Option<Vec<u8>> {
