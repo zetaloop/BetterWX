@@ -83,7 +83,6 @@ struct Native {
     path_destroy: u64,
     string_destroy: u64,
     shared_destroy: u64,
-    shared_move: u64,
     set_destroy: u64,
     data_destroy: u64,
     utf8: u64,
@@ -220,81 +219,6 @@ fn callers(references: &References, address: u64) -> Vec<Range<u64>> {
         .collect::<BTreeMap<_, _>>()
         .into_values()
         .collect()
-}
-
-fn transfer(image: &Image<'_>, progress: &Progress) -> Result<u64> {
-    let mut found = Vec::new();
-    for function in image.functions()?.iter() {
-        progress.check()?;
-        let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-        let mut prefix = Decoder::with_ip(64, bytes, function.start, DecoderOptions::NONE)
-            .into_iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call);
-        let Some(value) = prefix.find(|instruction| {
-            instruction.code() == Code::Movups_xmm_xmmm128
-                && instruction.memory_base() == Register::RDX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 0
-        }) else {
-            continue;
-        };
-        let Some(zero) = prefix.find(|instruction| {
-            instruction.mnemonic() == Mnemonic::Xorps
-                && instruction.op0_register() == instruction.op1_register()
-                && instruction.op0_register() != value.op0_register()
-        }) else {
-            continue;
-        };
-        if !prefix.any(|instruction| {
-            instruction.code() == Code::Movups_xmmm128_xmm
-                && instruction.memory_base() == Register::RDX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 0
-                && instruction.op1_register() == zero.op0_register()
-        }) {
-            continue;
-        }
-        let Some(owner) = prefix.find(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 8
-        }) else {
-            continue;
-        };
-        if !prefix.any(|instruction| {
-            instruction.code() == Code::Movups_xmmm128_xmm
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 0
-                && instruction.op1_register() == value.op0_register()
-        }) {
-            continue;
-        }
-        let body = image.instructions(function)?;
-        if calls(&body).next().is_some()
-            || body.iter().any(|instruction| {
-                instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_base() == Register::RCX
-                    && instruction.memory_displacement64() != 0
-            })
-        {
-            continue;
-        }
-        let counters = body
-            .iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Dec_rm32
-                    && instruction.has_lock_prefix()
-                    && instruction.memory_base() == owner.op0_register()
-            })
-            .map(Instruction::memory_displacement64)
-            .collect::<Vec<_>>();
-        if counters == [8, 12] {
-            found.push(function.start);
-        }
-    }
-    unique(found, "共享对象移动赋值")
 }
 
 fn cleanup(image: &Image<'_>, range: &Range<u64>, state: i32) -> Result<Vec<Instruction>> {
@@ -826,7 +750,6 @@ impl Native {
             path_destroy,
             string_destroy,
             shared_destroy,
-            shared_move: transfer(image, progress)?,
             set_destroy,
             data_destroy,
             utf8,
@@ -1939,11 +1862,11 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
             if let [value, owner] = fields.as_slice()
                 && *owner == value + 8
             {
-                setters.insert((target, *value));
+                setters.insert(target);
             }
         }
     }
-    let (_, information) = unique(setters.into_iter().collect(), "预览表情信息设置")?;
+    let setter = unique(setters.into_iter().collect(), "预览表情信息设置")?;
     let constructor = call(&body, native.loader)?;
     let (binding, _) = calls(&body[constructor + 1..])
         .next()
@@ -1975,9 +1898,11 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
     code.lea(rcx, ptr(rbp + parameter))?;
     code.mov(rdx, r14)?;
     code.call(native.info)?;
-    code.lea(rcx, ptr(r12 + information))?;
-    code.lea(rdx, ptr(rbp + parameter))?;
-    code.call(native.shared_move)?;
+    code.mov(rcx, r12)?;
+    code.mov(rdx, rax)?;
+    code.call(setter)?;
+    code.lea(rcx, ptr(rbp + parameter))?;
+    code.call(native.shared_destroy)?;
     code.mov(rax, r12)?;
     code.jmp(body[binding].next_ip())?;
     code.set_label(&mut original)?;

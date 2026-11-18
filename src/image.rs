@@ -1541,7 +1541,7 @@ impl<'a> Image<'a> {
             .cloned())
     }
 
-    pub fn functions(&self) -> Result<Arc<[Range<u64>]>> {
+    fn functions(&self) -> Result<Arc<[Range<u64>]>> {
         self.functions
             .get_or_init(|| {
                 self.read_functions()
