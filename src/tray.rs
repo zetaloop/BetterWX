@@ -1,11 +1,14 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use iced_x86::Code;
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -26,6 +29,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -33,17 +37,25 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
+        for name in [CHANGE, STOP] {
+            if functions(name, &self.symbols, references).contains_key(&function.start) {
+                locate(&mut self.found, name, function, image, progress)?;
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -53,18 +65,14 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let named = |name: &str| -> Result<Range<u64>> {
-            let found = functions(name, &self.symbols, references)
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            let [function]: [_; 1] = found
-                .try_into()
-                .map_err(|_| format!("无法唯一定位{name}"))?;
-            Ok(function)
-        };
-        let change = named(CHANGE)?;
-        let stop = named(STOP)?;
+        let change = self
+            .found
+            .get(CHANGE)
+            .ok_or_else(|| format!("无法唯一定位{CHANGE}"))?;
+        let stop = self
+            .found
+            .get(STOP)
+            .ok_or_else(|| format!("无法唯一定位{STOP}"))?;
         let callers = references
             .get(stop.start)
             .into_iter()

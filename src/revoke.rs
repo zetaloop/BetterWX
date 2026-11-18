@@ -8,7 +8,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -32,6 +32,7 @@ const PREFIX: &str = "已阻止 ";
 const FILE: &str = "chat_message_viewmodel.cc";
 const INSERT: &str =
     "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm";
+const DELETION: &str = "原生删除包装函数";
 const FUNCTIONS: [&str; 9] = [
     REVOKE, DELETE, SORT, ADD, UNREAD, SESSION, VIEW, SUMMARY, REFRESH,
 ];
@@ -54,6 +55,10 @@ struct Message {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
+    targets: BTreeSet<u64>,
+    wrappers: BTreeMap<u64, BTreeSet<u64>>,
+    plan: Option<x64::pe::Plan>,
 }
 
 fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
@@ -84,17 +89,93 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+        targets: BTreeSet::new(),
+        wrappers: BTreeMap::new(),
+        plan: None,
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
+        let names = xlog::names(image, FUNCTIONS);
+        let sources = match image.format() {
+            BinaryFormat::Pe => None,
+            BinaryFormat::MachO => Some(functions(FILE, &self.symbols, references)),
+            _ => return Err("无法分析该映像的消息撤回".into()),
+        };
+        for (&name, symbol) in FUNCTIONS.iter().zip(names) {
+            if !functions(symbol, &self.symbols, references).contains_key(&function.start)
+                || (name == VIEW
+                    && sources
+                        .as_ref()
+                        .is_some_and(|sources| !sources.contains_key(&function.start)))
+            {
+                continue;
+            }
+            if name == DELETE {
+                if self.targets.insert(function.start) {
+                    if image.format() == BinaryFormat::Pe {
+                        locate(&mut self.found, name, function, image, progress)?;
+                    } else {
+                        progress.activity("定位函数").finish(format!(
+                            "{name}；RVA 0x{:08X}",
+                            function.start - image.base(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if locate(&mut self.found, name, function, image, progress)? && name == REVOKE {
+                for target in image
+                    .calls(function)?
+                    .into_iter()
+                    .map(|(_, target)| target)
+                    .collect::<BTreeSet<_>>()
+                {
+                    if let Some(function) = image.function(target)? {
+                        self.wrappers.insert(
+                            target,
+                            image
+                                .calls(&function)?
+                                .into_iter()
+                                .map(|(_, target)| target)
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        for (&target, calls) in &self.wrappers {
+            if !calls.is_disjoint(&self.targets) {
+                let function = image.function(target)?.ok_or("找不到原生删除包装函数")?;
+                locate(
+                    &mut self.found,
+                    DELETION,
+                    &(target..function.end),
+                    image,
+                    progress,
+                )?;
+            }
+        }
+        if image.format() == BinaryFormat::Pe
+            && self.plan.is_none()
+            && FUNCTIONS.iter().all(|name| self.found.contains_key(name))
+            && let Some(deletion) = self.found.get(DELETION)
+        {
+            let (edits, plan) =
+                x64::pe::message(image, &self.symbols, &self.found, deletion.start, progress)?;
+            self.plan = Some(plan);
+            return Ok(edits);
+        }
         Ok(Vec::new())
     }
 
@@ -104,62 +185,28 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let names = xlog::names(image, FUNCTIONS);
-        let sources = match image.format() {
-            BinaryFormat::Pe => None,
-            BinaryFormat::MachO => Some(functions(FILE, &self.symbols, references)),
-            _ => return Err("无法分析该映像的消息撤回".into()),
-        };
-        let mut found = BTreeMap::new();
-        let mut targets = BTreeSet::new();
-        for (&name, symbol) in FUNCTIONS.iter().zip(names) {
-            let matches = functions(symbol, &self.symbols, references);
-            if name == DELETE {
-                if sources.is_none() {
-                    unique(matches.values().cloned().collect(), name)?;
-                }
-                targets.extend(matches.keys().copied());
-                continue;
-            }
-            found.insert(
-                name,
-                unique(
-                    matches
-                        .values()
-                        .filter(|function| {
-                            sources.as_ref().is_none_or(|sources| {
-                                name != VIEW || sources.contains_key(&function.start)
-                            })
-                        })
-                        .cloned()
-                        .collect(),
-                    name,
-                )?,
-            );
-        }
-        let mut wrappers = BTreeSet::new();
-        for target in image
-            .calls(&found[REVOKE])?
+        for name in FUNCTIONS
             .into_iter()
-            .map(|(_, target)| target)
-            .collect::<BTreeSet<_>>()
+            .filter(|name| *name != DELETE)
+            .chain([DELETION])
         {
-            let Some(function) = image.function(target)? else {
-                continue;
-            };
-            if image
-                .calls(&function)?
-                .iter()
-                .any(|(_, target)| targets.contains(target))
-            {
-                wrappers.insert(target);
+            if !self.found.contains_key(name) {
+                return Err(format!("无法唯一定位{name}").into());
             }
         }
-        let deletion = unique(wrappers.into_iter().collect(), "原生删除包装函数")?;
+        if self.targets.is_empty() {
+            return Err(format!("无法唯一定位{DELETE}").into());
+        }
+        let found = &self.found;
+        let deletion = found[DELETION].start;
         let edits = match (image.format(), image.architecture()) {
-            (BinaryFormat::Pe, Architecture::X86_64) => {
-                x64::pe::prepare(image, &found, &self.symbols, references, deletion, progress)?
-            }
+            (BinaryFormat::Pe, Architecture::X86_64) => x64::pe::finish(
+                image,
+                self.plan.as_ref().ok_or("找不到消息保留流程")?,
+                &self.symbols,
+                references,
+                progress,
+            )?,
             (BinaryFormat::MachO, architecture) => {
                 let imports = image.imports()?;
                 let mut insert = Vec::new();
@@ -179,7 +226,7 @@ impl Analysis for Scan {
                 match architecture {
                     Architecture::X86_64 => x64::macho::prepare(
                         image,
-                        &found,
+                        found,
                         &self.symbols,
                         references,
                         deletion,
@@ -188,7 +235,7 @@ impl Analysis for Scan {
                     )?,
                     Architecture::Aarch64 => arm64::prepare(
                         image,
-                        &found,
+                        found,
                         &self.symbols,
                         references,
                         deletion,

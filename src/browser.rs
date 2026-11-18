@@ -8,7 +8,7 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -30,6 +30,9 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
+    calls: Vec<(u64, u64)>,
+    keys: BTreeMap<u64, u64>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -42,17 +45,44 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+        calls: Vec::new(),
+        keys: BTreeMap::new(),
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
+        let [set, write] = xlog::names(image, [SET, WRITE]);
+        if functions(set, &self.symbols, references).contains_key(&function.start)
+            && locate(&mut self.found, SET, function, image, progress)?
+        {
+            self.calls = image.calls(function)?;
+        }
+        if let Some(setter) = self.found.get(SET) {
+            let writers = functions(write, &self.symbols, references);
+            for &(site, target) in &self.calls {
+                if writers.contains_key(&target)
+                    && let std::collections::btree_map::Entry::Vacant(entry) = self.keys.entry(site)
+                {
+                    let key = image.literal(setter, site, 1)?;
+                    entry.insert(key);
+                    progress.activity("定位浏览器配置").finish(format!(
+                        "RVA 0x{:08X}；配置键 → 0x{:08X}",
+                        site - image.base(),
+                        key - image.base(),
+                    ));
+                }
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -62,21 +92,11 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let [set, write, read] = xlog::names(image, [SET, WRITE, READ]);
-        let setters = functions(set, &self.symbols, references);
-        let [setter]: [_; 1] = setters
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|_| "无法唯一定位系统浏览器设置函数")?;
-        let writers = functions(write, &self.symbols, references);
-        let keys = image
-            .calls(&setter)?
-            .into_iter()
-            .filter(|(_, target)| writers.contains_key(target))
-            .map(|(site, _)| image.literal(&setter, site, 1))
-            .collect::<Result<Vec<_>>>()?;
+        let [read] = xlog::names(image, [READ]);
+        if !self.found.contains_key(SET) {
+            return Err("无法唯一定位系统浏览器设置函数".into());
+        }
+        let keys: Vec<_> = self.keys.into_values().collect();
         let [key] = keys[..] else {
             return Err("无法唯一定位系统浏览器配置键".into());
         };

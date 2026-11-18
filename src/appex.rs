@@ -1,9 +1,9 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -25,6 +25,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -37,41 +38,28 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
         image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
-    ) -> Result<Vec<Mode>> {
+    ) -> Result<Vec<Edit>> {
         let [_, launch] = xlog::names(image, [INIT, LAUNCH]);
         let macos = image.format() == object::BinaryFormat::MachO;
-        let sources = macos.then(|| functions(FILE, &self.symbols, references));
-        let found = functions(launch, &self.symbols, references)
-            .values()
-            .filter(|function| {
-                sources
-                    .as_ref()
-                    .is_none_or(|sources| sources.contains_key(&function.start))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let [function] = &found[..] else {
-            return Err("无法唯一定位扩展组件启动函数".into());
-        };
+        if !functions(launch, &self.symbols, references).contains_key(&function.start)
+            || (macos && !functions(FILE, &self.symbols, references).contains_key(&function.start))
+            || !locate(&mut self.found, LAUNCH, function, image, progress)?
+        {
+            return Ok(Vec::new());
+        }
         let step = progress.activity("准备扩展组件补丁");
         // Init returns 3 when XWeb startup is deferred.
         let edits = image.return_value(function, Some(3))?;
@@ -79,6 +67,18 @@ impl Analysis for Scan {
             "{LAUNCH}；RVA 0x{:08X}；返回 3",
             function.start - image.base(),
         ));
-        Ok(vec![Mode::enabled(edits)])
+        Ok(edits)
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _image: &Image<'_>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        if !self.found.contains_key(LAUNCH) {
+            return Err("无法唯一定位扩展组件启动函数".into());
+        }
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }

@@ -38,6 +38,7 @@ pub const FEATURE: Feature = Feature {
 struct Scan {
     symbols: Symbols,
     roots: BTreeMap<String, Range<u64>>,
+    comparisons: BTreeSet<u64>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -57,39 +58,78 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
     Box::new(Scan {
         symbols,
         roots: BTreeMap::new(),
+        comparisons: BTreeSet::new(),
     })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
+        image: &Image<'_>,
         function: &Range<u64>,
         references: &References,
-        _progress: &Progress,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
         if self.symbols.contains_key(SOURCE)
             && !functions(SOURCE, &self.symbols, references).contains_key(&function.start)
         {
             return Ok(Vec::new());
         }
+        let mut edits = Vec::new();
         for name in self.symbols.keys().filter(|name| name.as_str() != SOURCE) {
             if functions(name, &self.symbols, references).contains_key(&function.start) {
-                let found = self
-                    .roots
-                    .entry(name.clone())
-                    .or_insert_with(|| function.clone());
-                if found.start != function.start {
-                    return Err(format!("无法唯一定位{name}").into());
+                if let Some(found) = self.roots.get(name) {
+                    if found != function {
+                        return Err(format!("无法唯一定位{name}").into());
+                    }
+                    continue;
+                }
+                self.roots.insert(name.clone(), function.clone());
+                progress.activity("定位函数").finish(format!(
+                    "{name}；RVA 0x{:08X}",
+                    function.start - image.base(),
+                ));
+                let mut targets: BTreeSet<_> = image
+                    .calls(function)?
+                    .into_iter()
+                    .map(|(_, target)| target)
+                    .collect();
+                targets.insert(function.start);
+                let mut candidates = BTreeMap::new();
+                for target in targets {
+                    progress.check()?;
+                    let Some(function) = image.function(target)? else {
+                        continue;
+                    };
+                    candidates.extend(match image.architecture() {
+                        Architecture::X86_64 => x64(image, &function)?,
+                        Architecture::Aarch64 => arm64(image, &function)?,
+                        _ => return Err("无法分析该架构的时间间隔判断".into()),
+                    });
+                }
+                if candidates.len() != 1 {
+                    return Err(format!("无法唯一定位{name}的时间间隔判断").into());
+                }
+                for (address, edit) in candidates {
+                    if !self.comparisons.insert(address) {
+                        continue;
+                    }
+                    progress.activity("准备时间显示").finish(format!(
+                        "RVA 0x{:08X}；{} → {}",
+                        address - image.base(),
+                        image.assembly(image.data(address, edit.bytes.len())?, address),
+                        image.assembly(&edit.bytes, address),
+                    ));
+                    edits.push(edit);
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(edits)
     }
 
     fn finish(
         self: Box<Self>,
-        image: &Image<'_>,
+        _image: &Image<'_>,
         _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
@@ -98,44 +138,11 @@ impl Analysis for Scan {
                 return Err(format!("无法唯一定位{name}").into());
             }
         }
-        let mut comparisons = BTreeMap::new();
-        for (name, function) in &self.roots {
-            let mut targets: BTreeSet<_> = image
-                .calls(function)?
-                .into_iter()
-                .map(|(_, target)| target)
-                .collect();
-            targets.insert(function.start);
-            let mut candidates = BTreeMap::new();
-            for target in targets {
-                progress.check()?;
-                let Some(function) = image.function(target)? else {
-                    continue;
-                };
-                candidates.extend(match image.architecture() {
-                    Architecture::X86_64 => x64(image, &function)?,
-                    Architecture::Aarch64 => arm64(image, &function)?,
-                    _ => return Err("无法分析该架构的时间间隔判断".into()),
-                });
-            }
-            if candidates.len() != 1 {
-                return Err(format!("无法唯一定位{name}的时间间隔判断").into());
-            }
-            comparisons.extend(candidates);
-        }
-        let step = progress.activity("准备时间显示");
-        let mut edits = Vec::new();
-        for (address, edit) in comparisons {
-            step.record(format!(
-                "RVA 0x{:08X}；{} → {}",
-                address - image.base(),
-                image.assembly(image.data(address, edit.bytes.len())?, address),
-                image.assembly(&edit.bytes, address),
-            ));
-            edits.push(edit);
-        }
-        step.finish(format!("{} 处时间间隔判断；301 秒 → 0 秒", edits.len()));
-        Ok(vec![Mode::enabled(edits)])
+        progress.activity("准备时间显示").finish(format!(
+            "{} 处时间间隔判断；301 秒 → 0 秒",
+            self.comparisons.len(),
+        ));
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }
 

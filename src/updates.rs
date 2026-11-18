@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use iced_x86::{Encoder, Mnemonic, OpKind, Register};
 use object::{Architecture, BinaryFormat};
@@ -6,7 +6,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, functions},
+    image::{Image, References, Symbols, argument, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -80,6 +80,7 @@ fn targets(image: &Image<'_>) -> Result<&'static [(&'static str, Option<u32>)]> 
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -106,7 +107,10 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 #[cfg(windows)]
@@ -120,59 +124,45 @@ fn find_launcher(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
         image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
-    ) -> Result<Vec<Mode>> {
-        let targets = if self.symbols.contains_key(KEY) {
+    ) -> Result<Vec<Edit>> {
+        let mut edits = Vec::new();
+        let launcher = self.symbols.contains_key(KEY);
+        let targets = if launcher {
             &[(KEY, Some(0))][..]
         } else {
             targets(image)?
         };
-        let step = progress.activity("准备更新补丁");
-        let mut edits = Vec::new();
         for &(name, value) in targets {
-            progress.check()?;
-            let found: Vec<_> = functions(name, &self.symbols, references)
-                .values()
-                .cloned()
-                .collect();
-            let [function] = &found[..] else {
-                return Err(format!("无法唯一定位 {}", name.trim_end_matches('\0')).into());
-            };
-            let patch = image.return_value(function, value)?;
-            step.record(format!(
-                "{}；RVA 0x{:08X}；入口 → {}",
-                name.trim_end_matches('\0'),
-                function.start - image.base(),
-                image.assembly(&patch[0].bytes, function.start),
-            ));
-            edits.extend(patch);
+            if functions(name, &self.symbols, references).contains_key(&function.start)
+                && locate(&mut self.found, name, function, image, progress)?
+            {
+                let step = progress.activity("准备更新补丁");
+                let patch = image.return_value(function, value)?;
+                step.finish(format!(
+                    "{}；RVA 0x{:08X}；入口 → {}",
+                    name.trim_end_matches('\0'),
+                    function.start - image.base(),
+                    image.assembly(&patch[0].bytes, function.start),
+                ));
+                edits.extend(patch);
+            }
         }
-        if image.format() == BinaryFormat::MachO {
-            let found: Vec<_> = functions(START, &self.symbols, references)
-                .values()
-                .cloned()
-                .collect();
-            let [function] = &found[..] else {
-                return Err("无法唯一定位更新器初始化".into());
-            };
+        if !launcher
+            && image.format() == BinaryFormat::MachO
+            && functions(START, &self.symbols, references).contains_key(&function.start)
+            && locate(&mut self.found, START, function, image, progress)?
+        {
             let found = automatic(image, function, &self.symbols[AUTOMATIC])?;
             let [(address, bytes)] = &found[..] else {
                 return Err("无法唯一定位自动更新开关".into());
             };
-            step.record(format!(
-                "RVA 0x{:08X}；{} → {}",
+            let step = progress.activity("准备更新补丁");
+            step.finish(format!(
+                "自动检查更新；RVA 0x{:08X}；{} → {}",
                 address - image.base(),
                 image.assembly(image.data(*address, bytes.len())?, *address),
                 image.assembly(bytes, *address),
@@ -183,8 +173,33 @@ impl Analysis for Scan {
                 bytes: bytes.clone(),
             });
         }
-        step.finish(format!("{} 个更新入口", targets.len()));
-        Ok(vec![Mode::enabled(edits)])
+        Ok(edits)
+    }
+
+    fn finish(
+        self: Box<Self>,
+        image: &Image<'_>,
+        _references: &References,
+        progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        let targets = if self.symbols.contains_key(KEY) {
+            &[(KEY, Some(0))][..]
+        } else {
+            targets(image)?
+        };
+        for name in targets
+            .iter()
+            .map(|(name, _)| *name)
+            .chain((image.format() == BinaryFormat::MachO).then_some(START))
+        {
+            if !self.found.contains_key(name) {
+                return Err(format!("无法唯一定位 {}", name.trim_end_matches('\0')).into());
+            }
+        }
+        progress
+            .activity("准备更新补丁")
+            .finish(format!("{} 个更新入口", targets.len()));
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }
 

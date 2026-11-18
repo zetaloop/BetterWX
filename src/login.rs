@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::Range,
 };
 
@@ -10,7 +10,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     instance,
     progress::Progress,
     xlog,
@@ -22,6 +22,7 @@ const REQUEST: &str = "kernel::service::LoginService::PushLoginURL";
 const GET: &str = "GetAutoLoginInfo";
 const VIEW: &str = "login_view_model.cc";
 const SERVICE: &str = "login_service.cc";
+const HANDLER: &str = "登录按钮处理函数";
 
 pub const FEATURE: Feature = Feature {
     id: "login",
@@ -39,6 +40,12 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
+    buttons: BTreeMap<u64, Range<u64>>,
+    checked: BTreeSet<u64>,
+    initialized: Option<BTreeMap<u64, Vec<u64>>>,
+    handler: Option<BTreeMap<u64, Vec<u64>>>,
+    done: bool,
 }
 
 fn names(image: &Image<'_>) -> Result<[&'static str; 3]> {
@@ -63,51 +70,40 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+        buttons: BTreeMap::new(),
+        checked: BTreeSet::new(),
+        initialized: None,
+        handler: None,
+        done: false,
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
         image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
-    ) -> Result<Vec<Mode>> {
+    ) -> Result<Vec<Edit>> {
         let [init, button, request] = names(image)?;
-        let named = |name: &str, source: &str| -> Result<Range<u64>> {
-            let sources = (image.format() == BinaryFormat::MachO)
-                .then(|| functions(source, &self.symbols, references));
-            let found: Vec<_> = functions(name, &self.symbols, references)
-                .values()
-                .filter(|function| {
-                    sources
-                        .as_ref()
-                        .is_none_or(|sources| sources.contains_key(&function.start))
-                })
-                .cloned()
-                .collect();
-            let [function] = &found[..] else {
-                return Err(format!("无法唯一定位{name}").into());
-            };
-            Ok(function.clone())
-        };
-        let init = named(init, VIEW)?;
-        let request = named(request, SERVICE)?;
-        let buttons = functions(button, &self.symbols, references);
-        let candidates = match image.format() {
-            BinaryFormat::Pe => {
-                let mut handlers = BTreeMap::new();
-                for function in buttons.values() {
+        for (key, name, source) in [(INIT, init, VIEW), (REQUEST, request, SERVICE)]
+            .into_iter()
+            .chain((image.format() == BinaryFormat::MachO).then_some((GET, GET, SERVICE)))
+        {
+            if functions(name, &self.symbols, references).contains_key(&function.start)
+                && (image.format() != BinaryFormat::MachO
+                    || functions(source, &self.symbols, references).contains_key(&function.start))
+            {
+                locate(&mut self.found, key, function, image, progress)?;
+            }
+        }
+        if functions(button, &self.symbols, references).contains_key(&function.start) {
+            match image.format() {
+                BinaryFormat::Pe => {
                     for instruction in image.instructions(function)? {
                         if !matches!(instruction.code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64)
                             || function.contains(&instruction.near_branch_target())
@@ -115,7 +111,7 @@ impl Analysis for Scan {
                             continue;
                         }
                         let target = instruction.near_branch_target();
-                        if let Entry::Vacant(entry) = handlers.entry(target)
+                        if let Entry::Vacant(entry) = self.buttons.entry(target)
                             && let Some(function) = image.function(target)?
                             && function.start == target
                         {
@@ -123,50 +119,68 @@ impl Analysis for Scan {
                         }
                     }
                 }
-                handlers
-            }
-            BinaryFormat::MachO => buttons.into_owned(),
-            _ => return Err("无法分析该映像的登录流程".into()),
-        };
-        let mut found = Vec::new();
-        for function in candidates.into_values() {
-            if image
-                .calls(&function)?
-                .iter()
-                .any(|(_, target)| *target == request.start)
-            {
-                found.push(function);
+                BinaryFormat::MachO => {
+                    self.buttons.insert(function.start, function.clone());
+                }
+                _ => return Err("无法分析该映像的登录流程".into()),
             }
         }
-        let [handler] = &found[..] else {
-            return Err("无法唯一定位登录按钮处理函数".into());
-        };
-        let callbacks = match image.format() {
-            BinaryFormat::Pe => BTreeMap::from([(init.start, init)]),
-            BinaryFormat::MachO => {
-                let get = named(GET, SERVICE)?;
-                callbacks(image, &init, get.start)?
-            }
-            _ => return Err("无法分析该映像的登录流程".into()),
-        };
-        let login = methods(image, handler)?;
-        let mut found = Vec::new();
-        for callback in callbacks.values() {
-            progress.check()?;
-            for (target, sites) in methods(image, callback)? {
-                if login.contains_key(&target)
-                    && (image.format() == BinaryFormat::Pe
-                        || image
-                            .function(target)?
-                            .is_some_and(|function| function.start == target))
+        if let Some(request) = self.found.get(REQUEST).cloned() {
+            for function in self.buttons.values() {
+                if self.checked.insert(function.start)
+                    && image
+                        .calls(function)?
+                        .iter()
+                        .any(|(_, target)| *target == request.start)
+                    && locate(&mut self.found, HANDLER, function, image, progress)?
                 {
-                    found.extend(sites.into_iter().map(|site| (site, target)));
+                    self.handler = Some(methods(image, function)?);
                 }
             }
         }
+        if self.initialized.is_none()
+            && let Some(init) = self.found.get(INIT)
+            && (image.format() == BinaryFormat::Pe || self.found.contains_key(GET))
+        {
+            let callbacks = match image.format() {
+                BinaryFormat::Pe => BTreeMap::from([(init.start, init.clone())]),
+                BinaryFormat::MachO => callbacks(image, init, self.found[GET].start)?,
+                _ => return Err("无法分析该映像的登录流程".into()),
+            };
+            let mut initialized: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for callback in callbacks.values() {
+                progress.check()?;
+                progress.activity("定位登录回调").finish(format!(
+                    "账号信息初始化回调；RVA 0x{:08X}",
+                    callback.start - image.base(),
+                ));
+                for (target, sites) in methods(image, callback)? {
+                    if image.format() == BinaryFormat::Pe
+                        || image
+                            .function(target)?
+                            .is_some_and(|function| function.start == target)
+                    {
+                        initialized.entry(target).or_default().extend(sites);
+                    }
+                }
+            }
+            self.initialized = Some(initialized);
+        }
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let (Some(initialized), Some(login)) = (&self.initialized, &self.handler) else {
+            return Ok(Vec::new());
+        };
+        let found: Vec<_> = initialized
+            .iter()
+            .filter(|(target, _)| login.contains_key(target))
+            .flat_map(|(target, sites)| sites.iter().map(|site| (*site, *target)))
+            .collect();
         let [(site, _)] = found[..] else {
             return Err("无法唯一定位初始化完成后的界面通知".into());
         };
+        let handler = &self.found[HANDLER];
         let step = progress.activity("准备补丁");
         // The login handler already publishes the new view state.
         let bytes = match image.architecture() {
@@ -190,10 +204,37 @@ impl Analysis for Scan {
             image.assembly(&bytes, site),
         ));
         let offset = image.offset(site)?;
-        Ok(vec![Mode::enabled(vec![Edit {
+        self.done = true;
+        Ok(vec![Edit {
             range: offset..offset + bytes.len(),
             bytes,
-        }])])
+        }])
+    }
+
+    fn finish(
+        self: Box<Self>,
+        image: &Image<'_>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        for name in [INIT, HANDLER, REQUEST]
+            .into_iter()
+            .chain((image.format() == BinaryFormat::MachO).then_some(GET))
+        {
+            if !self.found.contains_key(name) {
+                let [init, _, request] = names(image)?;
+                let name = match name {
+                    INIT => init,
+                    REQUEST => request,
+                    name => name,
+                };
+                return Err(format!("无法唯一定位{name}").into());
+            }
+        }
+        if !self.done {
+            return Err("无法唯一定位登录界面初始化完成的通知".into());
+        }
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }
 

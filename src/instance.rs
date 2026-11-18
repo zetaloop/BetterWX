@@ -1,11 +1,11 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use iced_x86::{Code, Instruction, OpKind, Register, code_asm::CodeAssembler};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Mode, Target},
-    image::{Image, References, Symbols, assembly, functions},
+    image::{Image, References, Symbols, assembly, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -21,6 +21,7 @@ pub const TARGET: Target = Target {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -31,36 +32,28 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
         image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
-    ) -> Result<Vec<Mode>> {
+    ) -> Result<Vec<Edit>> {
         if self.symbols.is_empty() {
             return Ok(Vec::new());
         }
-        let found = functions(CHECK, &self.symbols, references)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let [function] = &found[..] else {
-            return Err("无法唯一定位原生多进程判断".into());
-        };
+        if !functions(CHECK, &self.symbols, references).contains_key(&function.start)
+            || !locate(&mut self.found, CHECK, function, image, progress)?
+        {
+            return Ok(Vec::new());
+        }
         let body = image.instructions(function)?;
         let copies = body
             .iter()
@@ -98,9 +91,24 @@ impl Analysis for Scan {
             assembly(image.data(copy.ip(), copy.len())?, copy.ip()),
             assembly(&bytes, copy.ip()),
         ));
-        Ok(vec![Mode::enabled(vec![Edit {
+        Ok(vec![Edit {
             range: offset..offset + bytes.len(),
             bytes,
-        }])])
+        }])
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _image: &Image<'_>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        if self.symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.found.contains_key(CHECK) {
+            return Err("无法唯一定位原生多进程判断".into());
+        }
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }

@@ -292,6 +292,32 @@ pub fn functions<'a>(
     )
 }
 
+pub fn locate<'a>(
+    found: &mut BTreeMap<&'a str, Range<u64>>,
+    name: &'a str,
+    function: &Range<u64>,
+    image: &Image<'_>,
+    progress: &Progress,
+) -> Result<bool> {
+    match found.entry(name) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            if entry.get() != function {
+                return Err(format!("无法唯一定位{name}").into());
+            }
+            Ok(false)
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(function.clone());
+            progress.activity("定位函数").finish(format!(
+                "{}；RVA 0x{:08X}",
+                name.trim_end_matches('\0'),
+                function.start - image.base(),
+            ));
+            Ok(true)
+        }
+    }
+}
+
 pub struct Image<'a> {
     file: object::File<'a>,
     range: Range<usize>,

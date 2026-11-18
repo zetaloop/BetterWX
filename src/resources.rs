@@ -11,7 +11,7 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, functions},
+    image::{Image, References, Symbols, argument, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -57,6 +57,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn names() -> impl Iterator<Item = &'static str> {
@@ -78,7 +79,10 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
@@ -769,46 +773,40 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
+        for name in names() {
+            let [query] = xlog::names(image, [name]);
+            let context = CONTEXTS
+                .iter()
+                .find(|(target, _)| *target == name)
+                .filter(|_| image.format() == object::BinaryFormat::MachO);
+            if functions(query, &self.symbols, references).contains_key(&function.start)
+                && context.is_none_or(|(_, source)| {
+                    functions(source, &self.symbols, references).contains_key(&function.start)
+                })
+            {
+                locate(&mut self.found, name, function, image, progress)?;
+            }
+        }
         Ok(Vec::new())
     }
 
     fn finish(
         self: Box<Self>,
         image: &Image<'_>,
-        references: &References,
+        _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let found: BTreeMap<_, _> = names()
-            .map(|name| {
-                let [query] = xlog::names(image, [name]);
-                let context = CONTEXTS
-                    .iter()
-                    .find(|(target, _)| *target == name)
-                    .filter(|_| image.format() == object::BinaryFormat::MachO)
-                    .map(|(_, context)| functions(context, &self.symbols, references));
-                let found = functions(query, &self.symbols, references);
-                Ok((
-                    name,
-                    unique(
-                        found
-                            .values()
-                            .filter(|function| {
-                                context
-                                    .as_ref()
-                                    .is_none_or(|context| context.contains_key(&function.start))
-                            })
-                            .cloned()
-                            .collect(),
-                        name,
-                    )?,
-                ))
-            })
-            .collect::<Result<_>>()?;
+        for name in names() {
+            if !self.found.contains_key(name) {
+                return Err(format!("无法唯一定位{name}").into());
+            }
+        }
+        let found = self.found;
         let step = progress.activity("准备资源补丁");
         if image.architecture() == object::Architecture::Aarch64 {
             let edits = arm64::prepare(image, &found)?;

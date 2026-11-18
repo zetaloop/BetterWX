@@ -11,7 +11,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, calls, functions},
+    image::{Image, References, Symbols, argument, calls, functions, locate},
     progress::{Progress, Step},
     xlog,
 };
@@ -36,6 +36,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -56,7 +57,10 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 fn encode(image: &Image<'_>, instruction: Instruction, step: &Step) -> Result<Edit> {
@@ -89,11 +93,18 @@ fn edit(image: &Image<'_>, address: u64, bytes: Vec<u8>, step: &Step) -> Result<
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        function: &Range<u64>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Edit>> {
+        let [view] = xlog::names(image, [VIEW]);
+        if functions(view, &self.symbols, references).contains_key(&function.start)
+            && (image.format() != BinaryFormat::MachO
+                || functions(SOURCE, &self.symbols, references).contains_key(&function.start))
+        {
+            locate(&mut self.found, VIEW, function, image, progress)?;
+        }
         Ok(Vec::new())
     }
 
@@ -103,21 +114,7 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let [view] = xlog::names(image, [VIEW]);
-        let source = (image.format() == BinaryFormat::MachO)
-            .then(|| functions(SOURCE, &self.symbols, references));
-        let found: Vec<_> = functions(view, &self.symbols, references)
-            .values()
-            .filter(|function| {
-                source
-                    .as_ref()
-                    .is_none_or(|source| source.contains_key(&function.start))
-            })
-            .cloned()
-            .collect();
-        let [view] = &found[..] else {
-            return Err("无法唯一定位聊天时间显示函数".into());
-        };
+        let view = self.found.get(VIEW).ok_or("无法唯一定位聊天时间显示函数")?;
         let short = functions(SHORT, &self.symbols, references);
         let targets: Vec<_> = image
             .calls(view)?

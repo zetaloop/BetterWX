@@ -11,7 +11,7 @@ use iced_x86::{
     },
 };
 
-use super::{AUTO, BACK, CANCEL, CLEAR, DELAY, Functions, GET, INIT, MENU, REQUEST, SERVER_BUSY};
+use super::{AUTO, BACK, CANCEL, CLEAR, DELAY, Functions, GET, INIT, MENU, SERVER_BUSY};
 use crate::{Result, feature::Edit, image::Image, login, progress::Progress};
 
 pub fn pe(
@@ -136,88 +136,12 @@ pub fn pe(
     let [notify] = targets[..] else {
         return Err("无法定位登录界面刷新".into());
     };
-    let request = image.instructions(&found[REQUEST])?;
-    let comparisons: Vec<_> = request
-        .iter()
-        .enumerate()
-        .filter(|(_, instruction)| {
-            matches!(
-                instruction.code(),
-                Code::Cmp_EAX_imm32 | Code::Cmp_rm32_imm32
-            ) && instruction.immediate32() as i32 == -2017
-        })
-        .collect();
-    let [(index, comparison)] = comparisons[..] else {
-        return Err("无法定位登录信息失效判定".into());
-    };
-    let branch = request
-        .get(index + 1)
-        .filter(|instruction| instruction.mnemonic() == Mnemonic::Jne)
-        .ok_or("无法定位登录信息清理分支")?;
-    let result = if comparison.op0_kind() == OpKind::Memory {
-        comparison
-    } else {
-        request[..index]
-            .iter()
-            .rfind(|instruction| {
-                instruction.code() == Code::Mov_r32_rm32
-                    && instruction.op0_register() == comparison.op0_register()
-                    && instruction.op1_kind() == OpKind::Memory
-                    && !instruction.is_ip_rel_memory_operand()
-            })
-            .ok_or("无法定位登录请求错误码")?
-    };
-    let continuation = request
-        .iter()
-        .find(|instruction| {
-            instruction.ip() > result.ip()
-                && instruction.mnemonic() == Mnemonic::Je
-                && instruction.near_branch_target() > instruction.ip()
-        })
-        .ok_or("无法定位登录结果判定范围")?
-        .near_branch_target();
     step.finish(format!(
-        "{GET}；RVA 0x{:08X}\n登录响应回调；RVA 0x{:08X}\n{REQUEST}；RVA 0x{:08X}",
-        found[GET].start - image.base(),
+        "登录响应回调；RVA 0x{:08X}",
         callback.start - image.base(),
-        found[REQUEST].start - image.base(),
     ));
 
     let step = progress.activity("准备登录信息补丁");
-    let mut code = CodeAssembler::new(64)?;
-    let mut value = *result;
-    value.set_ip(0);
-    value.set_code(Code::Cmp_rm32_imm32);
-    value.set_op0_kind(OpKind::Memory);
-    value.set_op1_kind(OpKind::Immediate32);
-    value.set_immediate32(SERVER_BUSY as u32);
-    code.add_instruction(value)?;
-    code.je(branch.near_branch_target())?;
-    value.set_code(Code::Cmp_rm32_imm8);
-    value.set_op1_kind(OpKind::Immediate8to32);
-    value.set_immediate8(0);
-    value.set_memory_displacement64(value.memory_displacement64().wrapping_sub(4));
-    code.add_instruction(value)?;
-    code.jne(branch.near_branch_target())?;
-    code.jmp(if result.ip() == comparison.ip() {
-        continuation
-    } else {
-        branch.next_ip()
-    })?;
-    let bytes = code.assemble(result.ip())?;
-    if result.ip() + bytes.len() as u64 > continuation {
-        return Err("登录结果判定的指令空间不足".into());
-    }
-    let offset = image.offset(result.ip())?;
-    let mut edits = vec![Edit {
-        range: offset..offset + bytes.len(),
-        bytes,
-    }];
-    step.record(format!(
-        "RVA 0x{:08X}；读取错误码和错误类型 → 原清理分支",
-        result.ip() - image.base(),
-    ));
-
     let mut code = CodeAssembler::new(64)?;
     let mut back = code.create_label();
     let mut success = code.create_label();
@@ -276,11 +200,90 @@ pub fn pe(
         0,
         0,
     ];
-    edits.extend(image.replace_function(callback, code.assemble(callback.start)?, &unwind)?);
+    let edits = image.replace_function(callback, code.assemble(callback.start)?, &unwind)?;
     step.finish(format!(
         "登录响应回调；RVA 0x{:08X}；读取账号信息 → 恢复登录状态",
         callback.start - image.base(),
     ));
+    Ok(edits)
+}
+
+pub fn request(image: &Image<'_>, function: &Range<u64>, progress: &Progress) -> Result<Vec<Edit>> {
+    let request = image.instructions(function)?;
+    let comparisons: Vec<_> = request
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| {
+            matches!(
+                instruction.code(),
+                Code::Cmp_EAX_imm32 | Code::Cmp_rm32_imm32
+            ) && instruction.immediate32() as i32 == -2017
+        })
+        .collect();
+    let [(index, comparison)] = comparisons[..] else {
+        return Err("无法定位登录信息失效判定".into());
+    };
+    let branch = request
+        .get(index + 1)
+        .filter(|instruction| instruction.mnemonic() == Mnemonic::Jne)
+        .ok_or("无法定位登录信息清理分支")?;
+    let result = if comparison.op0_kind() == OpKind::Memory {
+        comparison
+    } else {
+        request[..index]
+            .iter()
+            .rfind(|instruction| {
+                instruction.code() == Code::Mov_r32_rm32
+                    && instruction.op0_register() == comparison.op0_register()
+                    && instruction.op1_kind() == OpKind::Memory
+                    && !instruction.is_ip_rel_memory_operand()
+            })
+            .ok_or("无法定位登录请求错误码")?
+    };
+    let continuation = request
+        .iter()
+        .find(|instruction| {
+            instruction.ip() > result.ip()
+                && instruction.mnemonic() == Mnemonic::Je
+                && instruction.near_branch_target() > instruction.ip()
+        })
+        .ok_or("无法定位登录结果判定范围")?
+        .near_branch_target();
+    let step = progress.activity("准备登录信息补丁");
+    let mut code = CodeAssembler::new(64)?;
+    let mut value = *result;
+    value.set_ip(0);
+    value.set_code(Code::Cmp_rm32_imm32);
+    value.set_op0_kind(OpKind::Memory);
+    value.set_op1_kind(OpKind::Immediate32);
+    value.set_immediate32(SERVER_BUSY as u32);
+    code.add_instruction(value)?;
+    code.je(branch.near_branch_target())?;
+    value.set_code(Code::Cmp_rm32_imm8);
+    value.set_op1_kind(OpKind::Immediate8to32);
+    value.set_immediate8(0);
+    value.set_memory_displacement64(value.memory_displacement64().wrapping_sub(4));
+    code.add_instruction(value)?;
+    code.jne(branch.near_branch_target())?;
+    code.jmp(if result.ip() == comparison.ip() {
+        continuation
+    } else {
+        branch.next_ip()
+    })?;
+    let bytes = code.assemble(result.ip())?;
+    if result.ip() + bytes.len() as u64 > continuation {
+        return Err("登录结果判定的指令空间不足".into());
+    }
+    let offset = image.offset(result.ip())?;
+    let edits = vec![Edit {
+        range: offset..offset + bytes.len(),
+        bytes,
+    }];
+    step.finish(format!(
+        "RVA 0x{:08X}；读取错误码和错误类型 → 原清理分支",
+        result.ip() - image.base(),
+    ));
+
     Ok(edits)
 }
 

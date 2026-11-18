@@ -1,11 +1,11 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use iced_x86::{Code, Encoder, Register};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -26,6 +26,7 @@ pub const FEATURE: Feature = Feature {
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
@@ -38,34 +39,26 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan { symbols })
+    Box::new(Scan {
+        symbols,
+        found: BTreeMap::new(),
+    })
 }
 
 impl Analysis for Scan {
     fn visit(
         &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
-    fn finish(
-        self: Box<Self>,
         image: &Image<'_>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
-    ) -> Result<Vec<Mode>> {
+    ) -> Result<Vec<Edit>> {
         let [set, _] = xlog::names(image, [SET, PREPARE]);
-        let found = functions(set, &self.symbols, references)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let [function] = &found[..] else {
-            return Err("无法唯一定位文件只读设置函数".into());
-        };
+        if !functions(set, &self.symbols, references).contains_key(&function.start)
+            || !locate(&mut self.found, SET, function, image, progress)?
+        {
+            return Ok(Vec::new());
+        }
         let macos = image.format() == object::BinaryFormat::MachO;
         let mut patches = Vec::new();
         match image.architecture() {
@@ -142,6 +135,18 @@ impl Analysis for Scan {
             });
         }
         step.finish(details.join("\n"));
-        Ok(vec![Mode::enabled(edits)])
+        Ok(edits)
+    }
+
+    fn finish(
+        self: Box<Self>,
+        _image: &Image<'_>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        if !self.found.contains_key(SET) {
+            return Err("无法唯一定位文件只读设置函数".into());
+        }
+        Ok(vec![Mode::enabled(Vec::new())])
     }
 }

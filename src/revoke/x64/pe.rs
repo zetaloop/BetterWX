@@ -23,7 +23,7 @@ use crate::{
     progress::{Progress, Step},
 };
 
-struct Plan {
+pub struct Plan {
     bridge: u64,
     caller: Range<u64>,
     cleanup: u64,
@@ -40,15 +40,13 @@ struct Notice {
     prefix: u64,
 }
 
-pub fn prepare(
+pub fn finish(
     image: &Image<'_>,
-    found: &BTreeMap<&str, Range<u64>>,
+    plan: &Plan,
     symbols: &Symbols,
     references: &References,
-    deletion: u64,
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
-    let (mut edits, plan) = message(image, symbols, found, deletion, progress)?;
     let callers = references
         .get(plan.bridge)
         .ok_or("找不到入库包装函数的引用")?;
@@ -58,7 +56,7 @@ pub fn prepare(
     if references.get(plan.cleanup).is_some() {
         return Err("摘要清理函数还有其他调用".into());
     }
-    edits.extend(notice(image, &plan.notice, symbols, references, progress)?);
+    let mut edits = notice(image, &plan.notice, symbols, references, progress)?;
     let step = progress.activity("准备消息显示");
     edits.extend(view(
         image,
@@ -75,7 +73,7 @@ pub fn prepare(
     Ok(edits)
 }
 
-fn message(
+pub fn message(
     image: &Image<'_>,
     symbols: &Symbols,
     found: &BTreeMap<&str, Range<u64>>,
