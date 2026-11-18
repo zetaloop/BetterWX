@@ -34,6 +34,12 @@ mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
 
+pub struct Query<'a, T = Vec<u8>> {
+    pub name: &'a str,
+    pub bytes: T,
+    pub section: Option<u64>,
+}
+
 struct CompactUnwind {
     offset: usize,
     encoding: u32,
@@ -169,6 +175,7 @@ pub struct References {
     targets: FxHashMap<u64, Callers>,
     entries: Vec<Reference>,
     count: usize,
+    data: Vec<(Query<'static>, Vec<u64>)>,
 }
 
 enum Callers {
@@ -183,6 +190,25 @@ struct Reference {
 }
 
 impl References {
+    pub fn matches(&self, section: Option<u64>, bytes: &[u8]) -> Result<&[u64]> {
+        self.data
+            .iter()
+            .find(|(query, _)| query.section == section && query.bytes == bytes)
+            .map(|(_, hits)| hits.as_slice())
+            .ok_or_else(|| "找不到已登记的数据查询".into())
+    }
+
+    pub fn resolve(
+        &mut self,
+        image: &Image<'_>,
+        queries: Vec<Query<'static>>,
+        progress: &Progress,
+    ) -> Result<()> {
+        let hits = image.search(&queries, "查找数据引用", progress)?;
+        self.data = queries.into_iter().zip(hits).collect();
+        Ok(())
+    }
+
     pub fn addresses(&self, name: &str) -> impl Iterator<Item = u64> {
         self.names.iter().filter_map(move |(address, names)| {
             names.iter().any(|value| value == name).then_some(*address)
@@ -1283,51 +1309,84 @@ impl<'a> Image<'a> {
         values: impl IntoIterator<Item = (&'b str, T)>,
         progress: &Progress,
     ) -> Result<Symbols> {
-        let values: Vec<_> = values.into_iter().collect();
-        let Some((name, _)) = values.first() else {
-            return Ok(Symbols::new());
+        let queries: Vec<_> = values
+            .into_iter()
+            .map(|(name, bytes)| Query {
+                name,
+                bytes,
+                section: None,
+            })
+            .collect();
+        let hits = self.search(&queries, "查找字符串", progress)?;
+        Ok(queries
+            .into_iter()
+            .zip(hits)
+            .map(|(q, hits)| (q.name.to_owned(), hits))
+            .collect())
+    }
+
+    fn search<T: AsRef<[u8]>>(
+        &self,
+        values: &[Query<'_, T>],
+        title: &str,
+        progress: &Progress,
+    ) -> Result<Vec<Vec<u64>>> {
+        let Some(first) = values.first() else {
+            return Ok(Vec::new());
         };
         enum Finder {
             Packed(aho_corasick::packed::Searcher),
             Automaton(aho_corasick::AhoCorasick),
         }
-        let overlap = values
-            .iter()
-            .map(|(_, value)| value.as_ref().len())
-            .max()
-            .unwrap_or_default()
-            .saturating_sub(1);
-        let multiple = values.len() > 1;
-        // Pattern-based filtering suits binary data with frequent NULs.
-        let packed = if multiple {
-            aho_corasick::packed::Searcher::new(values.iter().map(|(_, value)| value.as_ref()))
-        } else {
-            None
-        };
-        let finder = match packed {
-            Some(finder) => Finder::Packed(finder),
-            None => Finder::Automaton(
-                aho_corasick::AhoCorasick::builder()
-                    .match_kind(aho_corasick::MatchKind::LeftmostFirst)
-                    .build(values.iter().map(|(_, value)| value.as_ref()))?,
-            ),
-        };
-        let step = progress.activity("查找字符串");
-        let target = name.trim_end_matches('\0');
+        let mut batches = BTreeMap::new();
+        for scope in values.iter().map(|q| q.section).collect::<BTreeSet<_>>() {
+            let indices: Vec<_> = (0..values.len())
+                .filter(|&i| values[i].section.is_none() || values[i].section == scope)
+                .collect();
+            let patterns = || indices.iter().map(|&i| values[i].bytes.as_ref());
+            let overlap = patterns()
+                .map(<[u8]>::len)
+                .max()
+                .unwrap_or_default()
+                .saturating_sub(1);
+            // Pattern-based filtering suits binary data with frequent NULs.
+            let packed = (indices.len() > 1)
+                .then(|| aho_corasick::packed::Searcher::new(patterns()))
+                .flatten();
+            let finder = match packed {
+                Some(finder) => Finder::Packed(finder),
+                None => Finder::Automaton(
+                    aho_corasick::AhoCorasick::builder()
+                        .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                        .build(patterns())?,
+                ),
+            };
+            batches.insert(scope, (indices, overlap, finder));
+        }
+        let step = progress.activity(title);
+        let target = first.name.trim_end_matches('\0');
         step.detail(target.to_owned());
         let mut current = 0;
         let mut addresses = vec![Vec::new(); values.len()];
         let mut next = vec![0; values.len()];
         for (address, data) in self.sections()? {
+            let Some((indices, overlap, finder)) =
+                batches.get(&Some(address)).or_else(|| batches.get(&None))
+            else {
+                continue;
+            };
+            if !indices.contains(&current) {
+                current = indices[0];
+            }
             next.fill(0);
             for start in (0..=data.len()).step_by(1024 * 1024) {
                 progress.check()?;
                 let end = (start + 1024 * 1024).min(data.len());
-                let limit = end.saturating_add(overlap).min(data.len());
+                let limit = end.saturating_add(*overlap).min(data.len());
                 if step.sample() {
                     step.detail(format!(
                         "{}；{} 处匹配\n搜索 RVA {:#x}",
-                        values[current].0.trim_end_matches('\0'),
+                        values[current].name.trim_end_matches('\0'),
                         addresses[current].len(),
                         address + start as u64 - self.base()
                     ));
@@ -1335,7 +1394,7 @@ impl<'a> Image<'a> {
                 let found = addresses.iter().map(Vec::len).collect::<Vec<_>>();
                 let mut cursor = start;
                 while cursor <= limit {
-                    let found = match &finder {
+                    let found = match finder {
                         Finder::Packed(finder) => finder.find(&data[cursor..limit]),
                         Finder::Automaton(finder) => finder.find(&data[cursor..limit]),
                     };
@@ -1346,8 +1405,8 @@ impl<'a> Image<'a> {
                     if offset >= end && end != data.len() {
                         break;
                     }
-                    for (index, (_, value)) in values.iter().enumerate() {
-                        let value = value.as_ref();
+                    for &index in indices {
+                        let value = values[index].bytes.as_ref();
                         if offset < next[index] || !data[offset..limit].starts_with(value) {
                             continue;
                         }
@@ -1357,11 +1416,11 @@ impl<'a> Image<'a> {
                     }
                     cursor = offset + 1;
                 }
-                for (index, (name, _)) in values.iter().enumerate() {
+                for &index in indices {
                     for found in &addresses[index][found[index]..] {
                         step.record(format!(
                             "{} → RVA {:#x}",
-                            name.trim_end_matches('\0'),
+                            values[index].name.trim_end_matches('\0'),
                             found - self.base()
                         ));
                     }
@@ -1369,27 +1428,25 @@ impl<'a> Image<'a> {
             }
         }
         let count = addresses.iter().map(Vec::len).sum::<usize>();
-        let summary = if multiple {
+        let summary = if values.len() > 1 {
             format!("{} 个目标；{count} 处匹配", values.len())
         } else if count == 0 {
             format!("{target}：未找到")
         } else {
             format!("{target}：{count} 处匹配")
         };
-        let mut symbols = Symbols::new();
-        for ((name, _), addresses) in values.into_iter().zip(addresses) {
-            if multiple && addresses.len() != 1 {
-                let target = name.trim_end_matches('\0');
-                step.record(if addresses.is_empty() {
+        for (query, hits) in values.iter().zip(&addresses) {
+            if values.len() > 1 && hits.len() != 1 {
+                let target = query.name.trim_end_matches('\0');
+                step.record(if hits.is_empty() {
                     format!("{target}：未找到")
                 } else {
-                    format!("{target}：{} 处匹配", addresses.len())
+                    format!("{target}：{} 处匹配", hits.len())
                 });
             }
-            symbols.insert(name.to_owned(), addresses);
         }
         step.finish(summary);
-        Ok(symbols)
+        Ok(addresses)
     }
 
     pub fn references(
@@ -1415,6 +1472,7 @@ impl<'a> Image<'a> {
             targets: FxHashMap::default(),
             entries: Vec::new(),
             count: 0,
+            data: Vec::new(),
         };
         for (name, addresses) in symbols {
             references.named.entry(name.clone()).or_default();

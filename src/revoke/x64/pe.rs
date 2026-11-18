@@ -19,14 +19,21 @@ use super::{Slot, call_patch, calls, patch, register, wrapper};
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, References, Symbols, argument, functions},
+    image::{Image, Query, References, Symbols, argument, functions},
     progress::{Progress, Step},
 };
 
 pub struct Plan {
     bridge: u64,
     caller: Range<u64>,
-    cleanup: u64,
+    summary: Summary,
+    group: CodeAssembler,
+    condition: Range<u64>,
+    missing: u64,
+    refresh: u64,
+    bridge_edits: Vec<Edit>,
+    deletions: Vec<Edit>,
+    storage: Vec<Edit>,
     view: u64,
     instructions: Vec<Instruction>,
     view_type: u64,
@@ -37,12 +44,25 @@ struct Notice {
     range: Range<u64>,
     tip: Slot,
     local: i64,
-    prefix: u64,
+}
+
+impl Plan {
+    pub fn queries(&self) -> Vec<Query<'static>> {
+        let cleanup = &self.summary.cleanup;
+        cleanup
+            .candidates()
+            .map(|(_, rva)| Query {
+                name: "摘要清理引用",
+                bytes: rva.to_le_bytes().to_vec(),
+                section: Some(cleanup.section),
+            })
+            .collect()
+    }
 }
 
 pub fn finish(
     image: &Image<'_>,
-    plan: &Plan,
+    mut plan: Plan,
     symbols: &Symbols,
     references: &References,
     progress: &Progress,
@@ -53,10 +73,40 @@ pub fn finish(
     if !callers.eq([&plan.caller]) {
         return Err("入库包装函数还有其他引用".into());
     }
-    if references.get(plan.cleanup).is_some() {
+    let (mut edits, cleanup) = plan.summary.finish(image, references, progress)?;
+    if references.get(cleanup.start).is_some() {
         return Err("摘要清理函数还有其他调用".into());
     }
-    let mut edits = notice(image, &plan.notice, symbols, references, progress)?;
+    let step = progress.activity("准备消息保留");
+    let prefix = cleanup.start + plan.group.assemble(cleanup.start)?.len() as u64;
+    plan.group.db(PREFIX.as_bytes())?;
+    edits.extend(plan.bridge_edits);
+    edits.extend(image.replace_function(
+        &cleanup,
+        plan.group.assemble(cleanup.start)?,
+        &[1, 4, 1, 0, 4, 0x42, 0, 0],
+    )?);
+    edits.extend(plan.deletions);
+    let mut branch = CodeAssembler::new(64)?;
+    branch.call(cleanup.start)?;
+    branch.test(al, al)?;
+    branch.je(plan.missing)?;
+    edits.push(patch(image, plan.condition, &mut branch)?);
+    edits.extend(plan.storage);
+    step.finish(format!(
+        "图片组继承条件：call 0x{:08X}；test al,al；je 跳过继承\n\
+         {SUMMARY}：call {REFRESH}；RVA 0x{:08X}",
+        cleanup.start - image.base(),
+        plan.refresh - image.base(),
+    ));
+    edits.extend(notice(
+        image,
+        &plan.notice,
+        prefix,
+        symbols,
+        references,
+        progress,
+    )?);
     let step = progress.activity("准备消息显示");
     edits.extend(view(
         image,
@@ -79,7 +129,7 @@ pub fn message(
     found: &BTreeMap<&str, Range<u64>>,
     deletion: u64,
     progress: &Progress,
-) -> Result<(Vec<Edit>, Plan)> {
+) -> Result<Plan> {
     let step = progress.activity("定位消息处理");
     let root = image.instructions(&found[REVOKE])?;
     let delete_sites: Vec<_> = root
@@ -210,13 +260,12 @@ pub fn message(
         .memory_displacement64() as i64;
     let empty = empty_result(image, &root, add_index, success, tip)?;
     let message = Message { local, server };
-    let (mut edits, cleanup) = summary(
+    let summary = summary(
         image,
         &found[SUMMARY],
         &message,
         found[UNREAD].start,
         found[REFRESH].start,
-        progress,
     )?;
     step.finish(format!(
         "{REVOKE}；RVA 0x{:08X}\n发送者判定；RVA 0x{:08X}",
@@ -267,20 +316,14 @@ pub fn message(
     group.set_label(&mut finish)?;
     group.add(rsp, 0x28)?;
     group.ret()?;
-    let prefix = cleanup.start + group.assemble(cleanup.start)?.len() as u64;
-    group.db(PREFIX.as_bytes())?;
-    edits.extend(image.replace_function(
+    let bridge_edits = image.replace_function(
         &bridge,
         assembler.assemble(bridge.start)?,
         &[1, 5, 2, 0, 5, 0x52, 1, 0x60],
-    )?);
-    edits.extend(image.replace_function(
-        &cleanup,
-        group.assemble(cleanup.start)?,
-        &[1, 4, 1, 0, 4, 0x42, 0, 0],
-    )?);
+    )?;
+    let mut deletions = Vec::new();
     for index in delete_sites {
-        edits.push(call_patch(image, &root[index], bridge.start)?);
+        deletions.push(call_patch(image, &root[index], bridge.start)?);
         step.record(format!(
             "RVA 0x{:08X}；call 0x{:08X} → call 0x{:08X}",
             root[index].ip() - image.base(),
@@ -288,58 +331,45 @@ pub fn message(
             bridge.start - image.base(),
         ));
     }
-    let mut group = CodeAssembler::new(64)?;
-    group.call(cleanup.start)?;
-    group.test(al, al)?;
-    group.je(root[group_condition + 1].near_branch_target())?;
-    edits.push(patch(
-        image,
-        root[group_condition].ip()..root[group_condition + 1].next_ip(),
-        &mut group,
-    )?);
-    edits.push(add_arguments(
-        image,
-        &added,
-        add_bridge,
-        found[ADD].start,
-        local,
-    )?);
-    edits.push(empty);
-    edits.push(unread_count(image, &unread, session_call)?);
+    let storage = vec![
+        add_arguments(image, &added, add_bridge, found[ADD].start, local)?,
+        empty,
+        unread_count(image, &unread, session_call)?,
+    ];
     step.finish(format!(
         "发送者判定：AL ≠ 0 → jmp 0x{:08X}；AL = 0 → ret\n\
          提示字段：localId [+{local:#x}] → 0；svrId [+{server:#x}] += 1\n\
          {ADD}：新增记录参数 = (localId == 0)\n\
-         图片组继承条件：call 0x{:08X}；test al,al；je 跳过继承\n\
-         {UNREAD}：保留未读计数参数 → 1\n\
-         {SUMMARY}：call {REFRESH}；RVA 0x{:08X}",
+         {UNREAD}：保留未读计数参数 → 1",
         deletion - image.base(),
-        cleanup.start - image.base(),
-        found[REFRESH].start - image.base(),
     ));
 
-    Ok((
-        edits,
-        Plan {
-            bridge: add_bridge,
-            caller: added_function,
-            cleanup: cleanup.start,
-            view: found[VIEW].start,
-            instructions: shown,
-            view_type,
-            notice: Notice {
-                range: root[ordinary].next_ip()..root[add_index].ip(),
-                tip,
-                local,
-                prefix,
-            },
+    Ok(Plan {
+        bridge: add_bridge,
+        caller: added_function,
+        summary,
+        group,
+        condition: root[group_condition].ip()..root[group_condition + 1].next_ip(),
+        missing: root[group_condition + 1].near_branch_target(),
+        refresh: found[REFRESH].start,
+        bridge_edits,
+        deletions,
+        storage,
+        view: found[VIEW].start,
+        instructions: shown,
+        view_type,
+        notice: Notice {
+            range: root[ordinary].next_ip()..root[add_index].ip(),
+            tip,
+            local,
         },
-    ))
+    })
 }
 
 fn notice(
     image: &Image<'_>,
     notice: &Notice,
+    prefix: u64,
     symbols: &Symbols,
     references: &References,
     progress: &Progress,
@@ -561,7 +591,7 @@ fn notice(
     code.mov(scratch, qword_ptr(source.memory()?))?;
     code.lea(rcx, ptr(scratch + field))?;
     code.xor(r8d, r8d)?;
-    code.lea(r9, ptr(Register::RIP) + notice.prefix)?;
+    code.lea(r9, ptr(Register::RIP) + prefix)?;
     code.mov(qword_ptr(rsp + 0x20), PREFIX.len() as i32)?;
     code.call(replacement)?;
     code.mov(rcx, scratch)?;
@@ -846,14 +876,22 @@ fn unread_count(image: &Image<'_>, instructions: &[Instruction], call: usize) ->
     patch(image, instructions[start].ip()..end, &mut assembler)
 }
 
+struct Summary {
+    cleanup: Cleanup,
+    instructions: Vec<Instruction>,
+    removed: Range<u64>,
+    skip: Edit,
+    code: CodeAssembler,
+    continuation: Instruction,
+}
+
 fn summary(
     image: &Image<'_>,
     function: &Range<u64>,
     message: &Message,
     update: u64,
     refresh: u64,
-    progress: &Progress,
-) -> Result<(Vec<Edit>, Range<u64>)> {
+) -> Result<Summary> {
     let instructions = image.instructions(function)?;
     let compare = unique(
         instructions
@@ -897,7 +935,7 @@ fn summary(
         })
         .ok_or("找不到会话服务对象")?
         .op0_register();
-    let continuation = unique(
+    let continuation = *unique(
         instructions
             .iter()
             .filter(|instruction| {
@@ -912,10 +950,10 @@ fn summary(
         "撤回群信息更新入口",
     )?;
     let removed = compare[2].next_ip()..compare[2].near_branch_target();
-    let (mut edits, cleanup, address) = cleanup(image, function, &removed, progress)?;
+    let cleanup = cleanup(image, function, &removed)?;
     let mut branch = CodeAssembler::new(64)?;
     branch.jmp(removed.end)?;
-    edits.push(patch(image, compare[0].ip()..removed.start, &mut branch)?);
+    let skip = patch(image, compare[0].ip()..removed.start, &mut branch)?;
     let mut code = CodeAssembler::new(64)?;
     code.mov(rax, qword_ptr(register(source)? + message.server))?;
     // The summary flag occupies the tail of this slot and is finished here.
@@ -923,34 +961,68 @@ fn summary(
     code.mov(rcx, register(receiver)?)?;
     code.lea(rdx, session.memory()?)?;
     code.call(refresh)?;
-    code.add_instruction(*continuation)?;
+    code.add_instruction(continuation)?;
     code.jmp(continuation.next_ip())?;
-    let size = code.assemble(address)?.len() as u64;
-    let end = instructions
-        .iter()
-        .find(|instruction| instruction.ip() >= address && instruction.next_ip() >= address + size)
-        .ok_or("找不到摘要刷新指令范围")?
-        .next_ip();
-    if end > removed.end {
-        return Err("摘要刷新的指令空间不足".into());
-    }
-    edits.push(patch(image, address..end, &mut code)?);
-    let mut branch = CodeAssembler::new(64)?;
-    branch.jmp(address)?;
-    edits.push(patch(
-        image,
-        continuation.ip()..continuation.next_ip(),
-        &mut branch,
-    )?);
-    Ok((edits, cleanup))
+    Ok(Summary {
+        cleanup,
+        instructions,
+        removed,
+        skip,
+        code,
+        continuation,
+    })
 }
 
-fn cleanup(
-    image: &Image<'_>,
-    function: &Range<u64>,
-    removed: &Range<u64>,
-    progress: &Progress,
-) -> Result<(Vec<Edit>, Range<u64>, u64)> {
+impl Summary {
+    fn finish(
+        self,
+        image: &Image<'_>,
+        references: &References,
+        progress: &Progress,
+    ) -> Result<(Vec<Edit>, Range<u64>)> {
+        let Self {
+            cleanup,
+            instructions,
+            removed,
+            skip,
+            mut code,
+            continuation,
+        } = self;
+        let (mut edits, cleanup, address) =
+            cleanup.finish(image, &removed, references, progress)?;
+        edits.push(skip);
+        let size = code.assemble(address)?.len() as u64;
+        let end = instructions
+            .iter()
+            .find(|instruction| {
+                instruction.ip() >= address && instruction.next_ip() >= address + size
+            })
+            .ok_or("找不到摘要刷新指令范围")?
+            .next_ip();
+        if end > removed.end {
+            return Err("摘要刷新的指令空间不足".into());
+        }
+        edits.push(patch(image, address..end, &mut code)?);
+        let mut branch = CodeAssembler::new(64)?;
+        branch.jmp(address)?;
+        edits.push(patch(
+            image,
+            continuation.ip()..continuation.next_ip(),
+            &mut branch,
+        )?);
+        Ok((edits, cleanup))
+    }
+}
+
+struct Cleanup {
+    section: u64,
+    map: u64,
+    used: BTreeSet<i32>,
+    actions: Vec<(i32, u32)>,
+    states: Vec<(u64, i32)>,
+}
+
+fn cleanup(image: &Image<'_>, function: &Range<u64>, removed: &Range<u64>) -> Result<Cleanup> {
     let unwind = image.unwind_info(function.start)?;
     let header = image.data(unwind, 4)?;
     if !matches!(header[0] >> 3, 1..=3) {
@@ -1005,48 +1077,86 @@ fn cleanup(
         }
     }
     let sections = image.sections()?;
-    let (_, data) = sections
-        .iter()
+    let (section, _) = sections
+        .into_iter()
         .find(|(address, data)| *address <= info && info < *address + data.len() as u64)
         .ok_or("找不到异常处理数据节")?;
-    let (state, action) = actions
-        .iter()
-        .enumerate()
-        .find(|(state, action)| {
-            !used.contains(&(*state as i32))
-                && action.1 != 0
-                && memchr::memmem::find_iter(data, &action.1.to_le_bytes()).count() == 1
-        })
-        .ok_or("找不到独立的摘要清理函数")?;
-    let cleanup = image
-        .function(image.base() + action.1 as u64)?
-        .ok_or("找不到摘要清理函数范围")?;
-    progress.check()?;
-    let mut parent = state as i32;
-    while parent >= 0 && !used.contains(&parent) {
-        parent = actions.get(parent as usize).ok_or("清理状态超出范围")?.0;
+    Ok(Cleanup {
+        section,
+        map,
+        used,
+        actions,
+        states,
+    })
+}
+
+impl Cleanup {
+    fn candidates(&self) -> impl Iterator<Item = (i32, u32)> + '_ {
+        self.actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(_, rva))| {
+                let state = i as i32;
+                (!self.used.contains(&state) && rva != 0).then_some((state, rva))
+            })
     }
-    let address = states
-        .iter()
-        .find(|entry| removed.contains(&entry.0) && entry.1 == parent)
-        .ok_or("找不到摘要对象的有效清理状态")?
-        .0;
-    let mut edits = Vec::new();
-    for (index, &(address, state)) in states.iter().enumerate() {
-        if !removed.contains(&address) || state < 0 || used.contains(&state) {
-            continue;
+
+    fn finish(
+        self,
+        image: &Image<'_>,
+        removed: &Range<u64>,
+        references: &References,
+        progress: &Progress,
+    ) -> Result<(Vec<Edit>, Range<u64>, u64)> {
+        let mut selected = None;
+        for (state, rva) in self.candidates() {
+            if references
+                .matches(Some(self.section), &rva.to_le_bytes())?
+                .len()
+                == 1
+            {
+                selected = Some((state, rva));
+                break;
+            }
         }
+        let (state, rva) = selected.ok_or("找不到独立的摘要清理函数")?;
+        let Self {
+            actions,
+            states,
+            used,
+            map,
+            ..
+        } = self;
+        let cleanup = image
+            .function(image.base() + u64::from(rva))?
+            .ok_or("找不到摘要清理函数范围")?;
+        progress.check()?;
         let mut parent = state;
         while parent >= 0 && !used.contains(&parent) {
             parent = actions.get(parent as usize).ok_or("清理状态超出范围")?.0;
         }
-        let offset = image.offset(map + (index * 8 + 4) as u64)?;
-        edits.push(Edit {
-            range: offset..offset + 4,
-            bytes: parent.to_le_bytes().to_vec(),
-        });
+        let address = states
+            .iter()
+            .find(|entry| removed.contains(&entry.0) && entry.1 == parent)
+            .ok_or("找不到摘要对象的有效清理状态")?
+            .0;
+        let mut edits = Vec::new();
+        for (index, &(address, state)) in states.iter().enumerate() {
+            if !removed.contains(&address) || state < 0 || used.contains(&state) {
+                continue;
+            }
+            let mut parent = state;
+            while parent >= 0 && !used.contains(&parent) {
+                parent = actions.get(parent as usize).ok_or("清理状态超出范围")?.0;
+            }
+            let offset = image.offset(map + (index * 8 + 4) as u64)?;
+            edits.push(Edit {
+                range: offset..offset + 4,
+                bytes: parent.to_le_bytes().to_vec(),
+            });
+        }
+        Ok((edits, cleanup, address))
     }
-    Ok((edits, cleanup, address))
 }
 
 struct Comparison {

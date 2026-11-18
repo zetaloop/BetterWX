@@ -8,7 +8,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions, locate},
+    image::{Image, Query, References, Symbols, functions, locate},
     progress::Progress,
     xlog,
 };
@@ -99,6 +99,12 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
 }
 
 impl Analysis for Scan {
+    fn queries(&self, _image: &Image<'_>, _references: &References) -> Vec<Query<'static>> {
+        self.plan
+            .as_ref()
+            .map_or_else(Vec::new, x64::pe::Plan::queries)
+    }
+
     fn visit(
         &mut self,
         image: &Image<'_>,
@@ -171,10 +177,13 @@ impl Analysis for Scan {
             && FUNCTIONS.iter().all(|name| self.found.contains_key(name))
             && let Some(deletion) = self.found.get(DELETION)
         {
-            let (edits, plan) =
-                x64::pe::message(image, &self.symbols, &self.found, deletion.start, progress)?;
-            self.plan = Some(plan);
-            return Ok(edits);
+            self.plan = Some(x64::pe::message(
+                image,
+                &self.symbols,
+                &self.found,
+                deletion.start,
+                progress,
+            )?);
         }
         Ok(Vec::new())
     }
@@ -202,7 +211,7 @@ impl Analysis for Scan {
         let edits = match (image.format(), image.architecture()) {
             (BinaryFormat::Pe, Architecture::X86_64) => x64::pe::finish(
                 image,
-                self.plan.as_ref().ok_or("找不到消息保留流程")?,
+                self.plan.ok_or("找不到消息保留流程")?,
                 &self.symbols,
                 references,
                 progress,

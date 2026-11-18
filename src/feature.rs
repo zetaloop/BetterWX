@@ -9,7 +9,7 @@ use crate::{
     Result, appex, browser, coexist, credentials,
     data::Data,
     emoticon, icon,
-    image::{Image, References, Symbols},
+    image::{Image, Query, References, Symbols},
     inherit, login, notify,
     progress::Progress,
     remote, resources, revoke, sound,
@@ -34,6 +34,10 @@ pub struct Target {
 }
 
 pub trait Analysis {
+    fn queries(&self, _image: &Image<'_>, _references: &References) -> Vec<Query<'static>> {
+        Vec::new()
+    }
+
     fn resources(&self) -> Resources {
         Resources::new()
     }
@@ -335,7 +339,7 @@ pub fn prepare(
                 }
             }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let references =
+            let mut references =
                 match image.references(&name, labels, progress, |references, function, changed| {
                     let listeners: BTreeSet<_> = changed
                         .iter()
@@ -369,6 +373,34 @@ pub fn prepare(
                         continue;
                     }
                 };
+            let mut queries: Vec<Query<'static>> = Vec::new();
+            let mut owners = Vec::new();
+            for (index, _, analysis, _) in &found {
+                if prepared[*index].edits.is_ok() {
+                    let requests = analysis.queries(image, &references);
+                    if !requests.is_empty() {
+                        owners.push(*index);
+                    }
+                    for request in requests {
+                        if !queries
+                            .iter()
+                            .any(|q| q.section == request.section && q.bytes == request.bytes)
+                        {
+                            queries.push(request);
+                        }
+                    }
+                }
+            }
+            if !queries.is_empty()
+                && let Err(error) = references.resolve(image, queries, progress)
+            {
+                progress.check()?;
+                let error = error.to_string();
+                progress.fail(&error);
+                for index in owners {
+                    prepared[index].edits = Err(error.clone());
+                }
+            }
             for (index, _, analysis, common) in found {
                 progress.check()?;
                 if prepared[index].edits.is_err() {

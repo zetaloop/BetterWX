@@ -15,7 +15,7 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, calls, functions, literal},
+    image::{Image, Query, References, Symbols, argument, calls, functions, literal},
     progress::Progress,
     xlog,
 };
@@ -253,14 +253,9 @@ fn tables(image: &Image<'_>, body: &[Instruction]) -> Result<Vec<u64>> {
     Ok(result)
 }
 
-fn containing_callback(
-    image: &Image<'_>,
-    references: &References,
-    target: u64,
-    progress: &Progress,
-) -> Result<Range<u64>> {
+fn containing_callback(references: &References, target: u64) -> Result<Range<u64>> {
     let mut found = BTreeMap::new();
-    for address in image.find("回调入口", &target.to_le_bytes(), progress)? {
+    for &address in references.matches(None, &target.to_le_bytes())? {
         if address % 8 != 0 {
             continue;
         }
@@ -287,12 +282,7 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
 }
 
 impl Native {
-    fn find(
-        image: &Image<'_>,
-        symbols: &Symbols,
-        references: &References,
-        progress: &Progress,
-    ) -> Result<Self> {
+    fn find(image: &Image<'_>, symbols: &Symbols, references: &References) -> Result<Self> {
         let named = |name: &str| {
             unique(
                 functions(name, symbols, references)
@@ -308,7 +298,7 @@ impl Native {
         let loader = named(PREVIEW)?.start;
         let schedule = named(EXPORT)?;
         let extension = named(EXTENSION)?.start;
-        let copy = containing_callback(image, references, named(COPY)?.start, progress)?;
+        let copy = containing_callback(references, named(COPY)?.start)?;
         let copy_body = image.instructions(&copy)?;
         let message_field = unique(
             copy_body
@@ -666,7 +656,7 @@ impl Native {
             }
         }
         let write = unique(writes, "图片缓冲写入")?;
-        let (extra_table, _) = table(image, named(EXTRA)?.start, progress)?;
+        let (extra_table, _) = table(image, named(EXTRA)?.start, references)?;
         let locator = pointed(image, extra_table - 8)?;
         let emoticon_type =
             image.base() + u64::from(u32::from_le_bytes(image.data(locator + 12, 4)?.try_into()?));
@@ -1613,8 +1603,8 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     output.finish()
 }
 
-fn table(image: &Image<'_>, method: u64, progress: &Progress) -> Result<(u64, u64)> {
-    let found = slots(image, method, progress)?;
+fn table(image: &Image<'_>, method: u64, references: &References) -> Result<(u64, u64)> {
+    let found = slots(image, method, references)?;
     unique(
         found
             .into_iter()
@@ -1624,9 +1614,9 @@ fn table(image: &Image<'_>, method: u64, progress: &Progress) -> Result<(u64, u6
     )
 }
 
-fn slots(image: &Image<'_>, method: u64, progress: &Progress) -> Result<Vec<(u64, u64, u32)>> {
+fn slots(image: &Image<'_>, method: u64, references: &References) -> Result<Vec<(u64, u64, u32)>> {
     let mut found = Vec::new();
-    for slot in image.find("虚函数入口", &method.to_le_bytes(), progress)? {
+    for &slot in references.matches(None, &method.to_le_bytes())? {
         if slot % 8 != 0 {
             continue;
         }
@@ -1653,9 +1643,9 @@ fn slots(image: &Image<'_>, method: u64, progress: &Progress) -> Result<Vec<(u64
     Ok(found)
 }
 
-fn click(image: &Image<'_>, native: &Native, progress: &Progress) -> Result<Vec<Edit>> {
-    let (emoticon, _) = table(image, native.menu.start, progress)?;
-    let (_, slot) = table(image, native.click.start, progress)?;
+fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {
+    let (emoticon, _) = table(image, native.menu.start, references)?;
+    let (_, slot) = table(image, native.click.start, references)?;
     let address = emoticon + slot;
     let original = pointed(image, address)?;
     let mut decoder = Decoder::with_ip(
@@ -1673,7 +1663,7 @@ fn click(image: &Image<'_>, native: &Native, progress: &Progress) -> Result<Vec<
         bytes: native.click.start.to_le_bytes().to_vec(),
     }];
     let delegate = unique(
-        slots(image, native.delegate.start, progress)?
+        slots(image, native.delegate.start, references)?
             .into_iter()
             .map(|(_, slot, _)| slot)
             .collect::<BTreeSet<_>>()
@@ -1898,6 +1888,38 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
 }
 
 impl Analysis for Scan {
+    fn queries(&self, _image: &Image<'_>, references: &References) -> Vec<Query<'static>> {
+        let mut queries = Vec::new();
+        let mut add = |name, address: u64| {
+            queries.push(Query {
+                name,
+                bytes: address.to_le_bytes().to_vec(),
+                section: None,
+            });
+        };
+        for (symbol, name) in [
+            (COPY, "回调入口"),
+            (EXTRA, "虚函数入口"),
+            (MENU, "虚函数入口"),
+            (CLICK, "虚函数入口"),
+            (RECORD, "虚函数入口"),
+        ] {
+            let found = functions(symbol, &self.symbols, references);
+            if found.len() == 1
+                && let Some((&address, _)) = found.first_key_value()
+            {
+                if symbol == RECORD {
+                    if let [delegate] = callers(references, address).as_slice() {
+                        add(name, delegate.start);
+                    }
+                } else {
+                    add(name, address);
+                }
+            }
+        }
+        queries
+    }
+
     fn visit(
         &mut self,
         _image: &Image<'_>,
@@ -1914,9 +1936,9 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let native = Native::find(image, &self.symbols, references, progress)?;
+        let native = Native::find(image, &self.symbols, references)?;
         let step = progress.activity("准备表情补丁");
-        let mut edits = click(image, &native, progress)?;
+        let mut edits = click(image, &native, references)?;
         edits.extend(preview(image, &native, references)?);
         edits.extend(menu(image, &native)?);
         edits.extend(encoder(image, &native)?);
