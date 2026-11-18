@@ -318,6 +318,11 @@ pub fn locate<'a>(
     }
 }
 
+struct UnwindDirectory<'a> {
+    entries: &'a [[u8; 12]],
+    shared: Vec<u32>,
+}
+
 pub struct Image<'a> {
     file: object::File<'a>,
     range: Range<usize>,
@@ -325,6 +330,7 @@ pub struct Image<'a> {
     end: u64,
     readonly: Vec<(u64, &'a [u8])>,
     functions: OnceCell<std::result::Result<Arc<[Range<u64>]>, String>>,
+    unwind: OnceCell<std::result::Result<UnwindDirectory<'a>, String>>,
     pointers: OnceCell<std::result::Result<BTreeMap<u64, u64>, String>>,
     pub logs: OnceCell<std::result::Result<Records, String>>,
     queries: RefCell<BTreeSet<String>>,
@@ -406,6 +412,7 @@ impl<'a> Image<'a> {
                     end,
                     readonly,
                     functions: OnceCell::new(),
+                    unwind: OnceCell::new(),
                     pointers: OnceCell::new(),
                     logs: OnceCell::new(),
                     queries: RefCell::default(),
@@ -799,16 +806,16 @@ impl<'a> Image<'a> {
     }
 
     pub fn unwind_info(&self, address: u64) -> Result<u64> {
-        let entry = self
-            .unwind()?
-            .iter()
-            .find(|entry| {
+        let entries = self.unwind()?.entries;
+        let index = entries
+            .binary_search_by_key(&address, |entry| {
                 self.base()
-                    + u32::from_le_bytes(entry[..4].try_into().expect("function RVA")) as u64
-                    == address
+                    + u64::from(u32::from_le_bytes(
+                        entry[..4].try_into().expect("function RVA"),
+                    ))
             })
-            .ok_or("找不到函数展开记录")?;
-        Ok(self.base() + u32::from_le_bytes(entry[8..].try_into()?) as u64)
+            .map_err(|_| "找不到函数展开记录")?;
+        Ok(self.base() + u64::from(u32::from_le_bytes(entries[index][8..].try_into()?)))
     }
 
     pub fn prologue(&self, function: &Range<u64>) -> Result<usize> {
@@ -921,15 +928,8 @@ impl<'a> Image<'a> {
         if self.data(address, unwind.len())? != unwind {
             let header = self.data(address, 4)?;
             let size = (4 + usize::from(header[2]) * 2).next_multiple_of(4);
-            let shared = self
-                .unwind()?
-                .iter()
-                .filter(|entry| {
-                    u32::from_le_bytes(entry[8..].try_into().expect("unwind RVA")) as u64
-                        == address - self.base()
-                })
-                .count();
-            if shared != 1 || unwind.len() > size {
+            let rva = u32::try_from(address - self.base())?;
+            if self.unwind()?.shared.binary_search(&rva).is_ok() || unwind.len() > size {
                 return Err("原函数的展开信息无法原位改写".into());
             }
             let offset = self.offset(address)?;
@@ -1539,7 +1539,14 @@ impl<'a> Image<'a> {
         None
     }
 
-    fn unwind(&self) -> Result<&'a [[u8; 12]]> {
+    fn unwind(&self) -> Result<&UnwindDirectory<'a>> {
+        self.unwind
+            .get_or_init(|| self.read_unwind().map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(|error| error.clone().into())
+    }
+
+    fn read_unwind(&self) -> Result<UnwindDirectory<'a>> {
         let object::File::Pe64(file) = &self.file else {
             return Err("该映像不使用 PE 异常展开目录".into());
         };
@@ -1549,13 +1556,35 @@ impl<'a> Image<'a> {
         let directory = file
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
             .ok_or("找不到异常展开目录")?;
-        Ok(self
+        let entries = self
             .data(
                 self.base() + u64::from(directory.virtual_address.get(LE)),
                 directory.size.get(LE) as usize,
             )?
             .as_chunks::<12>()
-            .0)
+            .0;
+        let mut increasing = Vec::with_capacity(entries.len());
+        let mut other = FxHashMap::default();
+        for entry in entries {
+            let rva = u32::from_le_bytes(entry[8..].try_into().expect("unwind RVA"));
+            if increasing.last().is_none_or(|&last| last < rva) {
+                increasing.push(rva);
+            } else {
+                other
+                    .entry(rva)
+                    .and_modify(|many| *many = true)
+                    .or_insert(false);
+            }
+        }
+        // Each address occurs at most once in the increasing sequence.
+        let mut shared: Vec<_> = other
+            .into_iter()
+            .filter_map(|(rva, many)| {
+                (many || increasing.binary_search(&rva).is_ok()).then_some(rva)
+            })
+            .collect();
+        shared.sort_unstable();
+        Ok(UnwindDirectory { entries, shared })
     }
 
     pub fn function(&self, address: u64) -> Result<Option<Range<u64>>> {
@@ -1618,7 +1647,7 @@ impl<'a> Image<'a> {
             return Err("找不到 Mach-O 函数起点表".into());
         }
         let mut functions = Vec::new();
-        for entry in self.unwind()? {
+        for entry in self.unwind()?.entries {
             let start = u32::from_le_bytes(entry[..4].try_into()?) as u64;
             let end = u32::from_le_bytes(entry[4..8].try_into()?) as u64;
             if start < end {
