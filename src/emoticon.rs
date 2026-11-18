@@ -222,26 +222,11 @@ fn callers(references: &References, address: u64) -> Vec<Range<u64>> {
 }
 
 fn cleanup(image: &Image<'_>, range: &Range<u64>, state: i32) -> Result<Vec<Instruction>> {
-    let state = usize::try_from(state)?;
-    let unwind = image.unwind_info(range.start)?;
-    let header = image.data(unwind, 4)?;
-    let offset = (4 + usize::from(header[2]) * 2).next_multiple_of(4);
-    let info = image.base()
-        + u64::from(u32::from_le_bytes(
-            image.data(unwind + offset as u64 + 4, 4)?.try_into()?,
-        ));
-    let header = image.data(info, 12)?;
-    if u32::from_le_bytes(header[..4].try_into()?) & 0x1fff_ffff != 0x1993_0522
-        || state >= u32::from_le_bytes(header[4..8].try_into()?) as usize
-    {
-        return Err("无法识别对象清理记录".into());
-    }
-    let table = image.base() + u64::from(u32::from_le_bytes(header[8..12].try_into()?));
-    let target = image.base()
-        + u64::from(u32::from_le_bytes(
-            image.data(table + (state * 8 + 4) as u64, 4)?.try_into()?,
-        ));
-    image.instructions(&function(image, target)?)
+    let (_, target) = image
+        .exception_actions(range.start)?
+        .nth(usize::try_from(state)?)
+        .ok_or("无法识别对象清理记录")?;
+    image.instructions(&function(image, image.base() + u64::from(target))?)
 }
 
 fn tables(image: &Image<'_>, body: &[Instruction]) -> Result<Vec<u64>> {

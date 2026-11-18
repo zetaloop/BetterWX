@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     ops::Range,
@@ -270,9 +270,6 @@ impl Analysis for Scan {
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        if self.emitted {
-            return Ok(Vec::new());
-        }
         let mut found = BTreeMap::new();
         for &name in FUNCTIONS {
             let matches = functions(name, &self.symbols, references);
@@ -283,10 +280,10 @@ impl Analysis for Scan {
                 found.insert(name, function);
             }
         }
-        if found.len() != FUNCTIONS.len() {
+        if self.emitted || found.len() != FUNCTIONS.len() {
             return Ok(Vec::new());
         }
-        let edits = prepare(image, &self.symbols, &found, references, progress)?;
+        let edits = prepare(image, &self.symbols, &found, progress)?;
         self.emitted = true;
         Ok(edits)
     }
@@ -349,9 +346,9 @@ fn cleanups(instructions: &[Instruction], before: u64) -> Vec<Cleanup> {
 
 fn destructor(
     image: &Image<'_>,
+    function: &Range<u64>,
     instructions: &[Instruction],
     cleanup: &[Cleanup],
-    references: &References,
 ) -> Result<u64> {
     let first = cleanup.first().ok_or("找不到可复用的字符串清理代码")?;
     let failure = Decoder::with_ip(
@@ -364,9 +361,24 @@ fn destructor(
     if failure.code() != Code::Call_rel32_64 {
         return Err("无法识别字符串内存检查".into());
     }
+    let mut targets = BTreeSet::new();
+    for (_, action) in image.exception_actions(function.start)? {
+        if action == 0 {
+            continue;
+        }
+        let address = image.base() + u64::from(action);
+        let handler = image
+            .function(address)?
+            .filter(|r| r.start == address)
+            .ok_or("找不到目录对象清理函数")?;
+        targets.extend(image.calls(&handler)?.into_iter().map(|(_, target)| target));
+    }
     let mut found = Vec::new();
-    for function in references.get(first.free).into_iter().flatten() {
-        let body = image.instructions(function)?;
+    for target in targets {
+        let Some(function) = image.function(target)?.filter(|r| r.start == target) else {
+            continue;
+        };
+        let body = image.instructions(&function)?;
         let [
             enter,
             load,
@@ -454,7 +466,6 @@ fn initialize(
     symbols: &Symbols,
     locked: u64,
     imports: &Symbols,
-    references: &References,
 ) -> Result<Vec<Edit>> {
     let mut targets = KEYS
         .iter()
@@ -509,7 +520,7 @@ fn initialize(
         return Err("无法定位目录对象的初始化位置".into());
     };
     let cleanup = cleanups(&body, failure);
-    let drop = destructor(image, &body, &cleanup, references)?;
+    let drop = destructor(image, function, &body, &cleanup)?;
     let mut code = CodeAssembler::new(64)?;
     let mut done = code.create_label();
     code.mov(ecx, 3)?;
@@ -744,7 +755,6 @@ fn prepare(
     image: &Image<'_>,
     symbols: &Symbols,
     found: &BTreeMap<&str, Range<u64>>,
-    references: &References,
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
     let step = progress.activity("准备共存数据");
@@ -778,7 +788,7 @@ fn prepare(
     step.finish(format!("{LOCKED}；RVA 0x{:08X}", locked - image.base(),));
     let imports = image.imports()?;
     let step = progress.activity("准备目录身份初始化");
-    let mut edits = initialize(image, &found[INIT], symbols, locked, &imports, references)?;
+    let mut edits = initialize(image, &found[INIT], symbols, locked, &imports)?;
     step.finish(format!(
         "{INIT}；RVA 0x{:08X}",
         found[INIT].start - image.base()

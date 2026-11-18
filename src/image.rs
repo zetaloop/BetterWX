@@ -1121,7 +1121,7 @@ impl<'a> Image<'a> {
         Ok(sites)
     }
 
-    pub fn exception_states(&self, address: u64) -> Result<Vec<ExceptionState>> {
+    fn exception_info(&self, address: u64) -> Result<Option<&'a [u8]>> {
         let unwind = self.unwind_info(address)?;
         let header = self.data(unwind, 4)?;
         let flags = header[0] >> 3;
@@ -1129,7 +1129,7 @@ impl<'a> Image<'a> {
             return Err("函数使用了链式展开信息".into());
         }
         if flags & 3 == 0 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let offset = (4 + usize::from(header[2]) * 2).next_multiple_of(4);
         let info = self.base()
@@ -1140,6 +1140,33 @@ impl<'a> Image<'a> {
         if u32::from_le_bytes(header[..4].try_into()?) & 0x1fff_ffff != 0x1993_0522 {
             return Err("无法识别函数的 C++ 异常状态信息".into());
         }
+        Ok(Some(header))
+    }
+
+    pub fn exception_actions(&self, address: u64) -> Result<impl Iterator<Item = (i32, u32)> + 'a> {
+        let mut entries: &[[u8; 8]] = &[];
+        if let Some(info) = self.exception_info(address)? {
+            let count = u32::from_le_bytes(info[4..8].try_into()?) as usize;
+            if count != 0 {
+                let table = self.base() + u64::from(u32::from_le_bytes(info[8..12].try_into()?));
+                entries = self
+                    .data(table, count.checked_mul(8).ok_or("清理表长度溢出")?)?
+                    .as_chunks()
+                    .0;
+            }
+        }
+        Ok(entries.iter().map(|entry| {
+            (
+                i32::from_le_bytes(entry[..4].try_into().expect("unwind state")),
+                u32::from_le_bytes(entry[4..].try_into().expect("cleanup RVA")),
+            )
+        }))
+    }
+
+    pub fn exception_states(&self, address: u64) -> Result<Vec<ExceptionState>> {
+        let Some(header) = self.exception_info(address)? else {
+            return Ok(Vec::new());
+        };
         let count = u32::from_le_bytes(header[20..24].try_into()?) as usize;
         if count == 0 {
             return Ok(Vec::new());
