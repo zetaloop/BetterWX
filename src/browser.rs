@@ -38,7 +38,7 @@ struct Scan {
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     let names = xlog::names(image, [SET, WRITE, READ]);
     if image.format() == object::BinaryFormat::MachO {
-        xlog::literals(image, &names, progress)
+        xlog::methods(image, &names, progress)
     } else {
         xlog::find(image, &names, progress)
     }
