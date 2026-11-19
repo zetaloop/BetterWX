@@ -4,10 +4,7 @@ use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
 use exarmo_aarch64::{BranchKind, Mnemonic as Arm};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, Register,
-    code_asm::{
-        CodeAssembler, dword_ptr, eax, ptr, r12, r12d, r13, r14, r15, r15d, rax, rbp, rbx, rdi,
-        rsi, word_ptr,
-    },
+    code_asm::{CodeAssembler, dword_ptr, eax, ptr, r14, r15, r15d, rax, rbp, rbx, rcx, rdi, rsi},
 };
 use object::Architecture;
 
@@ -337,7 +334,7 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
         .ok_or("找不到 WAV 读取结果判断")?
         .ip();
     let prologue = &b[..b.partition_point(|i| i.ip() < start)];
-    if ![R12, R13, R14, R15, RBX].iter().all(|r| {
+    if ![R14, R15, RBX].iter().all(|r| {
         prologue
             .iter()
             .any(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == *r)
@@ -391,38 +388,36 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     let mut next = c.create_label();
     let mut raw = c.create_label();
     let mut load = c.create_label();
-    c.lea(r13, ptr(rbp + path))?;
     c.add_instruction(Instruction::with2(
         Code::Lea_r64_m,
         R15,
         MemoryOperand::with_base_displ_size(RIP, table as i64, 4),
     )?)?;
     c.set_label(&mut next)?;
-    c.movsxd(r12, dword_ptr(r15))?;
-    c.test(r12d, r12d)?;
-    c.jz(raw)?;
+    c.movsxd(rcx, dword_ptr(r15))?;
     c.add(r15, 4)?;
-    c.add(r12, r15)?;
+    c.jrcxz(raw)?;
+    c.lea(rsi, ptr(r15 + rcx))?;
     c.mov(rdi, r14)?;
-    c.mov(rsi, r12)?;
     c.call(api.compare)?;
     c.test(eax, eax)?;
     c.jnz(next)?;
-    c.mov(rdi, r13)?;
+    c.lea(rdi, ptr(rbp + path))?;
     c.call(api.home)?;
-    c.mov(rdi, r13)?;
-    c.lea(rsi, ptr(r12 + 1))?;
+    c.mov(rdi, rax)?;
+    c.movsxd(rsi, dword_ptr(r15 - 4))?;
+    c.lea(rsi, ptr(r15 + rsi + 1))?;
     c.call(api.append)?;
     c.mov(rdi, rax)?;
     c.jmp(load)?;
     c.set_label(&mut raw)?;
-    c.mov(word_ptr(r13), 0)?;
+    c.mov(ptr(rbp + path), rcx)?;
     c.mov(rdi, r14)?;
     c.set_label(&mut load)?;
     c.lea(rsi, ptr(rbp + data))?;
     c.call(player.reader)?;
     c.mov(r15d, eax)?;
-    c.mov(rdi, r13)?;
+    c.lea(rdi, ptr(rbp + path))?;
     c.call(api.destructor)?;
     let mut code = c.assemble(start)?;
     let after = |target| -> Result<u64> {
