@@ -182,12 +182,24 @@ fn parse(image: &Image<'_>, progress: &Progress) -> Result<Records> {
     Ok(records)
 }
 
-pub fn find(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
-    let records = image
+fn records<'a>(image: &'a Image<'_>, progress: &Progress) -> Result<&'a Records> {
+    Ok(image
         .logs
         .get_or_init(|| parse(image, progress).map_err(|error| error.to_string()))
         .as_ref()
-        .map_err(|error| error.clone())?;
+        .map_err(|error| error.clone())?)
+}
+
+pub fn methods(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
+    if records(image, progress)?.is_empty() {
+        literals(image, names, progress)
+    } else {
+        find(image, names, progress)
+    }
+}
+
+pub fn find(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
+    let records = records(image, progress)?;
     if names.is_empty() {
         return Err("缺少日志符号名称".into());
     }

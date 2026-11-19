@@ -48,7 +48,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
             .map(|name| name.rsplit("::").next().expect("function name"))
             .collect();
         names.push(SOURCE);
-        xlog::literals(image, &names, progress)
+        xlog::methods(image, &names, progress)
     } else {
         xlog::find(image, FUNCTIONS, progress)
     }
