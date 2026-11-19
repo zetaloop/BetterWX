@@ -17,27 +17,45 @@ use crate::{
 
 const LOAD: &str = "nsImageFromQtResource:";
 
-fn pointer(table: &BTreeMap<u64, u64>, address: u64) -> Result<u64> {
-    table
-        .get(&address)
-        .copied()
-        .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
+type Chains<'a> = Option<&'a BTreeMap<u64, u64>>;
+
+fn resolved(chains: Chains<'_>, slot: u64, bytes: &[u8; 8]) -> Option<u64> {
+    match chains {
+        Some(table) => table.get(&slot).copied(),
+        None => Some(u64::from_le_bytes(*bytes)),
+    }
 }
 
-fn method(image: &Image<'_>) -> Result<Range<u64>> {
+fn slots<'a>(
+    chains: Chains<'a>,
+    start: u64,
+    bytes: &'a [u8],
+) -> impl Iterator<Item = (u64, u64)> + 'a {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, bytes)| {
+            let slot = start + index as u64 * 8;
+            Some((slot, resolved(chains, slot, bytes)?))
+        })
+}
+
+fn method(image: &Image<'_>, chains: Chains<'_>) -> Result<Range<u64>> {
     let (start, classes) = image.section("__objc_classlist")?;
-    let table = image.pointers()?;
+    let pointer = |address| -> Result<u64> {
+        resolved(chains, address, image.data(address, 8)?.try_into()?)
+            .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
+    };
     let class = b"StatusBarController\0";
-    for &address in table
-        .range(start..start + classes.len() as u64)
-        .map(|(_, v)| v)
-    {
-        let info = pointer(table, address + 32)? & !7;
-        let name = pointer(table, info + 24)?;
+    for (_, address) in slots(chains, start, classes) {
+        let info = pointer(address + 32)? & !7;
+        let name = pointer(info + 24)?;
         if image.data(name, class.len()).ok() != Some(class) {
             continue;
         }
-        let methods = pointer(table, info + 32)?;
+        let methods = pointer(info + 32)?;
         let header = image.data(methods, 8)?;
         let flags = u32::from_le_bytes(header[..4].try_into()?);
         let count = u32::from_le_bytes(header[4..].try_into()?);
@@ -56,14 +74,14 @@ fn method(image: &Image<'_>) -> Result<Range<u64>> {
                 let address = relative(0)?;
                 (
                     if flags & 0x4000_0000 == 0 {
-                        pointer(table, address)?
+                        pointer(address)?
                     } else {
                         address
                     },
                     relative(8)?,
                 )
             } else {
-                (pointer(table, entry)?, pointer(table, entry + 16)?)
+                (pointer(entry)?, pointer(entry + 16)?)
             };
             if image.data(name, LOAD.len() + 1).ok() == Some(b"nsImageFromQtResource:\0") {
                 return image
@@ -76,37 +94,36 @@ fn method(image: &Image<'_>) -> Result<Range<u64>> {
     Err("找不到菜单栏图标读取方法".into())
 }
 
-fn selector(image: &Image<'_>, name: &[u8]) -> Result<u64> {
-    let (start, slots) = image.section("__objc_selrefs")?;
+fn selectors(image: &Image<'_>, chains: Chains<'_>, name: &[u8]) -> Result<Vec<u64>> {
+    let (start, entries) = image.section("__objc_selrefs")?;
     let (base, strings) = image.section("__objc_methname")?;
-    let mut matches = image
-        .pointers()?
-        .range(start..start + slots.len() as u64)
-        .filter_map(|(&slot, &value)| {
+    let matches: Vec<_> = slots(chains, start, entries)
+        .filter_map(|(slot, value)| {
             let off = usize::try_from(value.checked_sub(base)?).ok()?;
             strings.get(off..)?.starts_with(name).then_some(slot)
-        });
-    match (matches.next(), matches.next()) {
-        (Some(slot), None) => Ok(slot),
-        _ => Err(format!(
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(format!(
             "无法定位方法选择器 {}",
             String::from_utf8_lossy(&name[..name.len() - 1])
         )
-        .into()),
+        .into());
     }
+    Ok(matches)
 }
 
 struct Native {
     append: u64,
-    utf8: u64,
-    template: u64,
+    utf8: Vec<u64>,
+    template: Vec<u64>,
     home: u64,
     retain: u64,
     send: u64,
 }
 
 impl Native {
-    fn read(image: &Image<'_>) -> Result<Self> {
+    fn read(image: &Image<'_>, chains: Chains<'_>) -> Result<Self> {
         let imports = image.imports()?;
         let (start, bytes) = image.section("__stubs")?;
         let stubs = start..start + bytes.len() as u64;
@@ -123,9 +140,9 @@ impl Native {
             }
         };
         Ok(Self {
-            append: selector(image, b"stringByAppendingPathComponent:\0")?,
-            utf8: selector(image, b"UTF8String\0")?,
-            template: selector(image, b"setTemplate:\0")?,
+            append: selectors(image, chains, b"stringByAppendingPathComponent:\0")?[0],
+            utf8: selectors(image, chains, b"UTF8String\0")?,
+            template: selectors(image, chains, b"setTemplate:\0")?,
             home: import("_NSHomeDirectory", true)?,
             retain: import("_objc_retainAutoreleasedReturnValue", true)?,
             send: import(
@@ -156,8 +173,9 @@ struct PathCode {
 }
 
 pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edit; 2])> {
-    let f = method(image)?;
-    let api = Native::read(image)?;
+    let chains = image.chained_pointers()?;
+    let f = method(image, chains)?;
+    let api = Native::read(image, chains)?;
     let path = match image.architecture() {
         Architecture::X86_64 => x64(image, &f, &api)?,
         Architecture::Aarch64 => arm(image, &f, &api)?,
@@ -218,11 +236,11 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     let b = image.instructions(f)?;
     let pos =
         |pred: &dyn Fn(&Instruction) -> bool| b.iter().position(pred).ok_or("找不到图标路径参数");
-    let load = |i: &Instruction, s| {
+    let load = |i: &Instruction, selectors: &[u64]| {
         i.code() == Code::Mov_r64_rm64
             && i.op0_register() == Register::RSI
             && i.is_ip_rel_memory_operand()
-            && i.ip_rel_memory_address() == s
+            && selectors.contains(&i.ip_rel_memory_address())
     };
     let send = |i: &Instruction| {
         i.code() == Code::Call_rm64
@@ -235,7 +253,7 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
             && i.op1_register() == Register::RDX
     })?]
     .ip();
-    let sel = pos(&|i| load(i, api.utf8))?;
+    let sel = pos(&|i| load(i, &api.utf8))?;
     let call = sel
         + b[sel..]
             .iter()
@@ -272,7 +290,7 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
         })
         .ok_or("找不到图标路径字节串读取")?
         .ip();
-    let template = pos(&|i| load(i, api.template))?;
+    let template = pos(&|i| load(i, &api.template))?;
     let setter = template
         + b[template..]
             .iter()
@@ -341,18 +359,19 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
             }
         })
     };
-    let message = |i: usize, sel: u64| -> bool {
+    let message = |i: usize, selectors: &[u64]| -> bool {
         let Some(t) = target(&b[i]) else {
             return false;
         };
         if t == api.send {
-            return lookup(&b[..i]) == Some(sel);
+            return lookup(&b[..i]).is_some_and(|slot| selectors.contains(&slot));
         }
         let Ok((base, stubs)) = image.section("__objc_stubs") else {
             return false;
         };
         (base..base + stubs.len() as u64).contains(&t)
-            && arm64::instructions(image, &(t..t + 8)).is_ok_and(|ops| lookup(&ops) == Some(sel))
+            && arm64::instructions(image, &(t..t + 8))
+                .is_ok_and(|ops| lookup(&ops).is_some_and(|slot| selectors.contains(&slot)))
     };
     let send = |sel| {
         b.iter()
@@ -360,8 +379,8 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
             .position(|(i, op)| op.branch().kind == BranchKind::DirectCall && message(i, sel))
             .ok_or("找不到菜单栏图标的方法调用")
     };
-    let utf = send(api.utf8)?;
-    let setter = send(api.template)?;
+    let utf = send(&api.utf8)?;
+    let setter = send(&api.template)?;
     let arg = arm64::argument(&b, setter, 2)?;
     if arm64::value(&b, setter, 2) != Some(1) || b[arg].word != 0x52800022 {
         return Err("无法识别模板显示参数".into());
@@ -398,7 +417,10 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     let owned = start + code.offset().0 as u64;
     let utf_target = target(&b[utf]).ok_or("找不到 UTF8String 入口")?;
     if utf_target == api.send {
-        selector(&mut code, api.utf8);
+        selector(
+            &mut code,
+            lookup(&b[..utf]).ok_or("找不到 UTF8String 的选择器")?,
+        );
     }
     dynasm!(code; .arch aarch64; bl extern utf_target as usize);
     for op in &b[utf + 1..ctor] {

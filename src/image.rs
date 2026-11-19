@@ -572,6 +572,18 @@ impl<'a> Image<'a> {
         Ok(addresses)
     }
 
+    pub fn chained_pointers(&self) -> Result<Option<&BTreeMap<u64, u64>>> {
+        if let object::File::MachO64(file) = &self.file {
+            let mut commands = file.macho_load_commands()?;
+            while let Some(command) = commands.next()? {
+                if command.cmd() == macho::LC_DYLD_CHAINED_FIXUPS {
+                    return self.pointers().map(Some);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn pointers(&self) -> Result<&BTreeMap<u64, u64>> {
         self.pointers
             .get_or_init(|| self.read_pointers().map_err(|error| error.to_string()))
