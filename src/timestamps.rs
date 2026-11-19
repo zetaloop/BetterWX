@@ -3,7 +3,7 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{Code, Encoder, Mnemonic, OpKind};
+use iced_x86::{Encoder, Mnemonic, OpKind};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
@@ -152,8 +152,12 @@ fn x64(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64, Edit>> 
     for window in body.windows(3) {
         let original = window[1];
         if window[0].mnemonic() != Mnemonic::Cmova
-            || !matches!(original.code(), Code::Cmp_rm32_imm32 | Code::Cmp_rm64_imm32)
+            || original.mnemonic() != Mnemonic::Cmp
             || original.op0_kind() != OpKind::Register
+            || !matches!(
+                original.op1_kind(),
+                OpKind::Immediate32 | OpKind::Immediate32to64
+            )
             || original.immediate32() != 301
             || window[0].op0_register().full_register() != original.op0_register().full_register()
             || !matches!(window[2].mnemonic(), Mnemonic::Setae | Mnemonic::Jb)
