@@ -14,7 +14,7 @@ use crate::{
     progress::Progress,
     remote, resources, revoke, sound,
     store::{self, Content, Store},
-    time, timestamps, uia, updates, writable,
+    time, timestamps, uia, updates, viewer, writable,
 };
 
 pub type Edits = BTreeMap<PathBuf, Vec<Edit>>;
@@ -219,6 +219,7 @@ pub const FEATURES: &[Feature] = &[
     notify::FEATURE,
     time::FEATURE,
     timestamps::FEATURE,
+    viewer::FEATURE,
     emoticon::FEATURE,
     writable::FEATURE,
     resources::FEATURE,

@@ -30,6 +30,7 @@ mod tray;
 mod tui;
 mod uia;
 mod updates;
+mod viewer;
 mod writable;
 mod xlog;
 
