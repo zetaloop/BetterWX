@@ -64,9 +64,13 @@ impl Step {
         self.requested.store(true, Ordering::Relaxed);
     }
 
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub fn sample(&self) -> bool {
-        self.requested.load(Ordering::Relaxed) && self.requested.swap(false, Ordering::Relaxed)
+        self.requested() && self.requested.swap(false, Ordering::Relaxed)
     }
 
     pub fn finish(&self, result: impl Into<String>) {

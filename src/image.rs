@@ -30,6 +30,7 @@ use crate::{
 pub mod arm64;
 mod constants;
 mod flow;
+mod scan;
 mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
@@ -349,6 +350,38 @@ struct UnwindDirectory<'a> {
     shared: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct Memory<'a, 'data> {
+    file: &'a object::File<'data>,
+    readonly: &'a [(u64, &'data [u8])],
+}
+
+impl<'data> Memory<'_, 'data> {
+    fn data(&self, address: u64, size: usize) -> Result<&'data [u8]> {
+        for section in self.file.sections() {
+            if let Some(offset) = address.checked_sub(section.address()) {
+                let data = section.data()?;
+                if let Some(end) = (offset as usize).checked_add(size)
+                    && let Some(bytes) = data.get(offset as usize..end)
+                {
+                    return Ok(bytes);
+                }
+            }
+        }
+        Err(format!("地址 {address:#x} 的数据不在文件中").into())
+    }
+
+    fn constant(&self, address: u64, size: usize) -> Option<&'data [u8]> {
+        let index = self
+            .readonly
+            .partition_point(|(base, _)| *base <= address)
+            .checked_sub(1)?;
+        let (base, data) = self.readonly.get(index)?;
+        let offset = usize::try_from(address - base).ok()?;
+        data.get(offset..offset.checked_add(size)?)
+    }
+}
+
 pub struct Image<'a> {
     file: object::File<'a>,
     range: Range<usize>,
@@ -525,33 +558,17 @@ impl<'a> Image<'a> {
 
     pub fn addresses(&self, function: &Range<u64>) -> Result<BTreeSet<u64>> {
         let mut addresses = BTreeSet::new();
-        let mut record = |target, data| {
-            if data {
-                addresses.insert(target);
-            }
-            Ok(())
-        };
-        match self.architecture() {
-            Architecture::X86_64 => {
-                x64::analyze(
-                    self,
-                    function,
-                    &BTreeSet::new(),
-                    &mut x64::Analysis::default(),
-                    |_, _, target, data| record(target, data),
-                )?;
-            }
-            Architecture::Aarch64 => {
-                arm64::analyze(
-                    self,
-                    function,
-                    &BTreeSet::new(),
-                    &mut arm64::Analysis::default(),
-                    |_, target, data| record(target, data),
-                )?;
-            }
-            _ => return Err("无法分析该架构的数据地址".into()),
-        }
+        scan::Decoder::default().function(
+            self.memory(),
+            function,
+            &BTreeSet::new(),
+            |_, _, target, data| {
+                if data {
+                    addresses.insert(target);
+                }
+                Ok(())
+            },
+        )?;
         Ok(addresses)
     }
 
@@ -713,27 +730,14 @@ impl<'a> Image<'a> {
     }
 
     pub fn data(&self, address: u64, size: usize) -> Result<&'a [u8]> {
-        for section in self.file.sections() {
-            if let Some(offset) = address.checked_sub(section.address()) {
-                let data = section.data()?;
-                if let Some(end) = (offset as usize).checked_add(size)
-                    && let Some(bytes) = data.get(offset as usize..end)
-                {
-                    return Ok(bytes);
-                }
-            }
-        }
-        Err(format!("地址 {address:#x} 的数据不在文件中").into())
+        self.memory().data(address, size)
     }
 
-    fn constant(&self, address: u64, size: usize) -> Option<&'a [u8]> {
-        let index = self
-            .readonly
-            .partition_point(|(base, _)| *base <= address)
-            .checked_sub(1)?;
-        let (base, data) = self.readonly.get(index)?;
-        let offset = usize::try_from(address - base).ok()?;
-        data.get(offset..offset.checked_add(size)?)
+    fn memory(&self) -> Memory<'_, 'a> {
+        Memory {
+            file: &self.file,
+            readonly: &self.readonly,
+        }
     }
 
     pub fn query(&self, names: &[&str]) {
@@ -1488,90 +1492,92 @@ impl<'a> Image<'a> {
         sections.sort_by_key(|(address, _)| *address);
         let step = progress.start("分析代码引用", references.functions.len() as u64, "函数");
         step.detail(name);
-        let mut x64 = x64::Analysis::default();
-        let mut arm64 = arm64::Analysis::default();
-        for index in 0..references.functions.len() {
-            let function = references.functions[index].clone();
-            progress.check()?;
-            let mut changed = BTreeSet::new();
-            let mut resolved = Symbols::new();
-            let mut record = |address, length, target, data| -> Result<()> {
-                let discovered = references.insert(target, index, &mut changed);
-                if data && !queries.is_empty() && seen.insert(target) {
-                    for (name, addresses) in matcher.resolve(&sections, target) {
-                        resolved.entry(name).or_default().extend(addresses);
+        let functions = references.functions.clone();
+        let mut index = 0;
+        let mut changed = BTreeSet::new();
+        let mut resolved = Symbols::new();
+        scan::run(
+            self.memory(),
+            &functions,
+            &queries,
+            progress,
+            &step,
+            |event| {
+                let function = &functions[index];
+                let found = match event {
+                    scan::Event::Reference(address, length, target, data) => {
+                        let discovered = references.insert(target, index, &mut changed);
+                        if data && !queries.is_empty() && seen.insert(target) {
+                            for (name, addresses) in matcher.resolve(&sections, target) {
+                                resolved.entry(name).or_default().extend(addresses);
+                            }
+                        }
+                        if step.sample() || discovered {
+                            let symbol = references
+                                .names
+                                .get(&target)
+                                .and_then(|names| names.first());
+                            let bytes = self.data(address, length)?;
+                            let label = exports.get(&function.start).or(symbol);
+                            let mut detail = name.to_owned();
+                            if let Some(symbol) = label {
+                                detail.push_str(&format!("；{}", symbol.trim_end_matches('\0')));
+                            }
+                            detail.push_str(&format!(
+                                "；RVA 0x{:08X}；{} → {}",
+                                address - self.base(),
+                                bytes
+                                    .iter()
+                                    .map(|byte| format!("{byte:02X}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                                self.assembly(bytes, address),
+                            ));
+                            if let Some(symbol) = symbol.or_else(|| exports.get(&target)) {
+                                if Some(symbol) != label {
+                                    detail
+                                        .push_str(&format!("；{}", symbol.trim_end_matches('\0')));
+                                }
+                            } else if let Some(value) = self.string(target) {
+                                detail.push_str(&format!("；{value:?}"));
+                            }
+                            step.detail(detail);
+                        }
+                        return Ok(());
+                    }
+                    scan::Event::End(found) => found,
+                };
+                for (value, addresses) in found {
+                    let name = String::from_utf8(value)?;
+                    resolved.entry(name).or_default().extend(addresses);
+                }
+                let mut pending = BTreeMap::new();
+                if !changed.is_empty() {
+                    pending.insert(
+                        function.start,
+                        (function.clone(), std::mem::take(&mut changed)),
+                    );
+                }
+                for (name, addresses) in std::mem::take(&mut resolved) {
+                    for address in addresses {
+                        for caller in references.bind(&name, address) {
+                            pending
+                                .entry(caller.start)
+                                .or_insert_with(|| (caller, BTreeSet::new()))
+                                .1
+                                .insert(name.clone());
+                        }
                     }
                 }
-                if step.sample() || discovered {
-                    let symbol = references
-                        .names
-                        .get(&target)
-                        .and_then(|names| names.first());
-                    let bytes = self.data(address, length)?;
-                    let label = exports.get(&function.start).or(symbol);
-                    let mut detail = name.to_owned();
-                    if let Some(symbol) = label {
-                        detail.push_str(&format!("；{}", symbol.trim_end_matches('\0')));
-                    }
-                    detail.push_str(&format!(
-                        "；RVA 0x{:08X}；{} → {}",
-                        address - self.base(),
-                        bytes
-                            .iter()
-                            .map(|byte| format!("{byte:02X}"))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        self.assembly(bytes, address),
-                    ));
-                    if let Some(symbol) = symbol.or_else(|| exports.get(&target)) {
-                        if Some(symbol) != label {
-                            detail.push_str(&format!("；{}", symbol.trim_end_matches('\0')));
-                        }
-                    } else if let Some(value) = self.string(target) {
-                        detail.push_str(&format!("；{value:?}"));
-                    }
-                    step.detail(detail);
+                index += 1;
+                step.set(index as u64);
+                for (function, changed) in pending.into_values() {
+                    progress.check()?;
+                    visit(&references, &function, &changed)?;
                 }
                 Ok(())
-            };
-            let found = match self.architecture() {
-                Architecture::X86_64 => {
-                    x64::analyze(self, &function, &queries, &mut x64, &mut record)?
-                }
-                Architecture::Aarch64 => arm64::analyze(
-                    self,
-                    &function,
-                    &queries,
-                    &mut arm64,
-                    |address, target, data| record(address, 4, target, data),
-                )?,
-                _ => return Err("无法分析该架构的代码引用".into()),
-            };
-            for (value, addresses) in found {
-                let name = String::from_utf8(value)?;
-                resolved.entry(name).or_default().extend(addresses);
-            }
-            let mut pending = BTreeMap::new();
-            if !changed.is_empty() {
-                pending.insert(function.start, (function.clone(), changed));
-            }
-            for (name, addresses) in resolved {
-                for address in addresses {
-                    for caller in references.bind(&name, address) {
-                        pending
-                            .entry(caller.start)
-                            .or_insert_with(|| (caller, BTreeSet::new()))
-                            .1
-                            .insert(name.clone());
-                    }
-                }
-            }
-            step.set(index as u64 + 1);
-            for (function, changed) in pending.into_values() {
-                progress.check()?;
-                visit(&references, &function, &changed)?;
-            }
-        }
+            },
+        )?;
         step.finish(format!(
             "{name}；{} 函数；{} 目标；{} 引用",
             references.functions.len(),

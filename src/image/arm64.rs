@@ -8,7 +8,7 @@ use exarmo_aarch64::{
 };
 
 use super::{
-    Image,
+    Image, Memory,
     constants::{Constants, Literals},
     flow::Flow,
 };
@@ -754,8 +754,8 @@ pub fn literal(
     value.ok_or_else(|| "参数不是静态地址".into())
 }
 
-pub fn analyze(
-    image: &Image<'_>,
+pub(super) fn analyze(
+    image: Memory<'_, '_>,
     function: &std::ops::Range<u64>,
     queries: &std::collections::BTreeSet<String>,
     analysis: &mut Analysis,

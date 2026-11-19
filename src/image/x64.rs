@@ -6,7 +6,7 @@ use iced_x86::{
 };
 
 use super::{
-    Image,
+    Memory,
     constants::{Constants, Literals},
     flow::Flow,
 };
@@ -128,8 +128,8 @@ fn operand(instruction: &Instruction, index: u32, values: &Values) -> Option<u64
     }
 }
 
-pub fn analyze(
-    image: &Image<'_>,
+pub(super) fn analyze(
+    image: Memory<'_, '_>,
     function: &std::ops::Range<u64>,
     queries: &std::collections::BTreeSet<String>,
     analysis: &mut Analysis,
@@ -186,7 +186,7 @@ pub fn analyze(
     ]
     .into_iter()
     .fold(0_u16, |mask, register| mask | (1 << register.number()));
-    if image.format() == object::BinaryFormat::MachO {
+    if image.file.format() == object::BinaryFormat::MachO {
         volatile |= (1 << Register::RSI.number()) | (1 << Register::RDI.number());
     }
     let mut constants = Constants::new(queries);
