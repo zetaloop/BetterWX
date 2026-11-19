@@ -722,6 +722,14 @@ impl<'a> Image<'a> {
         Ok(found)
     }
 
+    pub fn section(&self, name: &str) -> Result<(u64, &'a [u8])> {
+        let section = self
+            .file
+            .section_by_name(name)
+            .ok_or_else(|| format!("找不到映像节 {name}"))?;
+        Ok((section.address(), section.data()?))
+    }
+
     pub fn sections(&self) -> Result<Vec<(u64, &'a [u8])>> {
         self.file
             .sections()

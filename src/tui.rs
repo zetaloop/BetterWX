@@ -659,6 +659,16 @@ fn occupied(action: &str) -> String {
     format!("再按一下可以结束进程以继续{action}")
 }
 
+fn occupied_feature(patch: &feature::Prepared, store: &Store) -> String {
+    match patch.next(store) {
+        None => occupied("关闭"),
+        Some(mode) if patch.edits.as_ref().is_ok_and(|modes| modes.len() > 1) => occupied(
+            &format!("切换为{}", patch.label(feature::State::Enabled(mode))),
+        ),
+        Some(_) => occupied("开启"),
+    }
+}
+
 fn apply(
     store: &mut Store,
     prepared: &[feature::Prepared],
@@ -982,8 +992,6 @@ fn icon(
             .iter()
             .enumerate()
             .map(|(index, patch)| {
-                let state = patch.state(store);
-                let enabled = state.enabled();
                 let label = if patch.feature.id == crate::icon::FEATURE.id {
                     "外置图标支持"
                 } else {
@@ -992,7 +1000,7 @@ fn icon(
                 let mut item = Item::feature(patch, store, label);
                 if pending == Some(index) {
                     item.label = item.label.dark_green();
-                    item.value = occupied(if enabled { "关闭" } else { "开启" });
+                    item.value = occupied_feature(patch, store);
                 }
                 item
             })
@@ -1109,18 +1117,10 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                     item.detail = patch.feature.description.to_owned();
                     return item;
                 }
-                let multiple = patch.edits.as_ref().is_ok_and(|modes| modes.len() > 1);
                 let mut item = Item::feature(patch, &store, patch.feature.name);
                 if pending == Some(index) {
-                    let action = match patch.next(&store) {
-                        None => "关闭".to_owned(),
-                        Some(mode) if multiple => {
-                            format!("切换为{}", patch.label(feature::State::Enabled(mode)))
-                        }
-                        Some(_) => "开启".to_owned(),
-                    };
                     item.label = item.label.dark_green();
-                    item.value = occupied(&action);
+                    item.value = occupied_feature(patch, &store);
                 }
                 item
             })

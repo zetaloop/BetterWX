@@ -75,6 +75,9 @@ fn run() -> Result<()> {
             if feature.id == notify::FEATURE.id {
                 println!("系统通知头像模式：square 方形、circle 圆形。");
             }
+            if cfg!(target_os = "macos") && feature.id == icon::FEATURE.id {
+                println!("菜单栏图标模式：mono 单色、color 彩色。");
+            }
         }
         println!("\n提示音类型：");
         for sound in sound::SOUNDS {

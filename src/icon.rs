@@ -1,4 +1,7 @@
+mod loader;
+
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::ErrorKind,
@@ -15,6 +18,8 @@ use crate::{
     store::{self, Store},
 };
 
+const MENU: &str = "gui/icon/Status_Bar_Icon@2x";
+const MENU_PNG: &str = "/gui/icon/Status_Bar_Icon@2x.png";
 const ROOT: &str = "gui";
 const ICON: &str = "gui/icon/tray_window_icon/wechat_icon_64x64";
 
@@ -29,23 +34,41 @@ pub const FEATURE: Feature = Feature {
     }],
 };
 
-pub fn path(target: &Path) -> Result<PathBuf> {
-    Ok(target
-        .parent()
-        .ok_or("目标文件缺少父目录")?
-        .join(format!("{ICON}.png")))
+fn root(target: &Path) -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Ok(std::env::home_dir()
+            .ok_or("找不到用户主目录")?
+            .join("Library/Containers/com.tencent.xinWeChat/Data"));
+    }
+    Ok(target.parent().ok_or("目标文件缺少父目录")?.to_owned())
 }
 
-fn original<'a>(store: &'a Store, patch: &Prepared) -> Result<&'a [u8]> {
-    let range = patch
+pub fn path(target: &Path) -> Result<PathBuf> {
+    let icon = if cfg!(target_os = "macos") {
+        MENU
+    } else {
+        ICON
+    };
+    Ok(root(target)?.join(format!("{icon}.png")))
+}
+
+fn original<'a>(store: &'a Store, patch: &Prepared, progress: &Progress) -> Result<Cow<'a, [u8]>> {
+    if let Some(range) = patch
         .resources
         .get(&store.target)
         .and_then(|resources| resources.get(ICON))
-        .ok_or("找不到内置托盘图标")?;
-    store.files[&store.target]
-        .original
-        .get(range.clone())
-        .ok_or_else(|| "图标资源超出文件范围".into())
+    {
+        return store.files[&store.target]
+            .original
+            .get(range.clone())
+            .map(Cow::Borrowed)
+            .ok_or_else(|| "图标资源超出文件范围".into());
+    }
+    if cfg!(target_os = "macos") {
+        let data = fs::read(store.target.with_file_name("wechat.rcc"))?;
+        return Ok(qrc::file(&data, MENU_PNG, progress)?.to_vec().into());
+    }
+    Err("找不到内置托盘图标".into())
 }
 
 pub fn import(store: &Store, source: &Path, progress: &Progress) -> Result<()> {
@@ -62,7 +85,7 @@ pub fn import(store: &Store, source: &Path, progress: &Progress) -> Result<()> {
 pub fn restore(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
     let path = path(&store.target)?;
     fs::create_dir_all(path.parent().ok_or("图标文件缺少父目录")?)?;
-    store::write(&path, original(store, patch)?, progress)
+    store::write(&path, &original(store, patch, progress)?, progress)
 }
 
 pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
@@ -90,7 +113,7 @@ pub fn cleanup(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
                 }
             };
             patch.edits.as_ref().map_err(|error| error.clone())?;
-            if data == original(store, patch)? {
+            if data.as_slice() == original(store, patch, progress)?.as_ref() {
                 progress.check()?;
                 fs::remove_file(&path)?;
                 step.record(format!("删除 {}", store::display(&path)));
@@ -99,10 +122,11 @@ pub fn cleanup(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let root = root(&store.target)?;
     for directory in path
         .ancestors()
         .skip(1)
-        .take_while(|directory| Some(*directory) != store.target.parent())
+        .take_while(|directory| *directory != root)
     {
         progress.check()?;
         let mut entries = match fs::read_dir(directory) {
@@ -126,14 +150,20 @@ pub fn pick() -> Result<Option<PathBuf>> {
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    let resource = format!(":/{ICON}\0");
-    let paths = image.find(ICON, resource.as_bytes(), progress)?;
+    let native = image.format() == object::BinaryFormat::MachO;
+    let icon = if native { MENU } else { ICON };
+    let paths = image.find(icon, format!(":/{icon}\0").as_bytes(), progress)?;
     if paths.is_empty() {
         return Err("找不到托盘图标资源路径".into());
     }
+    let names = if native {
+        qrc::names(image, "Status_Bar_Icon@2x.png", progress)?
+    } else {
+        qrc::find(image, ROOT, progress)?
+    };
     Ok(Symbols::from([
-        (ROOT.to_owned(), qrc::find(image, ROOT, progress)?),
-        (ICON.to_owned(), paths),
+        (ROOT.to_owned(), names),
+        (icon.to_owned(), paths),
     ]))
 }
 
@@ -143,9 +173,14 @@ struct Scan {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
+    let path = if symbols.contains_key(MENU) {
+        MENU_PNG.to_owned()
+    } else {
+        format!("/{ICON}.png")
+    };
     let qrc = qrc::Scan::new(
         symbols[ROOT].clone(),
-        BTreeMap::from([(format!("/{ICON}.png"), ICON.to_owned())]),
+        BTreeMap::from([(path, ICON.to_owned())]),
     );
     Box::new(Scan { symbols, qrc })
 }
@@ -172,23 +207,56 @@ impl Analysis for Scan {
         _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        let range = self.qrc.resources.get(ICON).ok_or("找不到内置托盘图标")?;
         let step = progress.activity("准备托盘图标");
-        step.record(format!(
-            "{ICON}；offset 0x{:08X}；{} 字节",
-            range.start,
-            range.len(),
-        ));
-        let edits = self.symbols[ICON]
+        if let Some(range) = self.qrc.resources.get(ICON) {
+            step.record(format!(
+                "{}；offset 0x{:08X}；{} 字节",
+                if self.symbols.contains_key(MENU) {
+                    MENU
+                } else {
+                    ICON
+                },
+                range.start,
+                range.len()
+            ));
+        } else if !self.symbols.contains_key(MENU) || !self.symbols[ROOT].is_empty() {
+            return Err("找不到内置托盘图标".into());
+        }
+        let name = if self.symbols.contains_key(MENU) {
+            MENU
+        } else {
+            ICON
+        };
+        let mut edits = self.symbols[name]
             .iter()
-            .map(|address| {
-                let offset = image.offset(*address)?;
+            .map(|&address| {
+                let offset = image.offset(address)?;
                 Ok(Edit {
                     range: offset..offset + 1,
                     bytes: vec![b'.'],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if name == MENU {
+            let (path, [mono, color]) = loader::prepare(image, &step)?;
+            edits.extend(path);
+            let mut monochrome = edits.clone();
+            monochrome.push(mono);
+            edits.push(color);
+            step.finish("菜单栏图标路径及显示模式");
+            return Ok(vec![
+                Mode {
+                    id: "mono",
+                    name: "单色",
+                    edits: monochrome,
+                },
+                Mode {
+                    id: "color",
+                    name: "彩色",
+                    edits,
+                },
+            ]);
+        }
         step.finish(format!("{} 资源路径", edits.len()));
         Ok(vec![Mode::enabled(edits)])
     }
@@ -275,9 +343,58 @@ fn decode(data: Vec<u8>, progress: &Progress) -> Result<Vec<u8>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn decode(data: Vec<u8>, progress: &Progress) -> Result<Vec<u8>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
+        NSGraphicsContext, NSImage, NSImageInterpolation, NSRectFillUsingOperation,
+    };
+    use objc2_foundation::{NSData, NSDictionary, NSPoint, NSRect, NSSize};
+
+    progress.check()?;
+    let source = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&data))
+        .ok_or("无法读取图片")?;
+    let size = source.size();
+    if !(size.width > 0.0 && size.height > 0.0 && size.width.is_finite() && size.height.is_finite())
+    {
+        return Err("图片尺寸无效".into());
+    }
+    let width = 44;
+    let height = 36;
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), width, height, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        )
+    }.ok_or("无法创建图标位图")?;
+    let context =
+        NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).ok_or("无法绘制图标")?;
+    let bounds = NSSize::new(width as f64, height as f64);
+    let scale = (bounds.width / size.width).min(bounds.height / size.height);
+    let size = NSSize::new(size.width * scale, size.height * scale);
+    let origin = NSPoint::new(
+        (bounds.width - size.width) * 0.5,
+        (bounds.height - size.height) * 0.5,
+    );
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    NSRectFillUsingOperation(
+        NSRect::new(NSPoint::new(0., 0.), bounds),
+        NSCompositingOperation::Clear,
+    );
+    context.setImageInterpolation(NSImageInterpolation::High);
+    source.drawInRect(NSRect::new(origin, size));
+    NSGraphicsContext::restoreGraphicsState_class();
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .ok_or("无法编码图标 PNG")?;
+    Ok(png.to_vec())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn decode(_data: Vec<u8>, _progress: &Progress) -> Result<Vec<u8>> {
-    Err("图片转换需要 Windows".into())
+    Err("图片转换需要 Windows 或 macOS".into())
 }
 
 #[cfg(windows)]
@@ -312,7 +429,23 @@ pub fn validate(data: &[u8], progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn validate(data: &[u8], progress: &Progress) -> Result<()> {
+    use objc2_app_kit::NSBitmapImageRep;
+    use objc2_foundation::NSData;
+    progress.check()?;
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("图标文件需要 PNG 格式".into());
+    }
+    let bitmap =
+        NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(data)).ok_or("无法读取 PNG 图标")?;
+    if bitmap.bitmapData().is_null() {
+        return Err("无法读取图标像素".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn validate(_data: &[u8], _progress: &Progress) -> Result<()> {
-    Err("图片读取需要 Windows".into())
+    Err("图片读取需要 Windows 或 macOS".into())
 }
