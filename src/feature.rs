@@ -14,7 +14,7 @@ use crate::{
     progress::Progress,
     remote, resources, revoke, sound,
     store::{self, Content, Store},
-    time, timestamps, tray, uia, updates, writable,
+    time, timestamps, uia, updates, writable,
 };
 
 pub type Edits = BTreeMap<PathBuf, Vec<Edit>>;
@@ -230,7 +230,8 @@ pub const FEATURES: &[Feature] = &[
     coexist::FEATURE,
     sound::FEATURE,
     icon::FEATURE,
-    tray::FEATURE,
+    #[cfg(windows)]
+    crate::tray::FEATURE,
 ];
 
 pub fn targets(target: &Path) -> Result<Vec<PathBuf>> {

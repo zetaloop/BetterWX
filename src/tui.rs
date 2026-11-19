@@ -967,11 +967,12 @@ fn icon(
 ) -> Result<()> {
     let detail = format!(" -- {}", version(&store.target)?);
     let path = crate::icon::path(&store.target)?;
-    let flash = prepared
+    let patches: Vec<_> = prepared
         .iter()
-        .find(|patch| patch.feature.id == crate::tray::FEATURE.id)
-        .ok_or("找不到托盘闪烁功能")?;
-    let patches = [flash, patch];
+        .find(|item| item.feature.id == crate::tray::FEATURE.id)
+        .into_iter()
+        .chain([patch])
+        .collect();
     let mut selected = 0;
     let mut pending = None;
     let mut notice = String::new();
@@ -983,10 +984,10 @@ fn icon(
             .map(|(index, patch)| {
                 let state = patch.state(store);
                 let enabled = state.enabled();
-                let label = if index == 0 {
-                    patch.feature.name
-                } else {
+                let label = if patch.feature.id == crate::icon::FEATURE.id {
                     "外置图标支持"
+                } else {
+                    patch.feature.name
                 };
                 let mut item = Item::feature(patch, store, label);
                 if pending == Some(index) {
