@@ -79,23 +79,29 @@ fn receive(image: &Image<'_>, body: &[Op], download: u64, all: u64) -> Result<Ve
         })
         .ok_or("找不到收件预下载的消息来源检查")?;
     let last = *fields.last().expect("fields");
-    let end = (last + 1..first)
+    let manager = (last + 1..first)
         .find(|&index| body[index].branch().kind == BranchKind::DirectCall)
         .ok_or("找不到收件下载的管理器入口")?;
-    let mut code = Assembler::new(body[start].address as usize);
-    if downloads.len() == 2 {
-        let register = body[last + 1..end]
-            .iter()
-            .find(|op| op.mnemonic() == Mnemonic::Cset)
-            .and_then(|op| op.register(0))
-            .ok_or("找不到原图预下载条件")?
-            .num();
-        #[allow(clippy::useless_conversion)]
-        {
-            dynasm!(code; .arch aarch64; mov W(register), 0);
-        }
+    let setup = argument(body, manager, 8)?;
+    if setup <= last || pointer(body, manager, 8).is_err() {
+        return Err("找不到下载管理器的返回对象".into());
     }
-    let mut edits = vec![patch(image, body[start].address..body[end].address, code)?];
+    let mut edits = vec![branch(image, body[start].address, body[setup].address)?];
+    if let [_, second] = downloads[..] {
+        let target = body[manager].branch().target.ok_or("找不到下载管理器")?;
+        let repeat = unique(
+            calls(&body[first + 1..second], target),
+            "原图下载的管理器入口",
+        )? + first
+            + 1;
+        let entry = argument(body, repeat, 8)?;
+        let guard = body[entry.checked_sub(1).ok_or("找不到原图下载判断")?].branch();
+        let exit = guard
+            .target
+            .filter(|&target| guard.conditional && target > body[second].address)
+            .ok_or("找不到原图下载的结束位置")?;
+        edits.push(branch(image, body[entry].address, exit)?);
+    }
     let priority = argument(body, first, 3)?;
     edits.push(immediate(image, body[priority], 300)?);
     let resource = argument(body, first, 2)?;
