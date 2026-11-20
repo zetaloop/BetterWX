@@ -85,39 +85,58 @@ pub fn prepare(image: &Image<'_>, found: &Functions) -> Result<Vec<Edit>> {
         return Err("无法定位账号信息对象".into());
     };
     let initialized = arm_body(image, &found.init)?;
+    #[derive(Clone, Copy)]
+    enum Initial {
+        Address(u64),
+        Value(u32),
+    }
     let mut states = Vec::new();
-    for (index, part) in initialized.windows(5).enumerate() {
-        if part[0].mnemonic() != Mnemonic::Adrp
-            || part[1].mnemonic() != Mnemonic::Ldr
-            || part[2].mnemonic() != Mnemonic::Stur
-            || part[4].mnemonic() != Mnemonic::Str
+    for (index, part) in initialized.windows(3).enumerate() {
+        let Arm::MovMovz32Movewide { Wd, imm } = part[1] else {
+            continue;
+        };
+        if part[0].mnemonic() != Mnemonic::Stur
+            || part[2].mnemonic() != Mnemonic::Str
+            || register(&part[2], 0) != Some(Reg::W(Wd))
         {
             continue;
         }
-        let (Some((base, offset)), Some((object, state)), Some((object2, last))) =
-            (memory(&part[1]), memory(&part[2]), memory(&part[4]))
+        let (Some((object, state)), Some((other, last))) = (memory(&part[0]), memory(&part[2]))
         else {
             continue;
         };
-        let Arm::MovMovz32Movewide { Wd, imm } = part[3] else {
-            continue;
-        };
-        if register(&part[0], 0).is_none_or(|register| register.num() != base.num())
-            || !matches!(register(&part[1], 0), Some(Reg::D(_)))
-            || register(&part[1], 0) != register(&part[2], 0)
-            || object.num() != object2.num()
-            || matches!(object.num(), 29 | 31)
-            || last != state + 8
-            || register(&part[4], 0) != Some(Reg::W(Wd))
-        {
+        if object.num() != other.num() || matches!(object.num(), 29 | 31) || last != state + 8 {
             continue;
         }
-        let pointer = label(&part[0], found.init.start + index as u64 * 4)
-            .ok_or("找不到账号登录状态常量")?
-            .wrapping_add_signed(offset);
-        states.push((state, pointer, last, imm));
+        let initial = match (&initialized[..index], register(&part[0], 0)) {
+            ([.., Arm::MovMovz32Movewide { Wd, imm }], Some(Reg::X(source)))
+                if Wd.num() == source.num() && !source.is_zr() =>
+            {
+                Initial::Value(*imm)
+            }
+            ([.., page, load], Some(source @ Reg::D(_)))
+                if page.mnemonic() == Mnemonic::Adrp
+                    && load.mnemonic() == Mnemonic::Ldr
+                    && register(load, 0) == Some(source) =>
+            {
+                let Some((base, offset)) = memory(load) else {
+                    continue;
+                };
+                if register(page, 0).is_none_or(|reg| reg.num() != base.num()) {
+                    continue;
+                }
+                let pc = found.init.start + (index - 2) as u64 * 4;
+                Initial::Address(
+                    label(page, pc)
+                        .ok_or("找不到账号登录状态常量")?
+                        .wrapping_add_signed(offset),
+                )
+            }
+            _ => continue,
+        };
+        states.push((state, initial, last, imm));
     }
-    let [(state, pointer, last, value)] = states[..] else {
+    let [(state, initial, last, value)] = states[..] else {
         return Err("无法定位账号登录状态".into());
     };
     let body = arm_body(image, &found.callback)?;
@@ -205,8 +224,16 @@ pub fn prepare(image: &Image<'_>, found: &Functions) -> Result<Vec<Edit>> {
         ; ldrb w8, [sp, present as u32]; cmp w8, 1; b.ne >back
         ; mov x0, sp; bl extern drop as usize
         ; ldr x0, [sp, saved]
-        ; adrp x9, extern (pointer & !0xfff) as usize
-        ; ldr x9, [x9, (pointer & 0xfff) as u32]; stur x9, [x0, state as i32]
+    );
+    match initial {
+        Initial::Address(pointer) => dynasm!(code; .arch aarch64
+            ; adrp x9, extern (pointer & !0xfff) as usize
+            ; ldr x9, [x9, (pointer & 0xfff) as u32]
+        ),
+        Initial::Value(value) => dynasm!(code; .arch aarch64; mov w9, value),
+    }
+    dynasm!(code; .arch aarch64
+        ; stur x9, [x0, state as i32]
         ; mov w9, value; str w9, [x0, last as u32]
         ; mov sp, x29; ldp x29, x30, [sp], 16; b extern found.notify as usize
         ; back:

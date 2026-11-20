@@ -104,7 +104,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
                 .map(|name| symbol(image, name))
                 .collect();
             names.extend([FILE, VIEW, MANAGER, KERNEL]);
-            xlog::literals(image, &names, progress)
+            xlog::methods(image, &names, progress)
         }
         _ => Err("无法分析该映像的登录信息".into()),
     }
