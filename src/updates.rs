@@ -6,7 +6,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, functions, locate},
+    image::{Image, References, Symbols, argument, arm64, functions, locate, objc},
     progress::Progress,
     xlog,
 };
@@ -88,18 +88,12 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     match image.format() {
         BinaryFormat::Pe => xlog::find(image, &names, progress),
         BinaryFormat::MachO => {
-            names.extend([START, AUTOMATIC]);
-            let mut symbols = xlog::literals(image, &names, progress)?;
-            let addresses: Vec<_> = image
-                .pointers()?
-                .iter()
-                .filter(|(_, target)| symbols[AUTOMATIC].contains(target))
-                .map(|(address, _)| *address)
-                .collect();
-            symbols
-                .get_mut(AUTOMATIC)
-                .expect("selector")
-                .extend(addresses);
+            names.push(START);
+            let mut symbols = xlog::methods(image, &names, progress)?;
+            symbols.insert(
+                AUTOMATIC.to_owned(),
+                objc::selectors(image, image.chained_pointers()?, AUTOMATIC)?,
+            );
             Ok(symbols)
         }
         _ => Err("无法分析该映像的更新流程".into()),
@@ -243,71 +237,27 @@ fn automatic(
             }
         }
         Architecture::Aarch64 => {
-            use dynasmrt::{VecAssembler, aarch64::Aarch64Relocation, dynasm};
-            use exarmo_aarch64::{
-                BranchKind, Instruction, Mnemonic, Offset, Operand, Reg, Writeback,
-            };
-            let body: Vec<_> = image
-                .data(function.start, (function.end - function.start) as usize)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok())
-                .collect();
-            for (index, window) in body.windows(4).enumerate() {
-                let [
-                    Some(page @ Instruction::AdrpOnlyPcreladdr { Xd, .. }),
-                    Some(load),
-                    Some(Instruction::MovMovz32Movewide { Wd, imm: 1 }),
-                    Some(call),
-                ] = window
-                else {
-                    continue;
-                };
-                if load.mnemonic() != Mnemonic::Ldr
-                    || Wd.num() != 2
-                    || call.branch().kind != BranchKind::DirectCall
+            use dynasmrt::dynasm;
+            use exarmo_aarch64::Instruction;
+
+            let body = arm64::instructions(image, function)?;
+            let (start, stubs) = image.section("__stubs")?;
+            let send = objc::import(
+                &image.imports()?,
+                &(start..start + stubs.len() as u64),
+                "_objc_msgSend",
+                true,
+            )?;
+            for (index, op) in body.iter().enumerate() {
+                if !matches!(op.instruction, Instruction::MovMovz32Movewide { Wd, imm: 1 } if Wd.num() == 2)
+                    || !objc::arm_selector(image, &body, index + 1, send)
+                        .is_some_and(|slot| selectors.contains(&slot))
                 {
                     continue;
                 }
-                let operands = load.operands();
-                if !matches!(operands.first(), Some(Operand::Reg(operand)) if matches!(operand.reg, Reg::X(reg) if reg.num() == 1))
-                {
-                    continue;
-                }
-                let Some(offset) = operands.iter().find_map(|operand| match operand {
-                    Operand::Mem(memory)
-                        if memory.base.num() == Xd.num() && memory.writeback == Writeback::None =>
-                    {
-                        match memory.offset {
-                            Offset::Imm {
-                                value,
-                                mul_vl: false,
-                            } => Some(value),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                let address = function.start + index as u64 * 4;
-                let target = page
-                    .operands()
-                    .iter()
-                    .find_map(|operand| match operand {
-                        Operand::Label { offset, pc } => Some(pc.target(address, *offset, 64)),
-                        _ => None,
-                    })
-                    .ok_or("找不到自动更新参数地址")?
-                    .wrapping_add_signed(offset);
-                if !selectors.contains(&target) {
-                    continue;
-                }
-                let address = address + 8;
-                let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
+                let mut code = arm64::Assembler::new(usize::try_from(op.address)?);
                 dynasm!(code; .arch aarch64; mov w2, 0);
-                found.push((address, code.finalize()?));
+                found.push((op.address, code.finalize()?));
             }
         }
         _ => return Err("无法分析该架构的更新参数".into()),

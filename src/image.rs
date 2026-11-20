@@ -30,6 +30,7 @@ use crate::{
 pub mod arm64;
 mod constants;
 mod flow;
+pub mod objc;
 mod scan;
 mod x64;
 

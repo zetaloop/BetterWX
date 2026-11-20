@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic as ArmMnemonic, Operand};
+use exarmo_aarch64::{BranchKind, Mnemonic as ArmMnemonic};
 use iced_x86::{
     Code, Instruction, MemoryOperand, Mnemonic, Register,
     code_asm::{CodeAssembler, rax, rbx, rdi, rdx},
@@ -11,45 +11,20 @@ use object::Architecture;
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, arm64},
+    image::{Image, arm64, objc},
     progress::Step,
 };
 
 const LOAD: &str = "nsImageFromQtResource:";
 
-type Chains<'a> = Option<&'a BTreeMap<u64, u64>>;
-
-fn resolved(chains: Chains<'_>, slot: u64, bytes: &[u8; 8]) -> Option<u64> {
-    match chains {
-        Some(table) => table.get(&slot).copied(),
-        None => Some(u64::from_le_bytes(*bytes)),
-    }
-}
-
-fn slots<'a>(
-    chains: Chains<'a>,
-    start: u64,
-    bytes: &'a [u8],
-) -> impl Iterator<Item = (u64, u64)> + 'a {
-    bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .enumerate()
-        .filter_map(move |(index, bytes)| {
-            let slot = start + index as u64 * 8;
-            Some((slot, resolved(chains, slot, bytes)?))
-        })
-}
-
-fn method(image: &Image<'_>, chains: Chains<'_>) -> Result<Range<u64>> {
+fn method(image: &Image<'_>, chains: objc::Chains<'_>) -> Result<Range<u64>> {
     let (start, classes) = image.section("__objc_classlist")?;
     let pointer = |address| -> Result<u64> {
-        resolved(chains, address, image.data(address, 8)?.try_into()?)
+        objc::resolved(chains, address, image.data(address, 8)?.try_into()?)
             .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
     };
     let class = b"StatusBarController\0";
-    for (_, address) in slots(chains, start, classes) {
+    for (_, address) in objc::slots(chains, start, classes) {
         let info = pointer(address + 32)? & !7;
         let name = pointer(info + 24)?;
         if image.data(name, class.len()).ok() != Some(class) {
@@ -94,25 +69,6 @@ fn method(image: &Image<'_>, chains: Chains<'_>) -> Result<Range<u64>> {
     Err("找不到菜单栏图标读取方法".into())
 }
 
-fn selectors(image: &Image<'_>, chains: Chains<'_>, name: &[u8]) -> Result<Vec<u64>> {
-    let (start, entries) = image.section("__objc_selrefs")?;
-    let (base, strings) = image.section("__objc_methname")?;
-    let matches: Vec<_> = slots(chains, start, entries)
-        .filter_map(|(slot, value)| {
-            let off = usize::try_from(value.checked_sub(base)?).ok()?;
-            strings.get(off..)?.starts_with(name).then_some(slot)
-        })
-        .collect();
-    if matches.is_empty() {
-        return Err(format!(
-            "无法定位方法选择器 {}",
-            String::from_utf8_lossy(&name[..name.len() - 1])
-        )
-        .into());
-    }
-    Ok(matches)
-}
-
 struct Native {
     append: u64,
     utf8: Vec<u64>,
@@ -123,26 +79,15 @@ struct Native {
 }
 
 impl Native {
-    fn read(image: &Image<'_>, chains: Chains<'_>) -> Result<Self> {
+    fn read(image: &Image<'_>, chains: objc::Chains<'_>) -> Result<Self> {
         let imports = image.imports()?;
         let (start, bytes) = image.section("__stubs")?;
         let stubs = start..start + bytes.len() as u64;
-        let import = |name: &str, stub: bool| -> Result<u64> {
-            let mut sites = imports
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|a| stubs.contains(a) == stub);
-            match (sites.next(), sites.next()) {
-                (Some(a), None) => Ok(a),
-                _ => Err(format!("无法唯一定位 {name}").into()),
-            }
-        };
+        let import = |name, stub| objc::import(&imports, &stubs, name, stub);
         Ok(Self {
-            append: selectors(image, chains, b"stringByAppendingPathComponent:\0")?[0],
-            utf8: selectors(image, chains, b"UTF8String\0")?,
-            template: selectors(image, chains, b"setTemplate:\0")?,
+            append: objc::selectors(image, chains, "stringByAppendingPathComponent:")?[0],
+            utf8: objc::selectors(image, chains, "UTF8String")?,
+            template: objc::selectors(image, chains, "setTemplate:")?,
             home: import("_NSHomeDirectory", true)?,
             retain: import("_objc_retainAutoreleasedReturnValue", true)?,
             send: import(
@@ -341,42 +286,12 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     let b = arm64::instructions(image, f)?;
     let target = |op: &Op| op.branch().target;
     let reg = |op: &Op, n| op.register(n).map(|r| r.num());
-    let lookup = |before: &[Op]| -> Option<u64> {
-        let ldr = before
-            .iter()
-            .rposition(|op| op.mnemonic() == ArmMnemonic::Ldr && reg(op, 0) == Some(1))?;
-        let slot = before[ldr].memory()?;
-        let page = before[..ldr].iter().rfind(|op| op.writes(slot.base))?;
-        if page.mnemonic() != ArmMnemonic::Adrp {
-            return None;
-        }
-        page.instruction.operands().iter().find_map(|operand| {
-            if let Operand::Label { offset, pc } = operand {
-                pc.target(page.address, *offset, 64)
-                    .checked_add_signed(slot.offset)
-            } else {
-                None
-            }
-        })
-    };
-    let message = |i: usize, selectors: &[u64]| -> bool {
-        let Some(t) = target(&b[i]) else {
-            return false;
-        };
-        if t == api.send {
-            return lookup(&b[..i]).is_some_and(|slot| selectors.contains(&slot));
-        }
-        let Ok((base, stubs)) = image.section("__objc_stubs") else {
-            return false;
-        };
-        (base..base + stubs.len() as u64).contains(&t)
-            && arm64::instructions(image, &(t..t + 8))
-                .is_ok_and(|ops| lookup(&ops).is_some_and(|slot| selectors.contains(&slot)))
-    };
-    let send = |sel| {
+    let send = |sel: &[u64]| {
         b.iter()
             .enumerate()
-            .position(|(i, op)| op.branch().kind == BranchKind::DirectCall && message(i, sel))
+            .position(|(i, _)| {
+                objc::arm_selector(image, &b, i, api.send).is_some_and(|slot| sel.contains(&slot))
+            })
             .ok_or("找不到菜单栏图标的方法调用")
     };
     let utf = send(&api.utf8)?;
@@ -419,7 +334,7 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     if utf_target == api.send {
         selector(
             &mut code,
-            lookup(&b[..utf]).ok_or("找不到 UTF8String 的选择器")?,
+            objc::arm_selector(image, &b, utf, api.send).ok_or("找不到 UTF8String 的选择器")?,
         );
     }
     dynasm!(code; .arch aarch64; bl extern utf_target as usize);
