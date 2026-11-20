@@ -32,6 +32,7 @@ mod constants;
 mod flow;
 pub mod objc;
 mod scan;
+pub mod strings;
 mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     ops::Range,
@@ -17,7 +17,7 @@ use iced_x86::{
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, strings},
     progress::Progress,
     store, xlog,
 };
@@ -204,13 +204,6 @@ struct Scan {
     emitted: bool,
 }
 
-struct Cleanup {
-    range: Range<usize>,
-    object: i32,
-    free: u64,
-    fail: u64,
-}
-
 fn wide(value: &str) -> Vec<u8> {
     value
         .encode_utf16()
@@ -301,165 +294,6 @@ impl Analysis for Scan {
     }
 }
 
-fn same(left: Instruction, right: Instruction) -> bool {
-    let mut left = left;
-    let mut right = right;
-    left.set_ip(0);
-    right.set_ip(0);
-    left == right
-}
-
-fn cleanups(instructions: &[Instruction], before: u64) -> Vec<Cleanup> {
-    instructions
-        .windows(16)
-        .enumerate()
-        .filter(|(_, part)| {
-            part[0].ip() < before
-                && part[0].code() == Code::Mov_r64_rm64
-                && part[0].op0_register() == Register::RAX
-                && part[0].memory_base() == Register::RBP
-                && part[0].memory_index() == Register::None
-                && part[1].code() == Code::Cmp_rm64_imm8
-                && part[1].op0_register() == Register::RAX
-                && part[1].immediate8() == 16
-                && matches!(part[2].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && part[3].code() == Code::Mov_r64_rm64
-                && part[3].op0_register() == Register::RCX
-                && part[3].memory_base() == Register::RBP
-                && part[3].memory_index() == Register::None
-                && part[3].memory_displacement64().wrapping_add(24)
-                    == part[0].memory_displacement64()
-                && part[15].code() == Code::Call_rel32_64
-                && part[2].near_branch_target() == part[15].next_ip()
-                && matches!(part[6].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && part[6].near_branch_target() == part[15].ip()
-                && matches!(part[11].code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
-        })
-        .map(|(index, part)| Cleanup {
-            range: index..index + 16,
-            object: part[3].memory_displacement64() as i32,
-            free: part[15].near_branch_target(),
-            fail: part[11].near_branch_target(),
-        })
-        .collect()
-}
-
-fn destructor(
-    image: &Image<'_>,
-    function: &Range<u64>,
-    instructions: &[Instruction],
-    cleanup: &[Cleanup],
-) -> Result<u64> {
-    let first = cleanup.first().ok_or("找不到可复用的字符串清理代码")?;
-    let failure = Decoder::with_ip(
-        64,
-        image.data(first.fail, 5)?,
-        first.fail,
-        DecoderOptions::NONE,
-    )
-    .decode();
-    if failure.code() != Code::Call_rel32_64 {
-        return Err("无法识别字符串内存检查".into());
-    }
-    let mut targets = BTreeSet::new();
-    for (_, action) in image.exception_actions(function.start)? {
-        if action == 0 {
-            continue;
-        }
-        let address = image.base() + u64::from(action);
-        let handler = image
-            .function(address)?
-            .filter(|r| r.start == address)
-            .ok_or("找不到目录对象清理函数")?;
-        targets.extend(image.calls(&handler)?.into_iter().map(|(_, target)| target));
-    }
-    let mut found = Vec::new();
-    for target in targets {
-        let Some(function) = image.function(target)?.filter(|r| r.start == target) else {
-            continue;
-        };
-        let body = image.instructions(&function)?;
-        let [
-            enter,
-            load,
-            compare,
-            small,
-            pointer,
-            middle @ ..,
-            leave,
-            jump,
-            leave_small,
-            ret,
-            fail,
-            trap,
-        ] = body.as_slice()
-        else {
-            continue;
-        };
-        if middle.len() != 11
-            || enter.code() != Code::Sub_rm64_imm8
-            || enter.op0_register() != Register::RSP
-            || enter.immediate8() != 40
-            || load.code() != Code::Mov_r64_rm64
-            || load.op0_register() != Register::RAX
-            || load.memory_base() != Register::RCX
-            || load.memory_index() != Register::None
-            || load.memory_displacement64() != 24
-            || compare.code() != Code::Cmp_rm64_imm8
-            || compare.op0_register() != Register::RAX
-            || compare.immediate8() != 16
-            || !matches!(small.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-            || small.near_branch_target() != leave_small.ip()
-            || pointer.code() != Code::Mov_r64_rm64
-            || pointer.op0_register() != Register::RCX
-            || pointer.memory_base() != Register::RCX
-            || pointer.memory_index() != Register::None
-            || pointer.memory_displacement64() != 0
-            || leave.code() != Code::Add_rm64_imm8
-            || leave.op0_register() != Register::RSP
-            || leave.immediate8() != 40
-            || !same(*leave, *leave_small)
-            || jump.code() != Code::Jmp_rel32_64
-            || jump.near_branch_target() != first.free
-            || ret.mnemonic() != Mnemonic::Ret
-            || fail.code() != Code::Call_rel32_64
-            || fail.near_branch_target() != failure.near_branch_target()
-            || trap.mnemonic() != Mnemonic::Int3
-        {
-            continue;
-        }
-        let equivalent = cleanup.iter().all(|cleanup| {
-            let part = &instructions[cleanup.range.clone()];
-            cleanup.free == first.free
-                && cleanup.fail == first.fail
-                && [
-                    (4, 5),
-                    (5, 6),
-                    (7, 8),
-                    (8, 9),
-                    (9, 10),
-                    (10, 11),
-                    (12, 13),
-                    (13, 14),
-                    (14, 15),
-                ]
-                .iter()
-                .all(|&(inline, shared)| same(part[inline], body[shared]))
-                && matches!(body[7].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && body[7].near_branch_target() == leave.ip()
-                && matches!(body[12].code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
-                && body[12].near_branch_target() == fail.ip()
-        });
-        if equivalent {
-            found.push(function.start);
-        }
-    }
-    let [address] = found[..] else {
-        return Err("无法唯一定位等效的字符串析构函数".into());
-    };
-    Ok(address)
-}
-
 fn initialize(
     image: &Image<'_>,
     function: &Range<u64>,
@@ -519,8 +353,7 @@ fn initialize(
     let [(insert, query)] = constructors[..] else {
         return Err("无法定位目录对象的初始化位置".into());
     };
-    let cleanup = cleanups(&body, failure);
-    let drop = destructor(image, function, &body, &cleanup)?;
+    let (cleanup, drop) = strings::msvc(image, function, &body, failure)?;
     let mut code = CodeAssembler::new(64)?;
     let mut done = code.create_label();
     code.mov(ecx, 3)?;
