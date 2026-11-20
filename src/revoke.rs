@@ -68,6 +68,46 @@ fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
     Ok(value)
 }
 
+fn cleanups(
+    image: &Image<'_>,
+    function: u64,
+    host: Range<u64>,
+    calls: Vec<(Range<u64>, u64)>,
+) -> Result<Vec<Edit>> {
+    let table = image.exception_sites(function)?;
+    let inner = table
+        .iter()
+        .filter(|s| host.start <= s.range.start && s.range.end <= host.end)
+        .collect::<Vec<_>>();
+    if inner.len() != calls.len() {
+        return Err("撤回异常调用表布局不符".into());
+    }
+    let mut edits = Vec::new();
+    for (slot, (call, old)) in inner.into_iter().zip(calls) {
+        let state = table
+            .iter()
+            .find(|s| s.range.contains(&old))
+            .ok_or("缺少原生异常范围")?;
+        if state.action != slot.action || state.landing == 0 {
+            return Err("原生清理状态不匹配".into());
+        }
+        edits.push(slot.edit(function, call, state.landing)?);
+    }
+    for s in table
+        .iter()
+        .filter(|s| s.range.start < host.start && s.range.end > host.start)
+    {
+        edits.push(s.edit(function, s.range.start..host.start, s.landing)?);
+    }
+    for s in table
+        .iter()
+        .filter(|s| s.range.start < host.end && s.range.end > host.end)
+    {
+        edits.push(s.edit(function, host.end..s.range.end, s.landing)?);
+    }
+    Ok(edits)
+}
+
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     let mut names = xlog::names(image, FUNCTIONS).to_vec();
     match image.format() {
@@ -81,8 +121,14 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
             Ok(symbols)
         }
         BinaryFormat::MachO => {
-            names.extend([GROUP, TIME.trim_end_matches('\0'), FILE]);
-            xlog::literals(image, &names, progress)
+            names.push(FILE);
+            let mut symbols = xlog::methods(image, &names, progress)?;
+            symbols.extend(xlog::literals(
+                image,
+                &[TIME.trim_end_matches('\0')],
+                progress,
+            )?);
+            Ok(symbols)
         }
         _ => Err("无法分析该映像的消息撤回".into()),
     }

@@ -86,8 +86,10 @@ fn wrapper(image: &Image<'_>, instructions: &[Instruction], target: u64) -> Resu
         .collect::<BTreeSet<_>>()
     {
         if let Some(function) = image.function(address)?
-            && calls(&image.instructions(&function)?)
-                .any(|call| call.near_branch_target() == target)
+            && image.instructions(&function)?.iter().any(|op| {
+                (op.is_jmp_short_or_near() || op.code() == Code::Call_rel32_64)
+                    && op.near_branch_target() == target
+            })
         {
             found.insert(address);
         }

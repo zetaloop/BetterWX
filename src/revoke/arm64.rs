@@ -17,153 +17,11 @@ use crate::{
     feature::Edit,
     image::{
         Image, References, Symbols,
-        arm64::{Assembler, Op, Slot, argument, call_patch, instructions, patch, pointer, value},
+        arm64::{Assembler, Op, Slot, argument, instructions, patch, pointer, value},
         functions,
     },
     progress::{Progress, Step},
 };
-
-struct Frame {
-    enter: Vec<u32>,
-    leave: Vec<u32>,
-    stack: u32,
-}
-
-impl Frame {
-    fn read(body: &[Op]) -> Result<Self> {
-        let (index, offset) = body
-            .iter()
-            .enumerate()
-            .find_map(|(index, op)| match op.instruction {
-                Instruction::Add64AddsubImm {
-                    Xd,
-                    Xn,
-                    imm,
-                    shift: Shift_Lsl0_Lsl12::Lsl0,
-                } if Xd.num() == 29 && Xn.num() == 31 => Some((index, u32::from(imm))),
-                _ => None,
-            })
-            .ok_or("无法识别消息处理的栈帧")?;
-        let Instruction::Sub64AddsubImm {
-            Xd,
-            Xn,
-            imm,
-            shift: Shift_Lsl0_Lsl12::Lsl0,
-        } = body[index + 1].instruction
-        else {
-            return Err("无法识别消息处理的栈空间".into());
-        };
-        if Xd.num() != 31
-            || Xn.num() != 31
-            || ![19, 27, 28].iter().all(|&register| {
-                body[..index]
-                    .iter()
-                    .filter(|op| op.mnemonic() == Mnemonic::Stp)
-                    .any(|op| {
-                        [op.register(0), op.register(1)]
-                            .iter()
-                            .any(|value| value.is_some_and(|value| value.num() == register))
-                    })
-            })
-        {
-            return Err("无法识别消息处理的寄存器保存位置".into());
-        }
-        let end = body
-            .iter()
-            .position(|op| op.branch().kind == BranchKind::Return)
-            .ok_or("找不到消息处理的返回位置")?;
-        let start = (0..end)
-            .rev()
-            .take_while(|&index| body[index].mnemonic() == Mnemonic::Ldp)
-            .last()
-            .ok_or("找不到消息处理的寄存器恢复位置")?;
-        Ok(Self {
-            enter: body[..=index].iter().map(|op| op.word).collect(),
-            leave: body[start..end].iter().map(|op| op.word).collect(),
-            stack: offset + u32::from(imm),
-        })
-    }
-
-    fn enter(&self, code: &mut Assembler) {
-        for &word in &self.enter {
-            code.push_u32(word);
-        }
-        dynasm!(code; .arch aarch64; ldr x28, [x29]; sub x27, x28, self.stack);
-    }
-
-    fn leave(&self, code: &mut Assembler) {
-        for &word in &self.leave {
-            code.push_u32(word);
-        }
-    }
-
-    fn parent(&self, slot: Slot) -> Result<Slot> {
-        Ok(Slot {
-            base: match slot.base {
-                29 => 28,
-                31 => 27,
-                _ => return Err("消息对象不在原栈帧中".into()),
-            },
-            ..slot
-        })
-    }
-
-    fn lift(&self, code: &mut Assembler, body: &[Op], range: Range<usize>) -> Result<()> {
-        let mut aliases = BTreeMap::new();
-        for index in range.clone() {
-            if let Some(memory) = body[index].memory()
-                && !matches!(memory.base, 29 | 31)
-                && let Ok(slot) = pointer(body, index, memory.base)
-            {
-                aliases.insert(memory.base, slot);
-            }
-        }
-        for (register, slot) in aliases {
-            if matches!(register, 27 | 28) {
-                return Err("消息内容的地址与辅助栈帧寄存器重叠".into());
-            }
-            self.parent(slot)?.address(code, register);
-        }
-        let span = body[range.start].address..body[range.end - 1].address + 4;
-        for op in &body[range] {
-            let branch = op.branch();
-            if branch.kind == BranchKind::DirectCall {
-                dynasm!(code; .arch aarch64; bl extern branch.target.ok_or("找不到消息内容调用目标")? as usize);
-                continue;
-            }
-            if let Some(target) = branch.target
-                && !span.contains(&target)
-            {
-                return Err("消息内容移动包含外部跳转".into());
-            }
-            let mut word = op.word;
-            if let Some(memory) = op.memory()
-                && matches!(memory.base, 29 | 31)
-            {
-                word = word & !(31 << 5) | u32::from(self.parent(memory)?.base) << 5;
-            } else {
-                match op.instruction {
-                    Instruction::Add64AddsubImm { Xn, .. }
-                    | Instruction::Sub64AddsubImm { Xn, .. }
-                    | Instruction::MovAdd64AddsubImm { Xn, .. }
-                        if matches!(Xn.num(), 29 | 31) =>
-                    {
-                        let base = self
-                            .parent(Slot {
-                                base: Xn.num(),
-                                offset: 0,
-                            })?
-                            .base;
-                        word = word & !(31 << 5) | u32::from(base) << 5;
-                    }
-                    _ => {}
-                }
-            }
-            code.push_u32(word);
-        }
-        Ok(())
-    }
-}
 
 pub fn prepare(
     image: &Image<'_>,
@@ -176,7 +34,6 @@ pub fn prepare(
 ) -> Result<Vec<Edit>> {
     let step = progress.activity("定位消息处理");
     let root = instructions(image, &found[REVOKE])?;
-    let frame = Frame::read(&root)?;
     let deletes: Vec<_> = root
         .iter()
         .enumerate()
@@ -199,10 +56,10 @@ pub fn prepare(
             ordinary.push(index);
         }
     }
-    let manager = unique(managers.into_iter().collect(), "撤回消息管理器位置")?;
+    unique(managers.into_iter().collect(), "撤回消息管理器位置")?;
     let original = unique(originals.into_iter().collect(), "撤回原消息位置")?;
     let ordinary = unique(ordinary, "普通消息删除分支")?;
-    let (added, tip, result, storage) = root
+    let (added, tip, result) = root
         .iter()
         .enumerate()
         .skip(ordinary + 1)
@@ -214,7 +71,6 @@ pub fn prepare(
                 index,
                 pointer(&root, index, 1).ok()?,
                 pointer(&root, index, 8).ok()?,
-                root[argument(&root, index, 0).ok()?].memory()?,
             ))
         })
         .ok_or("找不到撤回提示入库调用")?;
@@ -336,24 +192,41 @@ pub fn prepare(
     {
         dynasm!(code; .arch aarch64; strb wzr, [XSP(output), flag as u32]; b extern cleanup as usize);
     }
-    let keep = start + code.offset().0 as u64;
-    frame.enter(&mut code);
-    dynasm!(code; .arch aarch64; mov w19, w2);
-    frame.parent(original)?.address(&mut code, 0);
-    dynasm!(code; .arch aarch64; bl extern own as usize; tbz w0, 0, >preserve);
-    frame.parent(manager)?.load(&mut code, 0);
-    frame.parent(original)?.address(&mut code, 1);
-    dynasm!(code; .arch aarch64; mov w2, w19; bl extern deletion as usize; b >done; preserve:; cbnz w19, >done);
-    frame.parent(tip)?.address(&mut code, 0);
-    dynasm!(code; .arch aarch64
-        ; str wzr, [x0, local as u32]; ldr x8, [x0, server as u32]
-        ; add x8, x8, 1; str x8, [x0, server as u32]; done:
-    );
-    frame.leave(&mut code);
-    dynasm!(code; .arch aarch64; ret);
     let mut edits = Vec::new();
-    for &index in &deletes {
-        edits.push(call_patch(image, root[index].address, keep)?);
+    if tip.base != 31 {
+        return Err("撤回提示对象未使用栈指针寻址".into());
+    }
+    let origin = |i: usize, dest: u64| -> Result<Edit> {
+        let a = root[i].address;
+        let mut br = Assembler::new(a as usize);
+        dynasm!(br; .arch aarch64; b extern dest as usize);
+        patch(image, a..a + 4, br)
+    };
+    let mut actions = Vec::new();
+    for &i in &deletes {
+        let dispatch = start + code.offset().0 as u64;
+        let resume = root[i].address as usize + 4;
+        {
+            let args = [
+                argument(&root, i, 0)?,
+                argument(&root, i, 1)?,
+                argument(&root, i, 2)?,
+            ];
+            if args[0] + 3 != i || args[1] != args[0] + 1 || args[2] != args[1] + 1 {
+                return Err("无法识别撤回删除参数顺序".into());
+            }
+            let a = root[args[0]].address;
+            let mut test = Assembler::new(a as usize);
+            original.address(&mut test, 0);
+            dynasm!(test; .arch aarch64; bl extern own as usize; tbz w0,0,extern resume; b extern dispatch as usize);
+            edits.push(patch(image, a..resume as u64, test)?);
+            for op in &root[args[0]..i] {
+                code.push_u32(op.word);
+            }
+            let addr = start + code.offset().0 as u64;
+            actions.push((addr..addr + 4, root[i].address));
+            dynasm!(code; .arch aarch64; bl extern deletion as usize; b extern resume);
+        }
     }
 
     let serializers = functions(TIME.trim_end_matches('\0'), symbols, references);
@@ -413,31 +286,6 @@ pub fn prepare(
     {
         return Err("无法识别图片组信息读取".into());
     }
-    let group_slot = group.memory().ok_or("找不到图片组信息位置")?;
-    let assignment = root[guard - 2]
-        .branch()
-        .target
-        .ok_or("找不到消息字符串赋值函数")?;
-    let group_helper = start + code.offset().0 as u64;
-    frame.enter(&mut code);
-    dynasm!(code; .arch aarch64; bl extern assignment as usize);
-    frame.parent(group_slot)?.load(&mut code, 0);
-    dynasm!(code; .arch aarch64; cbz x0, >done);
-    frame.parent(original)?.address(&mut code, 0);
-    dynasm!(code; .arch aarch64; bl extern own as usize; tbz w0, 0, >absent);
-    frame.parent(group_slot)?.load(&mut code, 0);
-    dynasm!(code; .arch aarch64; b >done; absent:; mov x0, 0; done:);
-    frame.leave(&mut code);
-    dynasm!(code; .arch aarch64; ret);
-    edits.push(call_patch(image, root[guard - 2].address, group_helper)?);
-    let destination = group.register(0).ok_or("找不到图片组信息寄存器")?.num();
-    let mut replacement = Assembler::new(group.address as usize);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(replacement; .arch aarch64; mov X(destination), x0);
-    }
-    edits.push(patch(image, group.address..group.address + 4, replacement)?);
-
     let flag = unread[argument(&unread, session, 5)?];
     let mut replacement = Assembler::new(flag.address as usize);
     dynasm!(replacement; .arch aarch64; mov w5, 1);
@@ -450,17 +298,34 @@ pub fn prepare(
         found[REFRESH].start,
     )?);
 
-    let storage_helper = start + code.offset().0 as u64;
-    frame.enter(&mut code);
-    dynasm!(code; .arch aarch64
-        ; mov x9, x1; mov x1, x2; mov x2, x9
-        ; ldr w3, [x1, local as u32]; cmp w3, 0; cset w3, eq; mov w4, 1
-    );
-    frame.leave(&mut code);
-    dynasm!(code; .arch aarch64; b extern found[ADD].start as usize);
+    let caller = instructions(image, &added_function)?;
+    let pos = unique(
+        caller
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                (o.branch().target == Some(bridge) && o.branch().kind == BranchKind::DirectCall)
+                    .then_some(i)
+            })
+            .collect(),
+        "撤回入库调用",
+    )?;
+    for (original, new) in [(1, 2), (2, 1)] {
+        let op = caller[argument(&caller, pos, original)?];
+        if op.mnemonic() != Mnemonic::Mov || op.register(0).map(|r| r.num()) != Some(original) {
+            return Err("入库参数不是寄存器传递".into());
+        }
+        let mut write = Assembler::new(op.address as usize);
+        write.push_u32((op.word & !31) | new);
+        edits.push(patch(image, op.address..op.address + 4, write)?);
+    }
     let mut replacement = Assembler::new(bridge as usize);
-    dynasm!(replacement; .arch aarch64; b extern storage_helper as usize);
-    edits.push(patch(image, bridge..bridge + 4, replacement)?);
+    dynasm!(replacement; .arch aarch64; ldr w3,[x1,local as u32]; cmp w3,0; cset w3,eq; mov w4,1; b extern found[ADD].start as usize);
+    edits.push(patch(
+        image,
+        image.function(bridge)?.ok_or("找不到入库包装函数范围")?,
+        replacement,
+    )?);
     step.finish(format!("发送者判定：W0 ≠ 0 → call 0x{:08X}；W0 = 0 → 保留原消息\n提示字段：localId [+{local:#x}] → 0；svrId [+{server:#x}] += 1\n{ADD}：新增记录参数 = (localId == 0)\n{UNREAD}：保留未读计数参数 → 1\n{SUMMARY}：call {REFRESH}", deletion - image.base()));
 
     let step = progress.activity("准备撤回提示文案");
@@ -500,27 +365,35 @@ pub fn prepare(
             .collect(),
         "撤回提示文字字段",
     )?;
-    let notice = start + code.offset().0 as u64;
-    frame.enter(&mut code);
-    frame.parent(tip)?.address(&mut code, 19);
-    dynasm!(code; .arch aarch64; ldr w8, [x19, local as u32]; cbnz w8, >add);
-    frame.parent(source)?.load(&mut code, 0);
+    let gate = start + code.offset().0 as u64;
+    edits.push(origin(guard - 1, gate)?);
+    code.push_u32(root[nil].word);
+    original.address(&mut code, 0);
+    let group_call = start + code.offset().0 as u64;
+    dynasm!(code; .arch aarch64; bl extern own as usize; tbz w0,0,>peer);
+    code.push_u32(group.word);
+    dynasm!(code; .arch aarch64; b extern root[guard].address as usize; peer:);
     dynasm!(code; .arch aarch64
-        ; add x0, x0, field; mov x1, 0; adr x2, extern prefix as usize
-        ; mov x3, PREFIX.len() as u64; bl extern insert as usize
+        ; str wzr,[sp,(tip.offset+local) as u32]
+        ; ldr x8,[sp,(tip.offset+server) as u32]; add x8,x8,1; str x8,[sp,(tip.offset+server) as u32]
     );
-    frame.parent(source)?.load(&mut code, 0);
-    frame.parent(result)?.address(&mut code, 8);
-    dynasm!(code; .arch aarch64; bl extern serializer as usize);
-    frame.lift(&mut code, &root, serialized + 1..jump)?;
-    dynasm!(code; .arch aarch64; mov x0, x19; bl extern parser as usize; add:);
-    frame.parent(storage)?.load(&mut code, 0);
-    frame.parent(result)?.address(&mut code, 8);
-    dynasm!(code; .arch aarch64; mov x1, x19; bl extern added_target as usize);
-    frame.leave(&mut code);
-    dynasm!(code; .arch aarch64; ret);
+    source.load(&mut code, 0);
+    dynasm!(code; .arch aarch64
+        ; add x0,x0,field; mov x1,0; adr x2,extern prefix as usize; mov x3,PREFIX.len() as u64; bl extern insert as usize
+        ; b extern root[argument(&root,serialized,0)?.min(argument(&root,serialized,8)?)].address as usize
+    );
+    let parsed = start + code.offset().0 as u64;
+    edits.push(origin(jump, parsed)?);
+    dynasm!(code; .arch aarch64; ldr w8,[sp,(tip.offset+local) as u32]; cbnz w8, extern continuation as usize);
+    tip.address(&mut code, 0);
+    dynasm!(code; .arch aarch64; bl extern parser as usize; b extern continuation as usize);
     if start + code.offset().0 as u64 > prefix {
-        return Err("撤回辅助函数的指令空间不足".into());
+        return Err(format!(
+            "撤回处理需要 {} 字节，可用 {} 字节",
+            code.offset().0,
+            prefix - start
+        )
+        .into());
     }
     let used = code.offset().0;
     while start + (code.offset().0 as u64) < prefix {
@@ -538,17 +411,17 @@ pub fn prepare(
         range: offset..offset + bytes.len(),
         bytes,
     });
-    edits.push(call_patch(image, root[added].address, notice)?);
-    let sites = image.exception_sites(found[REVOKE].start)?;
-    for (index, site) in sites.iter().enumerate() {
-        if site.range.start < start || site.range.end > end || site.landing == 0 {
-            continue;
-        }
-        let end = sites
-            .get(index + 1)
-            .map_or(end, |next| next.range.start.min(end));
-        edits.push(site.clear(found[REVOKE].start, end)?);
-    }
+
+    actions.push((
+        group_call..start + used as u64 - 4,
+        root[serialized].address,
+    ));
+    edits.extend(super::cleanups(
+        image,
+        found[REVOKE].start,
+        start..end,
+        actions,
+    )?);
     step.finish(format!(
         "RVA 0x{:08X}；{used}/{} 字节；{PREFIX}",
         start - image.base(),
@@ -775,7 +648,8 @@ fn comparisons(body: &[Op]) -> Vec<Comparison> {
             || part[3].mnemonic() != Mnemonic::Cmp
             || part[3].register(0) != part[1].register(0)
             || part[3].register(1) != part[2].register(0)
-            || part[4].condition() != Some(Cond::Ne)
+            || part[4].branch().kind != BranchKind::Direct
+            || !matches!(part[4].condition(), Some(Cond::Eq | Cond::Ne))
         {
             continue;
         }
@@ -846,10 +720,30 @@ fn view(
         .iter()
         .rposition(|op| op.branch().kind == BranchKind::DirectCall)
         .ok_or("找不到视图项类型转换")?;
-    let view_type = image.literal(function, body[cast].address, 2)?;
+
+    let transferred = argument(&body, cast, 2)?;
+    let r = body[transferred]
+        .register(1)
+        .ok_or("找不到消息视图类型寄存器")?
+        .num();
+    let def = argument(&body, transferred, r)?;
+    let view_type = image.literal(
+        &(body[def.checked_sub(1).ok_or("找不到消息视图类型页地址")?].address..function.end),
+        body[def + 1].address,
+        usize::from(r),
+    )?;
+    let wide = image.imports()?.remove("_wmemchr").unwrap_or_default();
     let mut accessors = BTreeSet::new();
     for candidate in references.get(view_type).ok_or("找不到消息视图类型引用")? {
         let code = instructions(image, candidate)?;
+        let tests = code
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.branch().target.is_some_and(|a| wide.contains(&a)))
+            .collect::<Vec<_>>();
+        if tests.len() == 2 && tests.iter().all(|(i, _)| value(&code, *i, 2) == Some(4)) {
+            accessors.insert(candidate.start);
+        }
         let masks: Vec<_> = code
             .windows(3)
             .enumerate()
@@ -915,21 +809,18 @@ fn view(
             })
             .and_then(|op| op.branch().target)
             .ok_or("找不到空视图项分支")?;
-        let reason = body
-            .iter()
-            .find(|op| {
-                op.address >= absent
-                    && op.address < body[comparison.call].address
-                    && op.register(0).is_some_and(|register| {
-                        value(
-                            &body,
-                            (op.address - function.start) as usize / 4 + 1,
-                            register.num(),
-                        ) == Some(4)
-                    })
-                    && op.mnemonic() == Mnemonic::Mov
-            })
-            .ok_or("找不到空视图项处理状态")?;
+        let reason = body.iter().find(|op| {
+            op.address >= absent
+                && op.address < body[comparison.call].address
+                && op.register(0).is_some_and(|register| {
+                    value(
+                        &body,
+                        (op.address - function.start) as usize / 4 + 1,
+                        register.num(),
+                    ) == Some(4)
+                })
+                && op.mnemonic() == Mnemonic::Mov
+        });
         let exit = body
             .iter()
             .filter(|op| op.address >= absent && op.address < body[comparison.call].address)
@@ -999,15 +890,27 @@ fn view(
         copy.address(&mut code, 9);
         #[allow(clippy::useless_conversion)]
         {
-            dynasm!(code; .arch aarch64; stp x0, x8, [x9]; cbz x0, >absent; cbz x8, extern getter as usize
-                ; add XSP(counter), x8, 8);
+            dynasm!(code; .arch aarch64; stp x0,x8,[x9]);
+            if reason.is_none() {
+                dynasm!(code;.arch aarch64; cbz x0,extern exit as usize);
+            } else {
+                dynasm!(code;.arch aarch64; cbz x0,>absent);
+            }
+            dynasm!(code; .arch aarch64; cbz x8, extern getter as usize; add XSP(counter), x8, 8);
         }
         code.push_u32(increment.word);
         dynasm!(code; .arch aarch64; b extern getter as usize; absent:);
-        code.push_u32(reason.word);
-        dynasm!(code; .arch aarch64; b extern exit as usize);
+        if let Some(reason) = reason {
+            code.push_u32(reason.word);
+            dynasm!(code; .arch aarch64; b extern exit as usize);
+        }
         let compare = begin + code.offset().0 as u64;
-        let equal = body[comparison.equal].address + 4;
+        let eq = body[comparison.equal];
+        let equal = if eq.condition() == Some(Cond::Eq) {
+            eq.branch().target.ok_or("找不到排序相等分支")?
+        } else {
+            eq.address + 4
+        };
         #[allow(clippy::useless_conversion)]
         {
             dynasm!(code; .arch aarch64; b.ne >ordered

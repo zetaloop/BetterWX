@@ -4,18 +4,17 @@ use std::{
 };
 
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, InstructionInfoFactory,
-    Mnemonic, OpAccess, OpKind, Register,
+    Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
     code_asm::{
-        AsmMemoryOperand, CodeAssembler, al, byte_ptr, dword_ptr, eax, ebx, ecx, edx, esi, ptr,
-        qword_ptr, r8b, r8d, r9, r9d, r15, rax, rbp, rcx, rdi, rdx, rsi, rsp,
+        CodeAssembler, al, byte_ptr, dword_ptr, ecx, edx, esi, ptr, qword_ptr, r8d, r9, r9d, rax,
+        rbp, rcx, rdi, rdx, rsi, rsp,
     },
 };
 
 use super::super::{
     ADD, Message, PREFIX, REFRESH, REVOKE, SESSION, SORT, SUMMARY, TIME, UNREAD, VIEW, unique,
 };
-use super::{Slot, call_patch, calls, patch, register, wrapper};
+use super::{Slot, calls, patch, register, wrapper};
 use crate::{
     Result,
     feature::Edit,
@@ -23,97 +22,11 @@ use crate::{
     progress::{Progress, Step},
 };
 
-struct Frame {
-    saved: Vec<Register>,
-    stack: i64,
-}
-
-impl Frame {
-    fn read(body: &[Instruction]) -> Result<Self> {
-        if body[0].code() != Code::Push_r64
-            || body[0].op0_register() != Register::RBP
-            || body[1].mnemonic() != Mnemonic::Mov
-            || body[1].op0_register() != Register::RBP
-            || body[1].op1_register() != Register::RSP
-        {
-            return Err("无法识别消息处理的栈帧".into());
-        }
-        let saved: Vec<_> = body[2..]
-            .iter()
-            .take_while(|instruction| instruction.code() == Code::Push_r64)
-            .map(Instruction::op0_register)
-            .collect();
-        let allocation = &body[2 + saved.len()];
-        if allocation.mnemonic() != Mnemonic::Sub
-            || allocation.op0_register() != Register::RSP
-            || !saved.contains(&Register::RBX)
-            || !saved.contains(&Register::R15)
-        {
-            return Err("无法识别消息处理的寄存器保存位置".into());
-        }
-        let stack = saved.len() as i64 * 8 + allocation.immediate(1) as i64;
-        Ok(Self { saved, stack })
-    }
-
-    fn enter(&self, code: &mut CodeAssembler) -> Result<()> {
-        code.push(rbp)?;
-        code.mov(rbp, rsp)?;
-        for &saved in &self.saved {
-            code.push(register(saved)?)?;
-        }
-        if !self.saved.len().is_multiple_of(2) {
-            code.sub(rsp, 8)?;
-        }
-        code.mov(r15, qword_ptr(rbp))?;
-        Ok(())
-    }
-
-    fn leave(&self, code: &mut CodeAssembler) -> Result<()> {
-        if !self.saved.len().is_multiple_of(2) {
-            code.add(rsp, 8)?;
-        }
-        for &saved in self.saved.iter().rev() {
-            code.pop(register(saved)?)?;
-        }
-        code.pop(rbp)?;
-        code.ret()?;
-        Ok(())
-    }
-
-    fn parent(&self, slot: Slot) -> Result<AsmMemoryOperand> {
-        let offset = match slot.base {
-            Register::RBP => slot.offset,
-            Register::RSP => slot.offset - self.stack,
-            _ => return Err("消息对象不在原栈帧中".into()),
-        };
-        Ok(ptr(r15 + offset))
-    }
-
-    fn lift(&self, body: &[Instruction], address: u64) -> Result<Vec<u8>> {
-        let mut body = body.to_vec();
-        for instruction in &mut body {
-            if instruction.op_kinds().any(|kind| kind == OpKind::Memory)
-                && matches!(instruction.memory_base(), Register::RBP | Register::RSP)
-            {
-                let slot = Slot::from(instruction)?;
-                instruction.set_memory_base(Register::R15);
-                instruction.set_memory_displacement64(
-                    (slot.offset
-                        - if slot.base == Register::RSP {
-                            self.stack
-                        } else {
-                            0
-                        }) as u64,
-                );
-            }
-        }
-        Ok(BlockEncoder::encode(
-            64,
-            InstructionBlock::new(&body, address),
-            BlockEncoderOptions::NONE,
-        )?
-        .code_buffer)
-    }
+fn preserved(register: Register) -> bool {
+    matches!(
+        register,
+        Register::RBX | Register::R12 | Register::R13 | Register::R14 | Register::R15
+    )
 }
 
 pub fn prepare(
@@ -127,7 +40,6 @@ pub fn prepare(
 ) -> Result<Vec<Edit>> {
     let step = progress.activity("定位消息处理");
     let root = image.instructions(&found[REVOKE])?;
-    let frame = Frame::read(&root)?;
     let delete_sites: Vec<_> = root
         .iter()
         .enumerate()
@@ -155,10 +67,10 @@ pub fn prepare(
     }
     managers.dedup();
     originals.dedup();
-    let manager = unique(managers, "撤回消息管理器位置")?;
+    unique(managers, "撤回消息管理器位置")?;
     let original = unique(originals, "撤回原消息位置")?;
     let ordinary = unique(ordinary, "普通消息删除分支")?;
-    let (added, tip, result, storage) = root
+    let (added, tip, result) = root
         .iter()
         .enumerate()
         .skip(ordinary + 1)
@@ -175,12 +87,7 @@ pub fn prepare(
             {
                 return None;
             }
-            Some((
-                index,
-                Slot::from(&tip).ok()?,
-                Slot::from(&result).ok()?,
-                Slot::from(&storage).ok()?,
-            ))
+            Some((index, Slot::from(&tip).ok()?, Slot::from(&result).ok()?))
         })
         .ok_or("找不到撤回提示入库调用")?;
     let success = root
@@ -222,6 +129,7 @@ pub fn prepare(
     let step = progress.activity("准备消息保留");
     let added_target = root[added].near_branch_target();
     let added_function = image.function(added_target)?.ok_or("找不到提示入库函数")?;
+
     let bridge = wrapper(
         image,
         &image.instructions(&added_function)?,
@@ -238,20 +146,13 @@ pub fn prepare(
     let mut code = CodeAssembler::new(64)?;
     code.push(rbp)?;
     code.mov(rbp, rsp)?;
-    code.push(rdi)?;
-    code.push(rax)?;
-    code.mov(rax, rdx)?;
-    code.mov(rdx, rcx)?;
-    code.mov(rcx, rax)?;
-    code.xor(r8d, r8d)?;
-    code.cmp(dword_ptr(rdx + local), 0)?;
-    code.sete(r8b)?;
+    code.xchg(rcx, rdx)?;
     code.mov(r9d, 1)?;
-    code.call(found[ADD].start)?;
-    code.add(rsp, 8)?;
-    code.pop(rax)?;
+    code.cmp(dword_ptr(rdx + local), r9d)?;
+    code.sbb(r8d, r8d)?;
+    code.neg(r8d)?;
     code.pop(rbp)?;
-    code.ret()?;
+    code.jmp(found[ADD].start)?;
     let mut edits = image.replace_function(
         &bridge,
         code.assemble(bridge.start)?,
@@ -266,7 +167,7 @@ pub fn prepare(
                     && instruction.code() == Code::Mov_rm64_r64
                     && instruction.op1_register() == Register::RDI
                     && (instruction.op0_kind() == OpKind::Memory
-                        || frame.saved.contains(&instruction.op0_register()))
+                        || preserved(instruction.op0_register()))
             })
             .collect(),
         "撤回输出位置",
@@ -320,33 +221,35 @@ pub fn prepare(
     code.mov(byte_ptr(output + flag), 0)?;
     code.jmp(cleanup)?;
     let mut bytes = code.assemble(start)?;
-    let keep = start + bytes.len() as u64;
-    let mut code = CodeAssembler::new(64)?;
-    let mut preserve = code.create_label();
-    let mut done = code.create_label();
-    frame.enter(&mut code)?;
-    code.mov(ebx, edx)?;
-    code.lea(rdi, frame.parent(original)?)?;
-    code.call(own)?;
-    code.test(al, al)?;
-    code.je(preserve)?;
-    code.mov(rdi, qword_ptr(frame.parent(manager)?))?;
-    code.lea(rsi, frame.parent(original)?)?;
-    code.mov(edx, ebx)?;
-    code.call(deletion)?;
-    code.jmp(done)?;
-    code.set_label(&mut preserve)?;
-    code.test(ebx, ebx)?;
-    code.jne(done)?;
-    code.mov(dword_ptr(frame.parent(tip.add(local))?), 0)?;
-    code.inc(qword_ptr(frame.parent(tip.add(server))?))?;
-    code.set_label(&mut done)?;
-    frame.leave(&mut code)?;
-    bytes.extend(code.assemble(keep)?);
-    for &index in &delete_sites {
-        edits.push(call_patch(image, &root[index], keep)?);
+    let gate = |op: &Instruction, dest: u64| -> Result<Edit> {
+        let mut code = CodeAssembler::new(64)?;
+        code.jmp(dest)?;
+        patch(image, op.ip()..op.next_ip(), &mut code)
+    };
+    let mut actions = Vec::new();
+    for &i in &delete_sites {
+        let setup = argument(&root, i, Register::RDI)?;
+        let original_arg = argument(&root, i, Register::RSI)?;
+        let flag = argument(&root, i, Register::EDX)?;
+        if setup.ip() >= original_arg.ip()
+            || setup.ip() >= flag.ip()
+            || setup.code() != Code::Mov_r64_rm64
+        {
+            return Err("无法识别撤回删除参数顺序".into());
+        }
+        let entry = start + bytes.len() as u64;
+        let mut code = CodeAssembler::new(64)?;
+        code.lea(rdi, original.memory()?)?;
+        let p = entry + code.assemble(entry)?.len() as u64;
+        actions.push((p..p + 5, root[i].ip()));
+        code.call(own)?;
+        code.test(al, al)?;
+        code.je(root[i].next_ip())?;
+        code.add_instruction(setup)?;
+        code.jmp(setup.next_ip())?;
+        bytes.extend(code.assemble(entry)?);
+        edits.push(gate(&setup, entry)?);
     }
-
     let serializers = functions(TIME.trim_end_matches('\0'), symbols, references);
     let serializer = unique(
         calls(&root)
@@ -391,41 +294,15 @@ pub fn prepare(
             .collect(),
         "图片组信息继承条件",
     )?;
+
     let group = root[guard - 2];
     if group.code() != Code::Mov_r64_rm64
         || group.op1_kind() != OpKind::Memory
         || root[guard - 1].mnemonic() != Mnemonic::Test
         || root[guard - 1].op0_register() != group.op0_register()
-        || root[guard - 3].code() != Code::Call_rel32_64
     {
         return Err("无法识别图片组信息读取".into());
     }
-    let group_slot = Slot::from(&group)?;
-    let group_helper = start + bytes.len() as u64;
-    let mut code = CodeAssembler::new(64)?;
-    let mut absent = code.create_label();
-    let mut done = code.create_label();
-    frame.enter(&mut code)?;
-    code.call(root[guard - 3].near_branch_target())?;
-    code.mov(rax, qword_ptr(frame.parent(group_slot)?))?;
-    code.test(rax, rax)?;
-    code.je(done)?;
-    code.lea(rdi, frame.parent(original)?)?;
-    code.call(own)?;
-    code.test(al, al)?;
-    code.je(absent)?;
-    code.mov(rax, qword_ptr(frame.parent(group_slot)?))?;
-    code.jmp(done)?;
-    code.set_label(&mut absent)?;
-    code.xor(eax, eax)?;
-    code.set_label(&mut done)?;
-    frame.leave(&mut code)?;
-    bytes.extend(code.assemble(group_helper)?);
-    edits.push(call_patch(image, &root[guard - 3], group_helper)?);
-    let mut code = CodeAssembler::new(64)?;
-    code.mov(register(group.op0_register())?, rax)?;
-    edits.push(patch(image, group.ip()..group.next_ip(), &mut code)?);
-
     let flag = argument(&unread, session, Register::R9D)?;
     let mut code = CodeAssembler::new(64)?;
     code.push(1)?;
@@ -446,16 +323,12 @@ pub fn prepare(
     if source.op1_kind() != OpKind::Memory || serialized_output.mnemonic() != Mnemonic::Lea {
         return Err("无法识别撤回提示序列化参数".into());
     }
+    let serialize_setup = source.ip().min(serialized_output.ip());
     let source = Slot::from(&source)?;
     let serialized_output = Slot::from(&serialized_output)?;
     if serialized_output != result {
         return Err("无法识别提示序列化的临时结果位置".into());
     }
-    let setter: Vec<_> = root[serialized + 1..]
-        .iter()
-        .take_while(|instruction| instruction.ip() < continuation)
-        .copied()
-        .collect();
     let parser = parser(image, &root[..serialized], tip)?;
     let body = image.instructions(&serializers[&serializer])?;
     let field = unique(
@@ -477,53 +350,82 @@ pub fn prepare(
             .collect(),
         "撤回提示文字字段",
     )?;
-    let notice = start + bytes.len() as u64;
+    let group_helper = start + bytes.len() as u64;
     let mut code = CodeAssembler::new(64)?;
-    let mut changed = code.create_label();
-    frame.enter(&mut code)?;
-    code.cmp(dword_ptr(frame.parent(tip.add(local))?), 0)?;
-    code.je(changed)?;
-    add(&mut code, &frame, result, storage, tip, added_target)?;
-    frame.leave(&mut code)?;
-    code.set_label(&mut changed)?;
-    code.mov(rdi, qword_ptr(frame.parent(source)?))?;
+    let mut peer = code.create_label();
+    code.add_instruction(root[nil - 2])?;
+    code.add_instruction(root[nil - 1])?;
+    code.lea(rdi, original.memory()?)?;
+    code.call(own)?;
+    code.test(al, al)?;
+    code.je(peer)?;
+    code.add_instruction(group)?;
+    code.jmp(group.next_ip())?;
+    code.set_label(&mut peer)?;
+    code.mov(dword_ptr(tip.add(local).memory()?), 0)?;
+    code.inc(qword_ptr(tip.add(server).memory()?))?;
+    code.mov(rdi, qword_ptr(source.memory()?))?;
     code.add(rdi, field as i32)?;
     code.xor(esi, esi)?;
     code.lea(rdx, ptr(Register::RIP) + prefix)?;
     code.mov(ecx, PREFIX.len() as i32)?;
     code.call(insert)?;
-    code.mov(rsi, qword_ptr(frame.parent(source)?))?;
-    code.lea(rdi, frame.parent(serialized_output)?)?;
-    code.call(serializer)?;
-    // The returned string is moved into the message before another throwing call.
-    let lifted = frame.lift(&setter, notice + code.assemble(notice)?.len() as u64)?;
-    code.db(&lifted)?;
-    code.lea(rdi, frame.parent(tip)?)?;
+    code.jmp(serialize_setup)?;
+    bytes.extend(code.assemble(group_helper)?);
+    edits.push(gate(&group, group_helper)?);
+    let after = root
+        .iter()
+        .find(|i| i.ip() == continuation)
+        .ok_or("找不到图片组处理的延续位置")?;
+    let refresh_at = start + bytes.len() as u64;
+    let mut code = CodeAssembler::new(64)?;
+    let mut done = code.create_label();
+    code.cmp(dword_ptr(tip.add(local).memory()?), 0)?;
+    code.jne(done)?;
+    code.lea(rdi, tip.memory()?)?;
     code.call(parser)?;
-    add(&mut code, &frame, result, storage, tip, added_target)?;
-    frame.leave(&mut code)?;
-    bytes.extend(code.assemble(notice)?);
+    code.set_label(&mut done)?;
+    code.add_instruction(*after)?;
+    code.jmp(after.next_ip())?;
+    bytes.extend(code.assemble(refresh_at)?);
+    edits.push(gate(after, refresh_at)?);
     if start + bytes.len() as u64 > prefix {
-        return Err("撤回辅助函数的指令空间不足".into());
+        return Err(format!(
+            "撤回处理需要 {} 字节，可用 {} 字节",
+            bytes.len(),
+            prefix - start
+        )
+        .into());
     }
     let used = bytes.len();
+    let generated: Vec<_> =
+        iced_x86::Decoder::with_ip(64, &bytes, start, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .filter(|i| i.code() == Code::Call_rel32_64)
+            .collect();
+    let call = |target, lo| {
+        generated
+            .iter()
+            .find(|i| i.ip() >= lo && i.near_branch_target() == target)
+            .ok_or("找不到撤回异常范围对应的调用")
+    };
+    actions.push((
+        call(own, group_helper)?.ip()..call(parser, refresh_at)?.next_ip(),
+        root[serialized].ip(),
+    ));
+    edits.extend(super::super::cleanups(
+        image,
+        found[REVOKE].start,
+        host.clone(),
+        actions,
+    )?);
     bytes.resize((prefix - start) as usize, 0x90);
     bytes.extend(PREFIX.as_bytes());
     edits.push(Edit {
         range: image.offset(start)?..image.offset(start)? + bytes.len(),
         bytes,
     });
-    edits.push(call_patch(image, &root[added], notice)?);
-    let sites = image.exception_sites(found[REVOKE].start)?;
-    for (index, site) in sites.iter().enumerate() {
-        if site.range.start < host.start || site.range.end > host.end || site.landing == 0 {
-            continue;
-        }
-        let end = sites
-            .get(index + 1)
-            .map_or(host.end, |next| next.range.start.min(host.end));
-        edits.push(site.clear(found[REVOKE].start, end)?);
-    }
+
     step.finish(format!(
         "RVA 0x{:08X}；{used}/{} 字节；{PREFIX}",
         host.start - image.base(),
@@ -536,21 +438,6 @@ pub fn prepare(
         found[VIEW].start - image.base()
     ));
     Ok(edits)
-}
-
-fn add(
-    code: &mut CodeAssembler,
-    frame: &Frame,
-    result: Slot,
-    storage: Slot,
-    tip: Slot,
-    target: u64,
-) -> Result<()> {
-    code.lea(rdi, frame.parent(result)?)?;
-    code.mov(rsi, qword_ptr(frame.parent(storage)?))?;
-    code.lea(rdx, frame.parent(tip)?)?;
-    code.call(target)?;
-    Ok(())
 }
 
 fn sender(image: &Image<'_>, body: &[Instruction]) -> Result<u64> {
@@ -676,7 +563,7 @@ fn summary(
             .filter(|instruction| {
                 instruction.ip() > body[notify].ip()
                     && instruction.code() == Code::Mov_r64_rm64
-                    && instruction.op0_register() == receiver
+                    && preserved(instruction.op0_register())
                     && instruction.memory_base() == compare[1].memory_base()
                     && instruction.memory_displacement64() as i64 == message.server
             })
@@ -698,7 +585,10 @@ fn summary(
     let mut code = CodeAssembler::new(64)?;
     code.mov(rdi, register(receiver)?)?;
     code.add_instruction(*continuation)?;
-    code.mov(qword_ptr(session.add(24).memory()?), register(receiver)?)?;
+    code.mov(
+        qword_ptr(session.add(24).memory()?),
+        register(continuation.op0_register())?,
+    )?;
     code.lea(rsi, session.memory()?)?;
     code.call(refresh)?;
     code.jmp(continuation.next_ip())?;
@@ -836,9 +726,25 @@ fn view(
         .rposition(|instruction| instruction.code() == Code::Call_rel32_64)
         .ok_or("找不到视图项类型转换")?;
     let view_type = literal(&body, cast, Register::RDX)?;
+    let wide = image.imports()?.remove("_wmemchr").unwrap_or_default();
     let mut accessors = BTreeSet::new();
     for candidate in references.get(view_type).ok_or("找不到消息视图类型引用")? {
         let code = image.instructions(candidate)?;
+        let tests = code
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                i.code() == Code::Call_rel32_64 && wide.contains(&i.near_branch_target())
+            })
+            .collect::<Vec<_>>();
+        if tests.len() == 2
+            && tests.iter().all(|(i, _)| {
+                argument(&code, *i, Register::EDX)
+                    .is_ok_and(|v| v.code() == Code::Mov_r32_imm32 && v.immediate32() == 4)
+            })
+        {
+            accessors.insert(candidate.start);
+        }
         let filters: Vec<_> = code
             .iter()
             .enumerate()

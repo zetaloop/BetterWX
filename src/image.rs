@@ -81,10 +81,6 @@ pub struct ExceptionSite {
 }
 
 impl ExceptionSite {
-    pub fn clear(&self, function: u64, end: u64) -> Result<Edit> {
-        self.edit(function, self.range.start..end, 0)
-    }
-
     pub fn edit(&self, function: u64, range: Range<u64>, landing: u64) -> Result<Edit> {
         let mut bytes = Vec::new();
         for mut value in [
