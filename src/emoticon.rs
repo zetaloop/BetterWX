@@ -1407,19 +1407,30 @@ fn filename(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     output.finish()
 }
 
-fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
+fn clipboard(image: &Image<'_>, native: &Native, emoticon: u64) -> Result<Vec<Edit>> {
     let mut output = Body::new(image, &native.copy)?;
     let body = output.original.clone();
-    let index = call(&body, native.image_check)? + 1;
+    let check = call(&body, native.image_check)?;
+    let message = argument(&body, check, Register::RSI)?;
+    let index = check + 1;
     if body[index].mnemonic() != Mnemonic::Mov
         || body[index].op0_register() != Register::BL
         || body[index].op1_register() != Register::AL
+        || message.code() != Code::Lea_r64_m
+        || message.memory_base() != Register::RCX
+        || message.memory_index() != Register::None
+        || message.memory_displacement64() as i64 != native.message_field
     {
         return Err("无法识别剪贴板图片标志".into());
     }
+    let source = position(&body, message.ip())?;
     let mut code = CodeAssembler::new(64)?;
-    compare(&mut code, dword_ptr(rsi))?;
+    code.lea(rax, ptr(Register::RIP) + emoticon)?;
+    code.cmp(qword_ptr(rcx), rax)?;
     code.sete(bl)?;
+    code.add_instruction(message)?;
+    output.replace(source..source + 1, &mut code)?;
+    let mut code = CodeAssembler::new(64)?;
     code.or(bl, al)?;
     output.replace(index..index + 1, &mut code)?;
     output.finish()
@@ -1643,8 +1654,12 @@ fn slots(image: &Image<'_>, method: u64, references: &References) -> Result<Vec<
     Ok(found)
 }
 
-fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {
-    let (emoticon, _) = table(image, native.menu.start, references)?;
+fn click(
+    image: &Image<'_>,
+    native: &Native,
+    references: &References,
+    emoticon: u64,
+) -> Result<Vec<Edit>> {
     let (_, slot) = table(image, native.click.start, references)?;
     let address = emoticon + slot;
     let original = pointed(image, address)?;
@@ -1938,14 +1953,15 @@ impl Analysis for Scan {
     ) -> Result<Vec<Mode>> {
         let native = Native::find(image, &self.symbols, references)?;
         let step = progress.activity("准备表情补丁");
-        let mut edits = click(image, &native, references)?;
+        let (emoticon, _) = table(image, native.menu.start, references)?;
+        let mut edits = click(image, &native, references, emoticon)?;
         edits.extend(preview(image, &native, references)?);
         edits.extend(menu(image, &native)?);
         edits.extend(encoder(image, &native)?);
         edits.extend(convert(image, &native)?);
         edits.extend(worker(image, &native, references)?);
         edits.extend(filename(image, &native)?);
-        edits.extend(clipboard(image, &native)?);
+        edits.extend(clipboard(image, &native, emoticon)?);
         edits.extend(schedule(image, &native)?);
         step.finish(format!("{} 处修改", edits.len()));
         Ok(vec![Mode::enabled(edits)])
