@@ -264,14 +264,14 @@ pub fn prepare(
             .filter(|instruction| {
                 instruction.ip() < first_call
                     && instruction.code() == Code::Mov_rm64_r64
-                    && instruction.op0_kind() == OpKind::Memory
                     && instruction.op1_register() == Register::RDI
+                    && (instruction.op0_kind() == OpKind::Memory
+                        || frame.saved.contains(&instruction.op0_register()))
             })
-            .map(Slot::from)
-            .collect::<Result<Vec<_>>>()?,
+            .collect(),
         "撤回输出位置",
     )?;
-    let (flag, cleanup) = unique(
+    let (flag_base, flag, cleanup) = unique(
         root[added..]
             .windows(2)
             .filter(|window| {
@@ -280,7 +280,13 @@ pub fn prepare(
                     && window[1].op0_register() == Register::RDI
                     && Slot::from(&window[1]).is_ok_and(|slot| slot == tip)
             })
-            .map(|window| (window[0].memory_displacement64() as i64, window[1].ip()))
+            .map(|window| {
+                (
+                    window[0].memory_base(),
+                    window[0].memory_displacement64() as i64,
+                    window[1].ip(),
+                )
+            })
             .collect(),
         "撤回提示结果清理",
     )?;
@@ -302,9 +308,16 @@ pub fn prepare(
     let host = start..end;
     let prefix = end - PREFIX.len() as u64;
     let mut code = CodeAssembler::new(64)?;
-    code.mov(rax, qword_ptr(output.memory()?))?;
-    code.mov(byte_ptr(rax), 0)?;
-    code.mov(byte_ptr(rax + flag), 0)?;
+    let output = if output.op0_kind() == OpKind::Memory {
+        code.mov(rax, qword_ptr(Slot::from(output)?.memory()?))?;
+        rax
+    } else if output.op0_register() == flag_base {
+        register(flag_base)?
+    } else {
+        return Err("撤回结果的写入对象与输出参数不符".into());
+    };
+    code.mov(byte_ptr(output), 0)?;
+    code.mov(byte_ptr(output + flag), 0)?;
     code.jmp(cleanup)?;
     let mut bytes = code.assemble(start)?;
     let keep = start + bytes.len() as u64;
