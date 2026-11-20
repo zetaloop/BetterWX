@@ -601,6 +601,25 @@ impl<'a> Image<'a> {
         let segments: Vec<_> = file.segments().collect();
         let mut commands = file.macho_load_commands()?;
         while let Some(command) = commands.next()? {
+            if let Some(info) = command.dyld_info()? {
+                use object::Endian;
+                for rebase in info.rebases(endian, file.data(), 8)? {
+                    let rebase = rebase?;
+                    if rebase.kind != macho::REBASE_TYPE_POINTER {
+                        continue;
+                    }
+                    let segment = segments
+                        .get(usize::from(rebase.segment_index))
+                        .ok_or("找不到重定位指针数据段")?;
+                    let slot = segment
+                        .address()
+                        .checked_add(rebase.segment_offset)
+                        .ok_or("指针地址溢出")?;
+                    let bytes = segment.data_range(slot, 8)?.ok_or("重定位指针超出数据段")?;
+                    pointers.insert(slot, endian.read_u64(bytes.try_into()?));
+                }
+                continue;
+            }
             if command.cmd() != macho::LC_DYLD_CHAINED_FIXUPS {
                 continue;
             }

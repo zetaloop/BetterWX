@@ -63,7 +63,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
         BinaryFormat::MachO => {
             let mut names = names.to_vec();
             names.extend([GET, VIEW, SERVICE]);
-            xlog::literals(image, &names, progress)
+            xlog::methods(image, &names, progress)
         }
         _ => Err("无法分析该映像的登录流程".into()),
     }
