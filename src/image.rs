@@ -81,6 +81,58 @@ pub struct ExceptionSite {
 }
 
 impl ExceptionSite {
+    pub fn table(
+        function: u64,
+        records: Range<usize>,
+        sites: impl IntoIterator<Item = (Range<u64>, u64, u64)>,
+    ) -> Result<Edit> {
+        let mut values = Vec::new();
+        for (r, pad, action) in sites {
+            if !r.is_empty() {
+                values.extend([
+                    r.start - function,
+                    r.end - r.start,
+                    if pad == 0 { 0 } else { pad - function },
+                    action,
+                ]);
+            }
+        }
+        let mut widths = values
+            .iter()
+            .map(|v| ((64 - v.leading_zeros()).max(1) as usize).div_ceil(7))
+            .collect::<Vec<_>>();
+        let mut left = records
+            .len()
+            .checked_sub(widths.iter().sum())
+            .ok_or("异常调用表的空间不足")?;
+        // Keep the action table at its original address without overflowing a ULEB128 field.
+        while left != 0 {
+            let before = left;
+            for n in &mut widths {
+                if *n < 10 {
+                    *n += 1;
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+            if left == before {
+                return Err("异常调用表无法原位编码".into());
+            }
+        }
+        let mut bytes = Vec::with_capacity(records.len());
+        for (mut v, n) in values.into_iter().zip(widths) {
+            for i in 0..n {
+                bytes.push((v as u8 & 127) | if i + 1 < n { 128 } else { 0 });
+                v >>= 7;
+            }
+        }
+        Ok(Edit {
+            range: records,
+            bytes,
+        })
+    }
     pub fn edit(&self, function: u64, range: Range<u64>, landing: u64) -> Result<Edit> {
         let mut bytes = Vec::new();
         for mut value in [
