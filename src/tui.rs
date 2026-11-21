@@ -744,7 +744,6 @@ fn coexist(
     prepared: &[feature::Prepared],
     patch: &feature::Prepared,
 ) -> Result<()> {
-    let directory = crate::coexist::directory(&store.target)?;
     let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
     let mut pending = false;
@@ -760,7 +759,7 @@ fn coexist(
         let mut items = vec![support];
         if enabled {
             for letter in (b'A'..=b'Z').map(char::from) {
-                let path = directory.join(letter.to_string());
+                let path = crate::coexist::entry(&store.target, letter)?;
                 let state = crate::coexist::exists(&path);
                 let exists = state.as_ref().is_ok_and(|exists| *exists);
                 items.push(Item {
@@ -778,7 +777,7 @@ fn coexist(
                         "未创建".to_owned()
                     },
                     detail: state.err().map_or_else(
-                        || store::display(&path.join("Weixin.exe")),
+                        || store::display(&crate::coexist::launch_path(&path)),
                         |error| error.to_string(),
                     ),
                 });
@@ -814,7 +813,7 @@ fn coexist(
         }
         pending = false;
         let letter = char::from(b'A' + selected as u8 - 1);
-        let path = directory.join(letter.to_string());
+        let path = crate::coexist::entry(&store.target, letter)?;
         let exists = match crate::coexist::exists(&path) {
             Ok(exists) => exists,
             Err(error) => {

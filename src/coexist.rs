@@ -62,7 +62,8 @@ pub fn letter(value: &str) -> Result<char> {
     Ok(char::from(value.to_ascii_uppercase()))
 }
 
-pub fn directory(target: &Path) -> Result<PathBuf> {
+#[cfg(not(target_os = "macos"))]
+pub fn entry(target: &Path, letter: char) -> Result<PathBuf> {
     let directory = target
         .parent()
         .and_then(Path::parent)
@@ -73,9 +74,24 @@ pub fn directory(target: &Path) -> Result<PathBuf> {
     if !metadata.is_file() {
         return Err("Weixin.exe 不是文件".into());
     }
-    Ok(directory.to_owned())
+    Ok(directory.join(letter.to_string()))
 }
 
+#[cfg(target_os = "macos")]
+pub fn entry(target: &Path, letter: char) -> Result<PathBuf> {
+    let bundle = crate::install::bundle(target)?;
+    let mut name = bundle.file_stem().ok_or("找不到微信应用名称")?.to_owned();
+    name.push(format!("{letter}.app"));
+    Ok(bundle.with_file_name(name))
+}
+pub fn launch_path(entry: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        entry.to_owned()
+    } else {
+        entry.join("Weixin.exe")
+    }
+}
+#[cfg(not(target_os = "macos"))]
 pub fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -104,7 +120,7 @@ pub fn remove(path: &Path, progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn remove(_path: &Path, _progress: &Progress) -> Result<()> {
     Err("删除共存入口需要 Windows".into())
 }
@@ -194,9 +210,84 @@ pub fn create(path: &Path, progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn create(_path: &Path, _progress: &Progress) -> Result<()> {
     Err("创建共存入口需要 Windows".into())
+}
+
+#[cfg(target_os = "macos")]
+const SCRIPT: &str =
+    "#!/bin/sh\nname=${0##*/}\n\"${0%/*}/../../../${name%?}.app/Contents/MacOS/WeChat\" \"$@\" &\n";
+
+#[cfg(target_os = "macos")]
+fn script(entry: &Path) -> Result<PathBuf> {
+    Ok(entry
+        .join("Contents/MacOS")
+        .join(entry.file_stem().ok_or("入口缺少名称")?))
+}
+
+#[cfg(target_os = "macos")]
+pub fn exists(entry: &Path) -> Result<bool> {
+    let file = script(entry)?;
+    for p in [
+        entry,
+        file.parent().unwrap().parent().unwrap(),
+        file.parent().unwrap(),
+        &file,
+    ] {
+        match fs::symlink_metadata(p) {
+            Err(e) if p == entry && e.kind() == ErrorKind::NotFound => return Ok(false),
+            Ok(m) if if p == file { m.is_file() } else { m.is_dir() } => (),
+            Err(e) => return Err(e.into()),
+            _ => return Err(format!("{} 不是共存入口", store::display(entry)).into()),
+        }
+    }
+    if fs::read(&file)? != SCRIPT.as_bytes() {
+        return Err(format!("{} 不是共存入口", store::display(entry)).into());
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn create(entry: &Path, progress: &Progress) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let file = script(entry)?;
+    let step = progress.activity("创建共存入口");
+    progress.check()?;
+    fs::create_dir(entry)?;
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(file)?
+        .write_all(SCRIPT.as_bytes())?;
+    step.finish(store::display(entry));
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+pub fn remove(entry: &Path, progress: &Progress) -> Result<()> {
+    if !exists(entry)? {
+        return Err(format!("{} 不存在", store::display(entry)).into());
+    }
+    let file = script(entry)?;
+    let mac = file.parent().unwrap();
+    let contents = mac.parent().unwrap();
+    for (dir, child) in [(entry, contents), (contents, mac), (mac, file.as_path())] {
+        for item in fs::read_dir(dir)? {
+            if item?.path() != child {
+                return Err(format!("{} 含有其他文件", store::display(dir)).into());
+            }
+        }
+    }
+    let step = progress.activity("删除共存入口");
+    progress.check()?;
+    fs::remove_file(&file)?;
+    for dir in [mac, contents, entry] {
+        fs::remove_dir(dir)?;
+    }
+    step.finish(store::display(entry));
+    Ok(())
 }
 
 struct Scan {

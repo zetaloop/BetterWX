@@ -172,8 +172,7 @@ fn run() -> Result<()> {
     })?;
     let progress = Progress::default();
     if remove {
-        let directory = coexist::directory(&path.canonicalize()?)?;
-        let entry = directory.join(entry.ok_or("缺少入口字母")?.to_string());
+        let entry = coexist::entry(&path.canonicalize()?, entry.ok_or("缺少入口字母")?)?;
         coexist::remove(&entry, &progress)?;
         println!("已删除入口：{}", store::display(&entry));
         return Ok(());
@@ -275,12 +274,12 @@ fn run() -> Result<()> {
                 if !patch.state(&store).enabled() {
                     return Err("启用所选版本的共存支持后可创建入口".into());
                 }
-                let path = coexist::directory(&store.target)?.join(letter.to_string());
+                let path = coexist::entry(&store.target, letter)?;
                 if coexist::exists(&path)? {
                     return Err(format!("{} 已存在", store::display(&path)).into());
                 }
                 coexist::create(&path, &progress)?;
-                println!("入口：{}", store::display(&path.join("Weixin.exe")));
+                println!("入口：{}", store::display(&coexist::launch_path(&path)));
                 return Ok(());
             }
             let enable = command == "enable";
