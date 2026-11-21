@@ -23,6 +23,15 @@ pub const FEATURE: Feature = Feature {
 };
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
+    if image.format() == object::BinaryFormat::MachO {
+        let mut symbols = crate::xlog::methods(
+            image,
+            &["UpdateAccessibleEnable", "accessible_util.cc"],
+            progress,
+        )?;
+        symbols.remove("accessible_util.cc");
+        return Ok(symbols);
+    }
     let keys = image.find(KEY, KEY.as_bytes(), progress)?;
     if keys.is_empty() {
         return Err("找不到无障碍配置键".into());
@@ -44,6 +53,55 @@ fn scan(_symbols: Symbols) -> Box<dyn Analysis> {
     })
 }
 
+fn setter(image: &Image<'_>, target: u64) -> Result<Option<u64>> {
+    if image.architecture() == object::Architecture::Aarch64 {
+        use crate::image::arm64::instructions;
+        use exarmo_aarch64::{Mnemonic, Operand};
+        let ops = instructions(image, &(target..target + 12))?;
+        let [page, store, ret] = ops.as_slice() else {
+            return Ok(None);
+        };
+        if page.mnemonic() == Mnemonic::Adrp
+            && store.mnemonic() == Mnemonic::Strb
+            && store.register(0).is_some_and(|r| r.num() == 0)
+            && ret.word == 0xd65f03c0
+            && let Some(mem) = store.memory()
+            && page.register(0).is_some_and(|r| r.num() == mem.base)
+            && let Some(Operand::Label { offset, pc }) = page.instruction.operands().get(1)
+        {
+            return Ok(pc
+                .target(page.address, *offset, 64)
+                .checked_add_signed(mem.offset));
+        }
+        return Ok(None);
+    }
+    let bytes = image.data(target, 16)?;
+    let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
+    let mut store = decoder.decode();
+    let mac = image.format() == object::BinaryFormat::MachO;
+    let framed = mac && store.code() == Code::Push_r64 && store.op0_register() == Register::RBP;
+    if framed {
+        let frame = decoder.decode();
+        if frame.op0_register() != Register::RBP
+            || frame.op1_register() != Register::RSP
+            || frame.mnemonic() != iced_x86::Mnemonic::Mov
+        {
+            return Ok(None);
+        }
+        store = decoder.decode();
+    }
+    if framed {
+        let pop = decoder.decode();
+        if pop.code() != Code::Pop_r64 || pop.op0_register() != Register::RBP {
+            return Ok(None);
+        }
+    }
+    Ok((store.code() == Code::Mov_rm8_r8
+        && store.op1_register() == if mac { Register::DIL } else { Register::CL }
+        && store.is_ip_rel_memory_operand()
+        && decoder.decode().code() == Code::Retnq)
+        .then(|| store.ip_rel_memory_address()))
+}
 impl Analysis for Scan {
     fn visit(
         &mut self,
@@ -52,28 +110,32 @@ impl Analysis for Scan {
         _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        for instruction in image.instructions(function)? {
-            if !matches!(
-                instruction.code(),
-                Code::Call_rel32_64 | Code::Jmp_rel32_64 | Code::Jmp_rel8_64
-            ) {
-                continue;
-            }
-            let target = instruction.near_branch_target();
+        let targets = if image.architecture() == object::Architecture::X86_64 {
+            image
+                .instructions(function)?
+                .into_iter()
+                .filter(|i| {
+                    matches!(
+                        i.code(),
+                        Code::Call_rel32_64 | Code::Jmp_rel32_64 | Code::Jmp_rel8_64
+                    )
+                })
+                .map(|i| i.near_branch_target())
+                .collect()
+        } else {
+            image
+                .calls(function)?
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect::<Vec<_>>()
+        };
+        for target in targets {
             if !self.calls.insert(target) {
                 continue;
             }
             progress.check()?;
-            let bytes = image.data(target, 16)?;
-            let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
-            let store = decoder.decode();
-            let ret = decoder.decode();
-            if store.code() == Code::Mov_rm8_r8
-                && store.op1_register() == Register::CL
-                && store.is_ip_rel_memory_operand()
-                && ret.code() == Code::Retnq
-            {
-                self.setters.insert((target, store.ip_rel_memory_address()));
+            if let Some(flag) = setter(image, target)? {
+                self.setters.insert((target, flag));
             }
         }
         if self.setters.len() > 1 {
@@ -90,18 +152,25 @@ impl Analysis for Scan {
         }
         let step = progress.activity("准备补丁");
         let offset = image.offset(address)?;
-        let instruction =
-            Decoder::with_ip(64, image.data(address, 16)?, address, DecoderOptions::NONE).decode();
-        step.finish(format!(
-            "RVA 0x{:08X}；{:02X} → C3；{} → ret",
-            address - image.base(),
-            image.data(address, 1)?[0],
-            assembly(image.data(address, instruction.len())?, address),
-        ));
+        let bytes = if image.architecture() == object::Architecture::Aarch64 {
+            step.finish(format!("RVA 0x{:08X}；ret", address - image.base()));
+            0xd65f03c0u32.to_le_bytes().to_vec()
+        } else {
+            let instruction =
+                Decoder::with_ip(64, image.data(address, 16)?, address, DecoderOptions::NONE)
+                    .decode();
+            step.finish(format!(
+                "RVA 0x{:08X}；{:02X} → C3；{} → ret",
+                address - image.base(),
+                image.data(address, 1)?[0],
+                assembly(image.data(address, instruction.len())?, address)
+            ));
+            vec![0xc3]
+        };
         self.emitted = true;
         Ok(vec![Edit {
-            range: offset..offset + 1,
-            bytes: vec![0xc3],
+            range: offset..offset + bytes.len(),
+            bytes,
         }])
     }
 
