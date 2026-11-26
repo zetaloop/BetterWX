@@ -386,9 +386,12 @@ impl Store {
                     self.files[target].backup(progress)?;
                 }
                 let targets: Vec<_> = contents
-                    .keys()
-                    .filter(|target| !signatures.contains(target))
-                    .cloned()
+                    .iter()
+                    .filter(|(target, content)| {
+                        !signatures.contains(target)
+                            && content.data != Data::from(self.files[*target].original.clone())
+                    })
+                    .map(|(target, _)| target.clone())
                     .collect();
                 Some((signatures, targets))
             }

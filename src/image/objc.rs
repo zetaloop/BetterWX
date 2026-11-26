@@ -45,6 +45,66 @@ pub fn selectors(image: &Image<'_>, chains: Chains<'_>, name: &str) -> Result<Ve
     Ok(matches)
 }
 
+pub fn method(
+    image: &Image<'_>,
+    chains: Chains<'_>,
+    class: &std::ffi::CStr,
+    selector: &std::ffi::CStr,
+) -> Result<Range<u64>> {
+    let (start, classes) = image.section("__objc_classlist")?;
+    let pointer = |address| -> Result<u64> {
+        resolved(chains, address, image.data(address, 8)?.try_into()?)
+            .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
+    };
+    let class = class.to_bytes_with_nul();
+    let wanted = selector.to_bytes_with_nul();
+    for (_, address) in slots(chains, start, classes) {
+        let info = pointer(address + 32)? & !7;
+        let name = pointer(info + 24)?;
+        if image.data(name, class.len()).ok() != Some(class) {
+            continue;
+        }
+        let methods = pointer(info + 32)?;
+        let header = image.data(methods, 8)?;
+        let flags = u32::from_le_bytes(header[..4].try_into()?);
+        let count = u32::from_le_bytes(header[4..].try_into()?);
+        let stride = u64::from(flags & 0xfffc);
+        for i in 0..u64::from(count) {
+            let entry = methods + 8 + i * stride;
+            let (name, imp) = if flags >> 31 != 0 {
+                let bytes = image.data(entry, 12)?;
+                let relative = |at: usize| -> Result<u64> {
+                    Ok((entry + at as u64)
+                        .checked_add_signed(i64::from(i32::from_le_bytes(
+                            bytes[at..at + 4].try_into()?,
+                        )))
+                        .ok_or("方法地址溢出")?)
+                };
+                let address = relative(0)?;
+                (
+                    if flags & 0x4000_0000 == 0 {
+                        pointer(address)?
+                    } else {
+                        address
+                    },
+                    relative(8)?,
+                )
+            } else {
+                (pointer(entry)?, pointer(entry + 16)?)
+            };
+            if image.data(name, wanted.len()).ok() == Some(wanted) {
+                return image
+                    .function(imp)?
+                    .filter(|f| f.start == imp)
+                    .ok_or_else(|| {
+                        format!("找不到方法 {} 的函数入口", selector.to_string_lossy()).into()
+                    });
+            }
+        }
+    }
+    Err(format!("找不到方法 {}", selector.to_string_lossy()).into())
+}
+
 pub fn import(imports: &Symbols, stubs: &Range<u64>, name: &str, stub: bool) -> Result<u64> {
     let mut sites = imports
         .get(name)

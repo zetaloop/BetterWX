@@ -15,60 +15,6 @@ use crate::{
     progress::Step,
 };
 
-const LOAD: &str = "nsImageFromQtResource:";
-
-fn method(image: &Image<'_>, chains: objc::Chains<'_>) -> Result<Range<u64>> {
-    let (start, classes) = image.section("__objc_classlist")?;
-    let pointer = |address| -> Result<u64> {
-        objc::resolved(chains, address, image.data(address, 8)?.try_into()?)
-            .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
-    };
-    let class = b"StatusBarController\0";
-    for (_, address) in objc::slots(chains, start, classes) {
-        let info = pointer(address + 32)? & !7;
-        let name = pointer(info + 24)?;
-        if image.data(name, class.len()).ok() != Some(class) {
-            continue;
-        }
-        let methods = pointer(info + 32)?;
-        let header = image.data(methods, 8)?;
-        let flags = u32::from_le_bytes(header[..4].try_into()?);
-        let count = u32::from_le_bytes(header[4..].try_into()?);
-        let stride = u64::from(flags & 0xfffc);
-        for i in 0..u64::from(count) {
-            let entry = methods + 8 + i * stride;
-            let (name, imp) = if flags >> 31 != 0 {
-                let bytes = image.data(entry, 12)?;
-                let relative = |at: usize| -> Result<u64> {
-                    Ok((entry + at as u64)
-                        .checked_add_signed(i64::from(i32::from_le_bytes(
-                            bytes[at..at + 4].try_into()?,
-                        )))
-                        .ok_or("方法地址溢出")?)
-                };
-                let address = relative(0)?;
-                (
-                    if flags & 0x4000_0000 == 0 {
-                        pointer(address)?
-                    } else {
-                        address
-                    },
-                    relative(8)?,
-                )
-            } else {
-                (pointer(entry)?, pointer(entry + 16)?)
-            };
-            if image.data(name, LOAD.len() + 1).ok() == Some(b"nsImageFromQtResource:\0") {
-                return image
-                    .function(imp)?
-                    .filter(|f| f.start == imp)
-                    .ok_or_else(|| "找不到菜单栏图标读取函数".into());
-            }
-        }
-    }
-    Err("找不到菜单栏图标读取方法".into())
-}
-
 struct Native {
     append: u64,
     utf8: Vec<u64>,
@@ -119,7 +65,12 @@ struct PathCode {
 
 pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edit; 2])> {
     let chains = image.chained_pointers()?;
-    let f = method(image, chains)?;
+    let f = objc::method(
+        image,
+        chains,
+        c"StatusBarController",
+        c"nsImageFromQtResource:",
+    )?;
     let api = Native::read(image, chains)?;
     let path = match image.architecture() {
         Architecture::X86_64 => x64(image, &f, &api)?,
@@ -165,7 +116,7 @@ pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edi
         return Err("无法识别图标的模板参数".into());
     }
     step.record(format!(
-        "StatusBarController::{LOAD}；RVA {:#x}",
+        "StatusBarController::nsImageFromQtResource:；RVA {:#x}",
         f.start - image.base()
     ));
     Ok((

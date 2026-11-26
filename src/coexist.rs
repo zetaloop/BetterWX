@@ -25,6 +25,11 @@ use crate::{
     xlog,
 };
 
+mod ipc;
+mod launch;
+mod lock;
+mod scope;
+
 const INIT: &str = "kernel::datapathutil::InitDirs";
 const OTHER: &str = "kernel::service::NativeIpcService::ForwardExistedProcessExceptSelf";
 const WINDOW: &str = "xWechatWindow";
@@ -225,6 +230,7 @@ pub use bundle::{create, exists, remove};
 
 struct Scan {
     symbols: Symbols,
+    found: BTreeMap<&'static str, Range<u64>>,
     emitted: bool,
 }
 
@@ -257,17 +263,30 @@ fn address(symbols: &Symbols, name: &str) -> Result<u64> {
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
-    let mut symbols = xlog::find(image, &[INIT, OTHER], progress)?;
-    let values = [WINDOW, MUTEX, CLASS]
-        .into_iter()
-        .map(|name| (name, wide(name)))
-        .chain(
-            KEYS.iter()
-                .map(|&name| (name, name.bytes().chain([0]).collect())),
-        );
+    let (mut symbols, mut values) = match image.format() {
+        object::BinaryFormat::Pe => (
+            xlog::find(image, &[INIT, OTHER], progress)?,
+            [WINDOW, MUTEX, CLASS]
+                .map(|name| (name, wide(name)))
+                .to_vec(),
+        ),
+        object::BinaryFormat::MachO => (
+            xlog::methods(image, &launch::METHODS, progress)?,
+            Vec::new(),
+        ),
+        _ => return Err("无法分析该映像的共存入口".into()),
+    };
+    values.extend(
+        KEYS.iter()
+            .map(|&name| (name, name.bytes().chain([0]).collect())),
+    );
     symbols.extend(image.find_many(values, progress)?);
-    for name in [WINDOW, MUTEX].into_iter().chain(KEYS.iter().copied()) {
+    for &name in KEYS {
         address(&symbols, name)?;
+    }
+    if image.format() == object::BinaryFormat::Pe {
+        address(&symbols, WINDOW)?;
+        address(&symbols, MUTEX)?;
     }
     Ok(symbols)
 }
@@ -276,6 +295,7 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
     Box::new(Scan {
         symbols,
         emitted: false,
+        found: BTreeMap::new(),
     })
 }
 
@@ -283,38 +303,62 @@ impl Analysis for Scan {
     fn visit(
         &mut self,
         image: &Image<'_>,
-        _function: &Range<u64>,
+        function: &Range<u64>,
         references: &References,
         progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        let mut found = BTreeMap::new();
-        for &name in FUNCTIONS {
-            let matches = functions(name, &self.symbols, references);
-            if matches.len() > 1 {
+        let mach = image.format() == object::BinaryFormat::MachO;
+        let names = if mach { launch::FUNCTIONS } else { FUNCTIONS };
+        for &name in names {
+            let candidates = functions(name, &self.symbols, references);
+            if !candidates.contains_key(&function.start) {
+                continue;
+            }
+            if mach {
+                if launch::matches(name, function.start, &self.symbols, references) {
+                    crate::image::locate(&mut self.found, name, function, image, progress)?;
+                }
+            } else if self
+                .found
+                .insert(name, function.clone())
+                .is_some_and(|f| f != *function)
+            {
                 return Err(format!("无法唯一定位{name}").into());
             }
-            if let Some(function) = matches.values().next().cloned() {
-                found.insert(name, function);
-            }
         }
-        if self.emitted || found.len() != FUNCTIONS.len() {
+        if mach {
+            launch::acquisition(
+                image,
+                &self.symbols,
+                references,
+                &mut self.found,
+                function,
+                progress,
+            )?;
             return Ok(Vec::new());
         }
-        let edits = prepare(image, &self.symbols, &found, progress)?;
+        if self.emitted || self.found.len() != names.len() {
+            return Ok(Vec::new());
+        }
+        let edits = prepare(image, &self.symbols, &self.found, progress)?;
         self.emitted = true;
         Ok(edits)
     }
 
     fn finish(
         self: Box<Self>,
-        _image: &Image<'_>,
-        _references: &References,
-        _progress: &Progress,
+        image: &Image<'_>,
+        references: &References,
+        progress: &Progress,
     ) -> Result<Vec<Mode>> {
-        if !self.emitted {
+        let edits = if self.emitted {
+            Vec::new()
+        } else if image.format() == object::BinaryFormat::MachO {
+            launch::prepare(image, &self.symbols, &self.found, references, progress)?
+        } else {
             return Err("找不到完整的共存初始化流程".into());
-        }
-        Ok(vec![Mode::enabled(Vec::new())])
+        };
+        Ok(vec![Mode::enabled(edits)])
     }
 }
 

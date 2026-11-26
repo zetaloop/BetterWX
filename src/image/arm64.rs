@@ -120,6 +120,55 @@ impl Op {
     }
 }
 
+pub fn unused_saved(body: &[Op], live: Range<u64>) -> Result<u8> {
+    let stack_pair = |op: Op| {
+        matches!(op.register(0), Some(Reg::X(_)))
+            && matches!(op.register(1), Some(Reg::X(_)))
+            && matches!(op.instruction.operands().get(2), Some(Operand::Mem(m)) if m.base.num()==31)
+    };
+    body.iter()
+        .take_while(|op| op.address < live.start)
+        .filter(|op| op.mnemonic() == Mnemonic::Stp && stack_pair(**op))
+        .flat_map(|op| [op.register(0), op.register(1)])
+        .flatten()
+        .map(|reg| reg.num())
+        .find(|&n| {
+            let mut saved = 0;
+            let mut restored = false;
+            (19..29).contains(&n)
+                && body.iter().all(|&op| {
+                    let used = op.instruction.operands().iter().any(|v| match v {
+                        Operand::Reg(r) => r.reg.num() == n,
+                        Operand::Mem(m) => {
+                            m.base.num() == n
+                                || matches!(m.offset, Offset::Reg { reg, .. } if reg.num()==n)
+                        }
+                        _ => false,
+                    });
+                    if !used {
+                        return true;
+                    }
+                    if !stack_pair(op) {
+                        return false;
+                    }
+                    match op.mnemonic() {
+                        Mnemonic::Stp if op.address < live.start => {
+                            saved += 1;
+                            true
+                        }
+                        Mnemonic::Ldp if op.address >= live.end => {
+                            restored = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                && saved == 1
+                && restored
+        })
+        .ok_or_else(|| "找不到原函数已保存的空闲寄存器".into())
+}
+
 pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Op>> {
     image
         .data(function.start, (function.end - function.start) as usize)?
