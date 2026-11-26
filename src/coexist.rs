@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    io::ErrorKind,
     ops::Range,
     path::{Path, PathBuf},
 };
+
+#[cfg(not(target_os = "macos"))]
+use std::{fs, io::ErrorKind};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, OpKind, Register,
@@ -14,12 +15,14 @@ use iced_x86::{
     },
 };
 
+#[cfg(not(target_os = "macos"))]
+use crate::store;
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{Image, References, Symbols, functions, strings},
     progress::Progress,
-    store, xlog,
+    xlog,
 };
 
 const INIT: &str = "kernel::datapathutil::InitDirs";
@@ -126,7 +129,7 @@ pub fn remove(_path: &Path, _progress: &Progress) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn create(path: &Path, progress: &Progress) -> Result<()> {
+pub fn create(_target: &Path, path: &Path, progress: &Progress) -> Result<()> {
     use std::{
         fs::OpenOptions,
         io,
@@ -211,84 +214,14 @@ pub fn create(path: &Path, progress: &Progress) -> Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn create(_path: &Path, _progress: &Progress) -> Result<()> {
+pub fn create(_target: &Path, _path: &Path, _progress: &Progress) -> Result<()> {
     Err("创建共存入口需要 Windows".into())
 }
 
 #[cfg(target_os = "macos")]
-const SCRIPT: &str =
-    "#!/bin/sh\nname=${0##*/}\n\"${0%/*}/../../../${name%?}.app/Contents/MacOS/WeChat\" \"$@\" &\n";
-
+mod bundle;
 #[cfg(target_os = "macos")]
-fn script(entry: &Path) -> Result<PathBuf> {
-    Ok(entry
-        .join("Contents/MacOS")
-        .join(entry.file_stem().ok_or("入口缺少名称")?))
-}
-
-#[cfg(target_os = "macos")]
-pub fn exists(entry: &Path) -> Result<bool> {
-    let file = script(entry)?;
-    for p in [
-        entry,
-        file.parent().unwrap().parent().unwrap(),
-        file.parent().unwrap(),
-        &file,
-    ] {
-        match fs::symlink_metadata(p) {
-            Err(e) if p == entry && e.kind() == ErrorKind::NotFound => return Ok(false),
-            Ok(m) if if p == file { m.is_file() } else { m.is_dir() } => (),
-            Err(e) => return Err(e.into()),
-            _ => return Err(format!("{} 不是共存入口", store::display(entry)).into()),
-        }
-    }
-    if fs::read(&file)? != SCRIPT.as_bytes() {
-        return Err(format!("{} 不是共存入口", store::display(entry)).into());
-    }
-    Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-pub fn create(entry: &Path, progress: &Progress) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let file = script(entry)?;
-    let step = progress.activity("创建共存入口");
-    progress.check()?;
-    fs::create_dir(entry)?;
-    fs::create_dir_all(file.parent().unwrap())?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(file)?
-        .write_all(SCRIPT.as_bytes())?;
-    step.finish(store::display(entry));
-    Ok(())
-}
-#[cfg(target_os = "macos")]
-pub fn remove(entry: &Path, progress: &Progress) -> Result<()> {
-    if !exists(entry)? {
-        return Err(format!("{} 不存在", store::display(entry)).into());
-    }
-    let file = script(entry)?;
-    let mac = file.parent().unwrap();
-    let contents = mac.parent().unwrap();
-    for (dir, child) in [(entry, contents), (contents, mac), (mac, file.as_path())] {
-        for item in fs::read_dir(dir)? {
-            if item?.path() != child {
-                return Err(format!("{} 含有其他文件", store::display(dir)).into());
-            }
-        }
-    }
-    let step = progress.activity("删除共存入口");
-    progress.check()?;
-    fs::remove_file(&file)?;
-    for dir in [mac, contents, entry] {
-        fs::remove_dir(dir)?;
-    }
-    step.finish(store::display(entry));
-    Ok(())
-}
+pub use bundle::{create, exists, remove};
 
 struct Scan {
     symbols: Symbols,

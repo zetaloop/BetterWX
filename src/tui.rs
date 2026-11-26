@@ -832,7 +832,7 @@ fn coexist(
                 if exists {
                     crate::coexist::remove(&path, progress)
                 } else {
-                    crate::coexist::create(&path, progress)
+                    crate::coexist::create(&store.target, &path, progress)
                 }
             },
         );

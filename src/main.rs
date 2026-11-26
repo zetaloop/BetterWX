@@ -278,7 +278,7 @@ fn run() -> Result<()> {
                 if coexist::exists(&path)? {
                     return Err(format!("{} 已存在", store::display(&path)).into());
                 }
-                coexist::create(&path, &progress)?;
+                coexist::create(&store.target, &path, &progress)?;
                 println!("入口：{}", store::display(&coexist::launch_path(&path)));
                 return Ok(());
             }
