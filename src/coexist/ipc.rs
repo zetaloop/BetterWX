@@ -101,24 +101,7 @@ pub fn prepare(
     let arm = image.architecture() == object::Architecture::Aarch64;
     let import = |n| objc::import(imports, &range, n, true);
     let sel = |n| objc::selectors(image, chains, n);
-    let (base, data) = image.section("__cfstring")?;
-    let cf = |str: &std::ffi::CStr| -> Result<u64> {
-        let mut vs = Vec::new();
-        for (i, b) in data.as_chunks::<32>().0.iter().enumerate() {
-            let o = base + i as u64 * 32;
-            if u64::from_le_bytes(b[24..].try_into()?) == str.to_bytes().len() as u64
-                && let Some(a) = objc::resolved(chains, o + 16, b[16..24].try_into()?)
-                && image.data(a, str.to_bytes_with_nul().len()).ok()
-                    == Some(str.to_bytes_with_nul())
-            {
-                vs.push(o);
-            }
-        }
-        let [a] = vs[..] else {
-            return Err(format!("无法唯一定位通知常量 {str:?}").into());
-        };
-        Ok(a)
-    };
+    let cf = |s| objc::string(image, chains, s);
     let init = objc::method(image, chains, c"NotificationDelegate", c"initWithCallback:")?;
     let receive = objc::method(
         image,

@@ -1,4 +1,4 @@
-use super::{KEYS, address, ipc, lock, scope};
+use super::{KEYS, address, ipc, lock, notice, scope};
 use crate::{
     Result,
     feature::Edit,
@@ -17,7 +17,16 @@ const LOCK: &str = "LockWechat";
 const UNLOCK: &str = "UnlockWechat";
 const MANAGER: &str = "lock_manager.cc";
 
-pub(super) const METHODS: [&str; 5] = [START, FILE, LOCK, UNLOCK, MANAGER];
+pub(super) const METHODS: [&str; 8] = [
+    START,
+    FILE,
+    LOCK,
+    UNLOCK,
+    MANAGER,
+    notice::LOGIN,
+    notice::LOGOUT,
+    notice::APPLICATION,
+];
 pub(super) const FUNCTIONS: &[&str] = &[START, LOCK, UNLOCK];
 
 pub(super) fn matches(name: &str, address: u64, symbols: &Symbols, refs: &References) -> bool {
@@ -161,5 +170,6 @@ pub(super) fn prepare(
     edits.extend(route);
     edits.extend(ipc::prepare(image, refs, root, &api, keys.first, channel)?);
     step.finish(format!("{START}；RVA 0x{:08X}", root.start - image.base()));
+    edits.extend(notice::prepare(image, refs, symbols, &api, keys.first)?);
     Ok(edits)
 }

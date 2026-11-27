@@ -45,6 +45,29 @@ pub fn selectors(image: &Image<'_>, chains: Chains<'_>, name: &str) -> Result<Ve
     Ok(matches)
 }
 
+pub fn string(image: &Image<'_>, chains: Chains<'_>, text: &std::ffi::CStr) -> Result<u64> {
+    let (base, data) = image.section("__cfstring")?;
+    let mut values = data
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let a = base + i as u64 * 32;
+            let count = u64::from_le_bytes(b[24..].try_into().ok()?);
+            if count != text.to_bytes().len() as u64 {
+                return None;
+            }
+            let p = resolved(chains, a + 16, b[16..24].try_into().ok()?)?;
+            (image.data(p, text.to_bytes_with_nul().len()).ok()? == text.to_bytes_with_nul())
+                .then_some(a)
+        });
+    values
+        .next()
+        .filter(|_| values.next().is_none())
+        .ok_or_else(|| format!("无法唯一定位通知常量 {text:?}").into())
+}
+
 pub fn method(
     image: &Image<'_>,
     chains: Chains<'_>,
@@ -125,16 +148,24 @@ pub fn arm_selector(image: &Image<'_>, body: &[arm64::Op], index: usize, send: u
     }
     let target = call.target?;
     if target == send {
-        return loaded_selector(&body[..index]);
+        return arm_pointer(&body[..index], 1);
     }
-    let (base, stubs) = image.section("__objc_stubs").ok()?;
-    let offset = usize::try_from(target.checked_sub(base)?).ok()?;
-    stubs.get(offset..offset.checked_add(8)?)?;
-    loaded_selector(&arm64::instructions(image, &(target..target.checked_add(8)?)).ok()?)
+    // Class-method stubs load the class into x0 before loading the selector into x1.
+    ["__objc_stubs", "__objc_clsstubs"]
+        .into_iter()
+        .find_map(|name| {
+            let (base, stubs) = image.section(name).ok()?;
+            let i = usize::try_from(target.checked_sub(base)?).ok()?;
+            stubs.get(i..i.checked_add(16)?)
+        })?;
+    arm_pointer(
+        &arm64::instructions(image, &(target..target.checked_add(16)?)).ok()?,
+        1,
+    )
 }
 
-fn loaded_selector(body: &[arm64::Op]) -> Option<u64> {
-    let index = arm64::argument(body, body.len(), 1).ok()?;
+pub fn arm_pointer(body: &[arm64::Op], register: u8) -> Option<u64> {
+    let index = arm64::argument(body, body.len(), register).ok()?;
     let load = body[index];
     if load.mnemonic() != Mnemonic::Ldr {
         return None;

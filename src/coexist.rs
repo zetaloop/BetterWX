@@ -28,6 +28,7 @@ use crate::{
 mod ipc;
 mod launch;
 mod lock;
+mod notice;
 mod scope;
 
 const INIT: &str = "kernel::datapathutil::InitDirs";
