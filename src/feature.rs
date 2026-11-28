@@ -604,7 +604,7 @@ fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()
     match patch.feature.id {
         id if id == sound::FEATURE.id => sound::initialize(store, patch, progress),
         id if id == icon::FEATURE.id => icon::initialize(store, patch, progress),
-        id if id == notify::FEATURE.id => notify::initialize(progress),
+        id if id == notify::FEATURE.id => notify::initialize(store, progress),
         _ => Ok(()),
     }
 }

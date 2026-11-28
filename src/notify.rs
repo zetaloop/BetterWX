@@ -7,8 +7,8 @@ use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
     code_asm::{
         AsmMemoryOperand, AsmRegister64, CodeAssembler, CodeLabel, al, byte_ptr, dword_ptr, eax,
-        ecx, edi, edx, ptr, qword_ptr, r8, r8d, r9, r9d, r10, r14, rax, rbx, rcx, rdi, rdx, rsi,
-        rsp, word_ptr, xmm0, xmm1,
+        ecx, edi, edx, ptr, qword_ptr, r8, r8d, r9, r9d, r14, rax, rbx, rcx, rdi, rdx, rsi, rsp,
+        word_ptr, xmm0, xmm1,
     },
 };
 
@@ -55,7 +55,7 @@ const STRING_DELETE: &str = "WindowsDeleteString";
 const STRING_BUFFER: &str = "WindowsGetStringRawBuffer";
 const MANAGER: &str = "Microsoft.Windows.AppNotifications.AppNotificationManager";
 const BUILDER: &str = "Microsoft.Windows.AppNotifications.Builder.AppNotificationBuilder";
-const FAMILY: &str = "Microsoft.WindowsAppRuntime.2_8wekyb3d8bbwe";
+const BOOTSTRAP: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
 const MANAGER_IID: [u8; 16] = [
     0x8d, 0x0d, 0xfc, 0x6c, 0xa3, 0x84, 0x92, 0x55, 0xb4, 0xc6, 0xe3, 0xe7, 0xe7, 0xc6, 0x80, 0xe4,
 ];
@@ -89,7 +89,7 @@ pub const FEATURE: Feature = Feature {
 };
 
 #[cfg(windows)]
-pub fn initialize(progress: &Progress) -> Result<()> {
+pub fn initialize(store: &crate::store::Store, progress: &Progress) -> Result<()> {
     use windows::{
         Foundation::Uri,
         Management::Deployment::{DeploymentOptions, PackageManager},
@@ -97,6 +97,8 @@ pub fn initialize(progress: &Progress) -> Result<()> {
         Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
         core::HSTRING,
     };
+
+    const FAMILY: &str = "Microsoft.WindowsAppRuntime.2_8wekyb3d8bbwe";
 
     struct Runtime;
 
@@ -132,7 +134,7 @@ pub fn initialize(progress: &Progress) -> Result<()> {
     let (_, framework) = frameworks
         .into_iter()
         .max_by_key(|(version, _)| *version)
-        .ok_or("找不到 Windows App Runtime")?;
+        .ok_or("系统通知需要 Windows App Runtime 2（x64），请安装后重新启用：\nhttps://learn.microsoft.com/windows/apps/windows-app-sdk/downloads")?;
     let registered = manager.FindPackagesByUserSecurityIdNamePublisher(
         &user,
         &HSTRING::from("MicrosoftCorporationII.WinAppRuntime.Singleton"),
@@ -140,26 +142,49 @@ pub fn initialize(progress: &Progress) -> Result<()> {
             "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
         ),
     )?;
-    if registered.First()?.HasCurrent()? {
-        return Ok(());
+    if !registered.First()?.HasCurrent()? {
+        let directory = framework.InstalledPath()?.to_string();
+        let uri = Uri::CreateUri(&HSTRING::from(format!(
+            "file:///{}/MSIX/Singleton.msix",
+            directory.replace('\\', "/"),
+        )))?;
+        let step = progress.activity("登记系统通知服务");
+        manager
+            .AddPackageAsync(&uri, None, DeploymentOptions::None)?
+            .join()?
+            .ExtendedErrorCode()?
+            .ok()?;
+        step.finish("系统通知服务");
     }
-    let directory = framework.InstalledPath()?.to_string();
-    let uri = Uri::CreateUri(&HSTRING::from(format!(
-        "file:///{}/MSIX/Singleton.msix",
-        directory.replace('\\', "/"),
-    )))?;
-    let step = progress.activity("登记系统通知服务");
-    manager
-        .AddPackageAsync(&uri, None, DeploymentOptions::None)?
-        .join()?
-        .ExtendedErrorCode()?
-        .ok()?;
-    step.finish("系统通知服务");
+    let directory = store
+        .target
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("找不到微信安装目录")?;
+    let launcher = directory.join("Weixin.exe");
+    if !launcher.is_file() {
+        return Err(format!("找不到 {}", crate::store::display(&launcher)).into());
+    }
+    let path = directory.join(BOOTSTRAP);
+    let bytes = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/Microsoft.WindowsAppRuntime.Bootstrap.dll"
+    ));
+    match std::fs::read(&path) {
+        Ok(current) if current == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let step = progress.activity("准备系统通知组件");
+    progress.check()?;
+    std::fs::write(&path, bytes)?;
+    step.finish(crate::store::display(&path));
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn initialize(_progress: &Progress) -> Result<()> {
+pub fn initialize(_store: &crate::store::Store, _progress: &Progress) -> Result<()> {
     Err("系统通知需要 Windows".into())
 }
 
@@ -1054,51 +1079,41 @@ fn runtime(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<
     let mut code = CodeAssembler::new(64)?;
     let mut constants = Constants::new(function.end);
     let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0x60)?;
+    let unwind = begin(&mut code, &saved, 0x20)?;
+    let mut error = code.create_label();
+    let mut unload = code.create_label();
     let mut done = code.create_label();
-    let mut free = code.create_label();
-    let kernel = constants.push(wide("kernelbase.dll"));
-    let family = constants.push(wide(FAMILY));
+    let library = constants.push(wide(BOOTSTRAP));
     code.mov(rbx, rcx)?;
-    code.mov(qword_ptr(rsp + 0x40), 0)?;
-    code.lea(rcx, relative(kernel))?;
-    code.call(relative(native.import("GetModuleHandleW")?))?;
+    code.lea(rcx, relative(library))?;
+    code.call(relative(native.import("LoadLibraryW")?))?;
     code.mov(rsi, rax)?;
-    native.proc(&mut code, &mut constants, rsi, "TryCreatePackageDependency")?;
-    code.xor(ecx, ecx)?;
-    code.lea(rdx, relative(family))?;
-    code.xor(r8d, r8d)?;
-    code.mov(r9d, 4)?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
-    code.mov(qword_ptr(rsp + 0x28), 0)?;
-    code.mov(qword_ptr(rsp + 0x30), 0)?;
-    code.lea(r10, ptr(rsp + 0x40))?;
-    code.mov(qword_ptr(rsp + 0x38), r10)?;
-    code.call(rax)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, free)?;
-    native.proc(&mut code, &mut constants, rsi, "AddPackageDependency")?;
-    code.mov(rcx, qword_ptr(rsp + 0x40))?;
+    code.test(rax, rax)?;
+    code.jz(error)?;
+    native.proc(&mut code, &mut constants, rsi, "MddBootstrapInitialize2")?;
+    code.test(rax, rax)?;
+    code.jz(error)?;
+    code.mov(ecx, 0x0002_0000)?;
     code.xor(edx, edx)?;
     code.xor(r8d, r8d)?;
-    code.lea(r9, ptr(rbx + 16))?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
+    code.xor(r9d, r9d)?;
     code.call(rax)?;
     code.mov(edi, eax)?;
-    native.proc(&mut code, &mut constants, rsi, "DeletePackageDependency")?;
-    code.mov(rcx, qword_ptr(rsp + 0x40))?;
-    code.call(rax)?;
-    code.set_label(&mut free)?;
-    code.cmp(qword_ptr(rsp + 0x40), 0)?;
-    code.je(done)?;
-    code.call(relative(native.import("GetProcessHeap")?))?;
-    code.mov(rcx, rax)?;
-    code.xor(edx, edx)?;
-    code.mov(r8, qword_ptr(rsp + 0x40))?;
-    code.call(relative(native.import("HeapFree")?))?;
+    hresult(&mut code, unload)?;
+    code.mov(qword_ptr(rbx + 16), rsi)?;
+    code.jmp(done)?;
+    code.set_label(&mut error)?;
+    code.call(relative(native.import("GetLastError")?))?;
+    code.mov(edi, eax)?;
+    code.or(edi, 0x8007_0000u32 as i32)?;
+    code.set_label(&mut unload)?;
+    code.test(rsi, rsi)?;
+    code.jz(done)?;
+    code.mov(rcx, rsi)?;
+    code.call(relative(native.import("FreeLibrary")?))?;
     code.set_label(&mut done)?;
     code.mov(eax, edi)?;
-    end(&mut code, &saved, 0x60)?;
+    end(&mut code, &saved, 0x20)?;
     finish(image, function, code, constants, &unwind)
 }
 
@@ -1396,7 +1411,6 @@ fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Ve
     let mut revoked = code.create_label();
     let mut unloaded = code.create_label();
     let mut cleared = code.create_label();
-    let kernel = constants.push(wide("kernelbase.dll"));
     code.mov(rbx, qword_ptr(rcx + native.state))?;
     code.test(rbx, rbx)?;
     code.jz(done)?;
@@ -1441,13 +1455,17 @@ fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Ve
     }
     code.lea(rcx, ptr(rbx + 40))?;
     code.call(native.registry.destroy_path)?;
-    code.cmp(qword_ptr(rbx + 16), 0)?;
-    code.je(free)?;
-    code.lea(rcx, relative(kernel))?;
-    code.call(relative(native.import("GetModuleHandleW")?))?;
-    native.proc(&mut code, &mut constants, rax, "RemovePackageDependency")?;
     code.mov(rcx, qword_ptr(rbx + 16))?;
+    code.test(rcx, rcx)?;
+    code.jz(free)?;
+    native.proc(&mut code, &mut constants, rcx, "MddBootstrapShutdown")?;
+    let mut unload = code.create_label();
+    code.test(rax, rax)?;
+    code.jz(unload)?;
     code.call(rax)?;
+    code.set_label(&mut unload)?;
+    code.mov(rcx, qword_ptr(rbx + 16))?;
+    code.call(relative(native.import("FreeLibrary")?))?;
     code.set_label(&mut free)?;
     code.mov(rcx, qword_ptr(rbx + 104))?;
     code.test(rcx, rcx)?;
