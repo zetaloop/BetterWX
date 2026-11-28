@@ -223,20 +223,86 @@ fn signature(_path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn sign(path: &Path, progress: &Progress) -> Result<()> {
+fn port_entitlements(entry: &File, enabled: bool) -> Result<NamedTempFile> {
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{
+        NSArray, NSDictionary, NSMutableDictionary, NSString, NSURL, ns_string,
+    };
+    use std::process::Command;
+
+    let file = NamedTempFile::new()?;
+    let url = NSURL::from_file_path(file.path()).ok_or("无法读取权限文件路径")?;
+    let mut original = None;
+    for image in crate::image::Image::parse(&entry.original)? {
+        let arch = match image.architecture() {
+            object::Architecture::Aarch64 => "arm64",
+            object::Architecture::X86_64 => "x86_64",
+            arch => return Err(format!("无法读取 {arch:?} 的签名权限").into()),
+        };
+        let output = Command::new("codesign")
+            .args(["-d", "--arch", arch, "--xml", "--entitlements"])
+            .arg(file.path())
+            .arg(&entry.backup)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_owned()
+                .into());
+        }
+        let values =
+            unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&url) }
+                .map_err(|e| e.to_string())?;
+        if original
+            .as_ref()
+            .is_some_and(|previous| previous != &values)
+        {
+            return Err("应用的架构切片具有不同的原始权限".into());
+        }
+        original = Some(values);
+    }
+    if enabled {
+        let values = original.ok_or("应用缺少原始权限")?;
+        let key = ns_string!("com.apple.security.temporary-exception.mach-lookup.local-name");
+        let name = ns_string!("com.tencent.xinWeChat");
+        let names = match values.objectForKey(key) {
+            Some(list) => {
+                let list = list
+                    .downcast_ref::<NSArray>()
+                    .ok_or("应用的端口权限不是数组")?;
+                if list.containsObject(name) {
+                    return Ok(file);
+                }
+                list.arrayByAddingObject(name)
+            }
+            None => NSArray::<AnyObject>::from_slice(&[name]),
+        };
+        let values = NSMutableDictionary::dictionaryWithDictionary(&values);
+        values.insert(key, &names);
+        unsafe { values.writeToURL_error(&url) }.map_err(|e| e.to_string())?;
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn sign(path: &Path, entitlements: Option<&Path>, progress: &Progress) -> Result<()> {
     use std::process::Command;
 
     let step = progress.activity("保存应用");
     step.detail(display(path));
-    let output = Command::new("codesign")
-        .args([
-            "--force",
-            "--sign",
-            "-",
-            "--preserve-metadata=identifier,entitlements,flags,runtime",
-        ])
-        .arg(path)
-        .output()?;
+    let mut command = Command::new("codesign");
+    command.args(["--force", "--sign", "-"]);
+    if let Some(file) = entitlements {
+        command
+            .args([
+                "--preserve-metadata=identifier,flags,runtime",
+                "--entitlements",
+            ])
+            .arg(file);
+    } else {
+        command.arg("--preserve-metadata=identifier,entitlements,flags,runtime");
+    }
+    let output = command.arg(path).output()?;
     if !output.status.success() {
         return Err(format!(
             "无法保存 {} 的签名：{}",
@@ -393,7 +459,16 @@ impl Store {
                     })
                     .map(|(target, _)| target.clone())
                     .collect();
-                Some((signatures, targets))
+                let primary = &self.files[&self.target];
+                let id = crate::coexist::FEATURE.id;
+                let active = contents
+                    .get(&self.target)
+                    .map_or(&primary.enabled, |c| &c.enabled)
+                    .contains_key(id);
+                let entitlements = (active || primary.enabled.contains_key(id))
+                    .then(|| port_entitlements(&self.files[&signatures[0]], active))
+                    .transpose()?;
+                Some((signatures, targets, entitlements))
             }
         };
         let mut changed = false;
@@ -408,18 +483,22 @@ impl Store {
                 changed |= differs;
             }
             #[cfg(target_os = "macos")]
-            if let Some((signatures, targets)) = signing {
+            if let Some((signatures, targets, entitlements)) = signing {
                 for target in targets {
                     progress.check()?;
                     refresh.insert(target.clone());
-                    sign(&target, progress)?;
+                    sign(&target, None, progress)?;
                 }
                 for target in &signatures {
                     self.files[target].check(progress)?;
                 }
                 progress.check()?;
                 refresh.extend(signatures);
-                sign(install::bundle(&self.target)?, progress)?;
+                sign(
+                    install::bundle(&self.target)?,
+                    entitlements.as_ref().map(|f| f.path()),
+                    progress,
+                )?;
             }
             Ok(())
         })();

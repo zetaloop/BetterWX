@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use exarmo_aarch64::{BranchKind, Mnemonic, Operand};
+use exarmo_aarch64::{BranchKind, Mnemonic, Operand, Reg};
 
 use super::{Image, Symbols, arm64};
 use crate::Result;
@@ -68,61 +68,97 @@ pub fn string(image: &Image<'_>, chains: Chains<'_>, text: &std::ffi::CStr) -> R
         .ok_or_else(|| format!("无法唯一定位通知常量 {text:?}").into())
 }
 
+pub fn class(image: &Image<'_>, chains: Chains<'_>, name: &std::ffi::CStr) -> Result<u64> {
+    let (start, classes) = image.section("__objc_classlist")?;
+    let pointer = |address| -> Result<u64> {
+        resolved(chains, address, image.data(address, 8)?.try_into()?)
+            .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
+    };
+    let wanted = name.to_bytes_with_nul();
+    let mut found = None;
+    for (_, address) in slots(chains, start, classes) {
+        let info = pointer(address + 32)? & !7;
+        if image.data(pointer(info + 24)?, wanted.len()).ok() == Some(wanted)
+            && found.replace(address).is_some()
+        {
+            return Err(format!("无法唯一定位类 {}", name.to_string_lossy()).into());
+        }
+    }
+    found.ok_or_else(|| format!("找不到类 {}", name.to_string_lossy()).into())
+}
+
 pub fn method(
     image: &Image<'_>,
     chains: Chains<'_>,
     class: &std::ffi::CStr,
     selector: &std::ffi::CStr,
 ) -> Result<Range<u64>> {
-    let (start, classes) = image.section("__objc_classlist")?;
+    Ok(method_record(image, chains, class, selector)?.0)
+}
+
+pub fn relative_method(
+    image: &Image<'_>,
+    chains: Chains<'_>,
+    class: &std::ffi::CStr,
+    selector: &std::ffi::CStr,
+) -> Result<(Range<u64>, u64)> {
+    let (function, relative) = method_record(image, chains, class, selector)?;
+    Ok((
+        function,
+        relative.ok_or("Objective-C 方法需要相对实现指针")?,
+    ))
+}
+
+fn method_record(
+    image: &Image<'_>,
+    chains: Chains<'_>,
+    class: &std::ffi::CStr,
+    selector: &std::ffi::CStr,
+) -> Result<(Range<u64>, Option<u64>)> {
     let pointer = |address| -> Result<u64> {
         resolved(chains, address, image.data(address, 8)?.try_into()?)
             .ok_or_else(|| format!("找不到 Objective-C 指针 {address:#x}").into())
     };
-    let class = class.to_bytes_with_nul();
     let wanted = selector.to_bytes_with_nul();
-    for (_, address) in slots(chains, start, classes) {
-        let info = pointer(address + 32)? & !7;
-        let name = pointer(info + 24)?;
-        if image.data(name, class.len()).ok() != Some(class) {
-            continue;
-        }
-        let methods = pointer(info + 32)?;
-        let header = image.data(methods, 8)?;
-        let flags = u32::from_le_bytes(header[..4].try_into()?);
-        let count = u32::from_le_bytes(header[4..].try_into()?);
-        let stride = u64::from(flags & 0xfffc);
-        for i in 0..u64::from(count) {
-            let entry = methods + 8 + i * stride;
-            let (name, imp) = if flags >> 31 != 0 {
-                let bytes = image.data(entry, 12)?;
-                let relative = |at: usize| -> Result<u64> {
-                    Ok((entry + at as u64)
-                        .checked_add_signed(i64::from(i32::from_le_bytes(
-                            bytes[at..at + 4].try_into()?,
-                        )))
-                        .ok_or("方法地址溢出")?)
-                };
-                let address = relative(0)?;
-                (
-                    if flags & 0x4000_0000 == 0 {
-                        pointer(address)?
-                    } else {
-                        address
-                    },
-                    relative(8)?,
-                )
-            } else {
-                (pointer(entry)?, pointer(entry + 16)?)
+    let address = self::class(image, chains, class)?;
+    let info = pointer(address + 32)? & !7;
+    let methods = pointer(info + 32)?;
+    let header = image.data(methods, 8)?;
+    let flags = u32::from_le_bytes(header[..4].try_into()?);
+    let count = u32::from_le_bytes(header[4..].try_into()?);
+    let stride = u64::from(flags & 0xfffc);
+    for i in 0..u64::from(count) {
+        let entry = methods + 8 + i * stride;
+        let (name, imp, field) = if flags >> 31 != 0 {
+            let bytes = image.data(entry, 12)?;
+            let relative = |at: usize| -> Result<u64> {
+                Ok((entry + at as u64)
+                    .checked_add_signed(i64::from(i32::from_le_bytes(
+                        bytes[at..at + 4].try_into()?,
+                    )))
+                    .ok_or("方法地址溢出")?)
             };
-            if image.data(name, wanted.len()).ok() == Some(wanted) {
-                return image
-                    .function(imp)?
-                    .filter(|f| f.start == imp)
-                    .ok_or_else(|| {
-                        format!("找不到方法 {} 的函数入口", selector.to_string_lossy()).into()
-                    });
-            }
+            let address = relative(0)?;
+            (
+                if flags & 0x4000_0000 == 0 {
+                    pointer(address)?
+                } else {
+                    address
+                },
+                relative(8)?,
+                Some(entry + 8),
+            )
+        } else {
+            (pointer(entry)?, pointer(entry + 16)?, None)
+        };
+        if image.data(name, wanted.len()).ok() == Some(wanted) {
+            return image
+                .function(imp)?
+                .filter(|f| f.start == imp)
+                .map(|f| (f, field))
+                .ok_or_else(|| {
+                    format!("找不到方法 {} 的函数入口", selector.to_string_lossy()).into()
+                });
         }
     }
     Err(format!("找不到方法 {}", selector.to_string_lossy()).into())
@@ -167,6 +203,12 @@ pub fn arm_selector(image: &Image<'_>, body: &[arm64::Op], index: usize, send: u
 pub fn arm_pointer(body: &[arm64::Op], register: u8) -> Option<u64> {
     let index = arm64::argument(body, body.len(), register).ok()?;
     let load = body[index];
+    if load.mnemonic() == Mnemonic::Mov
+        && matches!(load.register(0), Some(Reg::X(_)))
+        && matches!(load.register(1), Some(Reg::X(_)))
+    {
+        return arm_pointer(&body[..index], load.register(1)?.num());
+    }
     if load.mnemonic() != Mnemonic::Ldr {
         return None;
     }

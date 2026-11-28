@@ -717,6 +717,87 @@ impl<'a> Image<'a> {
         self.end
     }
 
+    pub fn bindings(&self) -> Result<Symbols> {
+        let mut found = Symbols::new();
+        let object::File::MachO64(file) = &self.file else {
+            return Ok(found);
+        };
+        let endian = file.endian();
+        let segments: Vec<_> = file.segments().collect();
+        let mut commands = file.macho_load_commands()?;
+        while let Some(command) = commands.next()? {
+            if let Some(info) = command.dyld_info()? {
+                for stream in [
+                    info.binds(endian, file.data(), 8)?,
+                    info.weak_binds(endian, file.data(), 8)?,
+                    info.lazy_binds(endian, file.data(), 8)?,
+                ] {
+                    for bind in stream {
+                        let bind = bind?;
+                        if bind.kind != macho::BIND_TYPE_POINTER || bind.addend != 0 {
+                            continue;
+                        }
+                        let segment = segments
+                            .get(usize::from(bind.segment_index))
+                            .ok_or("找不到符号绑定数据段")?;
+                        if bind
+                            .segment_offset
+                            .checked_add(8)
+                            .is_none_or(|end| end > segment.size())
+                        {
+                            return Err("符号绑定超出数据段".into());
+                        }
+                        let address = segment
+                            .address()
+                            .checked_add(bind.segment_offset)
+                            .ok_or("符号绑定地址溢出")?;
+                        found
+                            .entry(std::str::from_utf8(bind.symbol)?.to_owned())
+                            .or_default()
+                            .push(address);
+                    }
+                }
+            } else if command.cmd() == macho::LC_DYLD_CHAINED_FIXUPS {
+                let command = command.data::<macho::LinkeditDataCommand<object::Endianness>>()?;
+                let fixups = command.chained_fixups(endian, file.data())?;
+                let symbols = fixups
+                    .imports(endian)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for chain in fixups.segments(endian)? {
+                    let chain = chain?;
+                    let segment = segments
+                        .get(chain.index() as usize)
+                        .ok_or("找不到链式绑定数据段")?;
+                    for fixup in chain.fixups(endian, self.base(), segment.data()?) {
+                        let (offset, fixup) = fixup?;
+                        let object::read::macho::Fixup::Bind(bind) = fixup else {
+                            continue;
+                        };
+                        let symbol = symbols
+                            .get(bind.ordinal as usize)
+                            .ok_or("找不到链式绑定符号")?;
+                        if symbol.addend.checked_add(i64::from(bind.addend)) != Some(0) {
+                            continue;
+                        }
+                        let address = segment
+                            .address()
+                            .checked_add(offset)
+                            .ok_or("符号绑定地址溢出")?;
+                        found
+                            .entry(std::str::from_utf8(symbol.name)?.to_owned())
+                            .or_default()
+                            .push(address);
+                    }
+                }
+            }
+        }
+        for addresses in found.values_mut() {
+            addresses.sort_unstable();
+            addresses.dedup();
+        }
+        Ok(found)
+    }
+
     pub fn imports(&self) -> Result<Symbols> {
         match &self.file {
             object::File::MachO64(file) => {

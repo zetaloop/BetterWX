@@ -1,455 +1,266 @@
 use super::*;
 use crate::image::{ExceptionSite, arm64};
 
-pub(super) const DELIVERED: &str = "removeDeliveredNotificationsInBackgroundThread:";
-pub(super) const PENDING: &str = "removePendingNotificationsInBackgroundThread:";
-
-struct Api {
-    slot: u64,
-    format: u64,
-    append: u64,
-    send: u64,
-    remove: [Vec<u64>; 2],
-    retain: u64,
-    release: u64,
-    autorelease: u64,
-    length: u64,
-    array: u64,
-    callbacks: u64,
-}
-
-// Direct calls with a nil receiver return the retained identifier; Objective-C callers remove it.
 pub(super) fn prepare(
     image: &Image<'_>,
     post: &Range<u64>,
-    o: &Origin,
+    origin: &Origin,
     imports: &Symbols,
-    slot: u64,
-) -> Result<(publish::Fields, i64, Vec<Edit>)> {
-    let chains = image.chained_pointers()?;
-    let remove = o.identifier.clone();
-    let (start, bytes) = image.section("__stubs")?;
-    let stubs = start..start + bytes.len() as u64;
+    target: u64,
+) -> Result<Vec<Edit>> {
+    let (base, stubs) = image.section("__stubs")?;
     let arm = image.architecture() == object::Architecture::Aarch64;
-    let target = |s| objc::import(imports, &stubs, s, true);
-    let api = Api {
-        slot,
-        format: objc::string(image, chains, c"%@:%d")?,
-        append: objc::selectors(image, chains, "stringByAppendingFormat:")?[0],
-        send: o.send,
-        remove: [
-            objc::selectors(image, chains, DELIVERED)?,
-            objc::selectors(image, chains, PENDING)?,
-        ],
-        retain: objc::import(imports, &stubs, "_objc_retain", arm)?,
-        release: objc::import(imports, &stubs, "_objc_release", arm)?,
-        autorelease: target("_objc_autorelease")?,
-        length: target("_CFStringGetLength")?,
-        array: target("_CFArrayCreate")?,
-        callbacks: objc::import(imports, &stubs, "_kCFTypeArrayCallBacks", false)?,
-    };
-    let (area, site, empty, call, mut body, saved) = if arm {
-        arm_code(image, post, &remove, &api)?
+    let retain = objc::import(
+        imports,
+        &(base..base + stubs.len() as u64),
+        "_objc_retain",
+        arm,
+    )?;
+    let selectors = objc::selectors(image, image.chained_pointers()?, "length")?;
+    let (area, call, invoke, bytes) = if arm {
+        aarch64(image, post, origin.send, retain, &selectors, target)?
     } else {
-        x64_code(image, post, &remove, &api)?
+        x64(image, post, retain, &selectors, target)?
     };
-    let (base, strings) = image.section("__cfstring")?;
-    if !(base..base + strings.len() as u64).contains(&empty) || image.data(empty + 24, 8)? != [0; 8]
-    {
-        return Err("找不到通知编号的原生空字符串".into());
+    if bytes.len() as u64 > area.end - area.start {
+        return Err("通知编号的原生参数空间不足".into());
     }
-    let clean = image.exception_sites(remove.start)?;
-    let mut edits = Vec::new();
-    let n = (remove.end - remove.start) as usize;
-    if body.len() > n {
-        return Err(format!("通知编号需要 {} 字节，可用 {n}", body.len()).into());
-    }
-    if arm {
-        while body.len() < n {
-            body.extend(0xd503201fu32.to_le_bytes());
+    let rows = image.exception_sites(post.start)?;
+    let state = rows
+        .iter()
+        .find(|row| row.range.contains(&call))
+        .filter(|row| row.landing != 0)
+        .ok_or("找不到通知编号的异常清理")?;
+    let mut parts: Vec<(Range<u64>, u64, u64)> = Vec::new();
+    let mut add = |range: Range<u64>, landing, action| {
+        if range.is_empty() {
+            return;
         }
-    } else {
-        body.resize(n, 0x90);
+        if let Some((previous, l, a)) = parts.last_mut()
+            && previous.end == range.start
+            && *l == landing
+            && *a == action
+        {
+            previous.end = range.end;
+        } else {
+            parts.push((range, landing, action));
+        }
+    };
+    for row in &rows {
+        add(
+            row.range.start..row.range.end.min(area.start),
+            row.landing,
+            row.action,
+        );
     }
-    let off = image.offset(remove.start)?;
-    edits.push(Edit {
-        range: off..off + n,
-        bytes: body,
-    });
-    let (first, last) = clean
-        .first()
-        .zip(clean.last())
-        .ok_or("缺少按编号移除通知的异常表")?;
-    edits.push(ExceptionSite::table(
-        remove.start,
-        first.record.start..last.record.end,
-        [(remove, 0, 0)],
-    )?);
-    Ok((
-        publish::Fields {
-            area,
-            construct: site,
-            code: call,
+    add(area.start..invoke.start, 0, 0);
+    add(invoke.clone(), state.landing, state.action);
+    add(invoke.end..area.end, 0, 0);
+    for row in &rows {
+        add(
+            row.range.start.max(area.end)..row.range.end,
+            row.landing,
+            row.action,
+        );
+    }
+    let offset = image.offset(area.start)?;
+    Ok(vec![
+        Edit {
+            range: offset..offset + bytes.len(),
+            bytes,
         },
-        saved,
-        edits,
-    ))
+        ExceptionSite::table(
+            post.start,
+            rows.first().unwrap().record.start..rows.last().unwrap().record.end,
+            parts,
+        )?,
+    ])
 }
 
-type Encoding = (Range<u64>, u64, u64, Vec<u8>, Vec<u8>, i64);
+type Code = (Range<u64>, u64, Range<u64>, Vec<u8>);
 
-fn x64_code(
+fn aarch64(
     image: &Image<'_>,
     post: &Range<u64>,
-    remove: &Range<u64>,
-    api: &Api,
-) -> Result<Encoding> {
-    use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register::*, code_asm::*};
-    let bad = "通知编号的对象或栈布局不匹配";
-    let p = image.instructions(post)?;
-    let length = objc::selectors(image, image.chained_pointers()?, "length")?;
-    let pos = p
-        .iter()
-        .position(|q| q.is_ip_rel_memory_operand() && length.contains(&q.ip_rel_memory_address()))
-        .ok_or(bad)?;
-    let site = pos
-        + p[pos..]
-            .iter()
-            .position(|q| q.mnemonic() == Mnemonic::Call)
-            .ok_or(bad)?;
-    let test = site + 2;
-    if p[pos - 1].op0_register() != R12
-        || p[pos - 1].op1_register() != RAX
-        || p[site + 1].op0_register() != RCX
-        || p[site + 1].op1_register() != R12
-        || p[test].mnemonic() != Mnemonic::Test
-        || p[test + 1].mnemonic() != Mnemonic::Jne
-    {
-        return Err(bad.into());
-    }
-    let join = p
-        .binary_search_by_key(&p[test + 1].near_branch_target(), Instruction::ip)
-        .map_err(|_| bad)?;
-    let save = p[join];
-    let empty = p[join - 1];
-    if save.mnemonic() != Mnemonic::Mov
-        || save.memory_base() != RBP
-        || save.op1_register() != RCX
-        || empty.mnemonic() != Mnemonic::Lea
-        || !empty.is_ip_rel_memory_operand()
-        || empty.op0_register() != RCX
-        || !p[test + 2..join].iter().any(|q| {
-            q.mnemonic() == Mnemonic::Call
-                && q.is_ip_rel_memory_operand()
-                && q.ip_rel_memory_address() == api.release
-        })
-    {
-        return Err(bad.into());
-    }
-    let empty = empty.ip_rel_memory_address();
-    let area = p[pos].ip()..save.next_ip();
-    if p.iter().any(|q| {
-        !area.contains(&q.ip())
-            && (q.is_jcc_short_or_near() || q.is_jmp_short_or_near())
-            && (area.start + 1..area.end).contains(&q.near_branch_target())
-    }) {
-        return Err(bad.into());
-    }
-    let mut c = CodeAssembler::new(64)?;
-    for q in &p[pos + 1..site] {
-        if q.mnemonic() != Mnemonic::Mov {
-            return Err(bad.into());
-        }
-        if q.op0_kind() == OpKind::Memory && q.memory_base() == RBP {
-            c.add_instruction(*q)?;
-        } else if !(q.op0_register() == RDI && q.op1_register() == RAX) {
-            return Err(bad.into());
-        }
-    }
-    c.mov(rdx, r12)?;
-    c.xor(edi, edi)?;
-    c.call(remove.start)?;
-    c.mov(qword_ptr(rbp + save.memory_displacement64() as i64), rax)?;
-    c.mov(rdi, r12)?;
-    let rip = super::super::relative;
-    c.add_instruction(Instruction::with1(Code::Call_rm64, rip(api.release))?)?;
-    let call = c.assemble(area.start)?;
-
-    let b = image.instructions(remove)?;
-    let reg = b
-        .iter()
-        .position(|q| {
-            q.mnemonic() == Mnemonic::Mov && q.op0_register() == RDI && q.op1_register() == RDX
-        })
-        .ok_or(bad)?;
-    let guard = b[..reg]
-        .iter()
-        .find(|q| q.op0_register() == RAX && q.is_ip_rel_memory_operand())
-        .ok_or(bad)?
-        .ip_rel_memory_address();
-    if !b[..reg]
-        .iter()
-        .any(|q| q.op0_register() == R14 && q.op1_register() == RDI)
-        || !b[..reg]
-            .iter()
-            .any(|q| q.mnemonic() == Mnemonic::Push && q.op0_register() == R15)
-    {
-        return Err(bad.into());
-    }
-    let g = b
-        .iter()
-        .rposition(|q| q.is_ip_rel_memory_operand() && q.ip_rel_memory_address() == guard)
-        .ok_or(bad)?;
-    if b[g + 2].mnemonic() != Mnemonic::Cmp
-        || b[g + 2].memory_base() != RBP
-        || b[g + 3].mnemonic() != Mnemonic::Jne
-    {
-        return Err(bad.into());
-    }
-    let ret = b[g + 4..]
-        .iter()
-        .position(|q| q.mnemonic() == Mnemonic::Ret)
-        .ok_or(bad)?
-        + g
-        + 4;
-    if !b[ret + 1].is_call_near()
-        || !api.remove.iter().all(|sel| {
-            b.iter()
-                .any(|q| q.is_ip_rel_memory_operand() && sel.contains(&q.ip_rel_memory_address()))
-        })
-    {
-        return Err(bad.into());
-    }
-    let mut c = CodeAssembler::new(64)?;
-    let (mut make, mut publish, mut done, mut fail) = (
-        c.create_label(),
-        c.create_label(),
-        c.create_label(),
-        c.create_label(),
-    );
-    let load = |c: &mut CodeAssembler, r, a| {
-        c.add_instruction(Instruction::with2(Code::Mov_r64_rm64, r, rip(a))?)
-    };
-    let addr = |c: &mut CodeAssembler, r, a| {
-        c.add_instruction(Instruction::with2(Code::Lea_r64_m, r, rip(a))?)
-    };
-    c.mov(rbx, rdx)?;
-    load(&mut c, R15, api.send)?;
-    c.test(r14, r14)?;
-    c.jz(make)?;
-    c.test(rbx, rbx)?;
-    c.jz(done)?;
-    c.mov(rdi, rbx)?;
-    c.call(api.length)?;
-    c.test(rax, rax)?;
-    c.jz(done)?;
-    c.set_label(&mut make)?;
-    addr(&mut c, RDI, empty)?;
-    c.test(rbx, rbx)?;
-    c.cmovz(rbx, rdi)?;
-    c.mov(rcx, rbx)?;
-    load(&mut c, RAX, api.slot)?;
-    c.movzx(r8d, byte_ptr(rax))?;
-    addr(&mut c, RDX, api.format)?;
-    load(&mut c, RSI, api.append)?;
-    c.xor(eax, eax)?;
-    c.call(r15)?;
-    c.test(r14, r14)?;
-    c.jz(publish)?;
-    c.test(rax, rax)?;
-    c.jz(done)?;
-    c.mov(qword_ptr(rsp), rax)?;
-    c.xor(edi, edi)?;
-    c.mov(rsi, rsp)?;
-    c.mov(edx, 1)?;
-    load(&mut c, RCX, api.callbacks)?;
-    c.call(api.array)?;
-    c.mov(rdi, rax)?;
-    c.call(api.autorelease)?;
-    c.mov(rbx, rax)?;
-    c.test(rbx, rbx)?;
-    c.jz(done)?;
-    for s in &api.remove {
-        c.mov(rdi, r14)?;
-        c.mov(rdx, rbx)?;
-        load(&mut c, RSI, s[0])?;
-        c.call(r15)?;
-    }
-    c.jmp(done)?;
-    c.set_label(&mut publish)?;
-    c.mov(rdi, rax)?;
-    c.add_instruction(Instruction::with1(Code::Call_rm64, rip(api.retain))?)?;
-    c.set_label(&mut done)?;
-    load(&mut c, RCX, guard)?;
-    c.mov(rcx, qword_ptr(rcx))?;
-    c.cmp(
-        rcx,
-        qword_ptr(rbp + b[g + 2].memory_displacement64() as i64),
+    send: u64,
+    retain: u64,
+    selectors: &[u64],
+    target: u64,
+) -> Result<Code> {
+    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
+    use exarmo_aarch64::Mnemonic;
+    let body = arm64::instructions(image, post)?;
+    let pair = unique(
+        body.windows(2).enumerate().filter_map(|(i, ops)| {
+            ops.iter()
+                .all(|op| op.branch().target == Some(retain))
+                .then_some(i)
+        }),
+        "通知编号持有",
     )?;
-    c.jne(fail)?;
-    for q in &b[g + 4..=ret] {
-        c.add_instruction(*q)?;
+    let call = (pair + 2..body.len())
+        .find(|&i| {
+            objc::arm_selector(image, &body, i, send).is_some_and(|slot| selectors.contains(&slot))
+        })
+        .ok_or("找不到通知编号长度判断")?;
+    let bad = "通知编号的原生参数不匹配";
+    if body[pair - 1].word != 0xaa1603e0
+        || body[call + 1].word != 0xaa1603f7
+        || body[call + 2].mnemonic() != Mnemonic::Cbnz
+    {
+        return Err(bad.into());
     }
-    c.set_label(&mut fail)?;
-    c.call(b[ret + 1].near_branch_target())?;
-    let mut body = image
-        .data(remove.start, (b[reg].ip() - remove.start) as usize)?
-        .to_vec();
-    body.extend(c.assemble(b[reg].ip())?);
+    let end = body[call + 2].branch().target.ok_or(bad)?;
+    let start = body[pair - 1].address;
+    let area = start..end;
+    if body.iter().any(|op| {
+        !area.contains(&op.address)
+            && op
+                .branch()
+                .target
+                .is_some_and(|pc| (start + 1..end).contains(&pc))
+    }) {
+        return Err("通知编号存在额外入口".into());
+    }
+    let mut code = arm64::Assembler::new(start as usize);
+    dynasm!(code;.arch aarch64;mov x0,x22;mov x22,xzr);
+    let invoke = start + code.offset().0 as u64;
+    dynasm!(code;.arch aarch64;bl extern target as usize
+        ;mov x22,x0;bl extern retain as usize;mov x23,x0
+        ;b extern end as usize);
     Ok((
         area,
-        p[site].ip(),
-        empty,
-        call,
-        body,
-        save.memory_displacement64() as i64,
+        body[call].address,
+        invoke..invoke + 4,
+        code.finalize()?,
     ))
 }
 
-fn arm_code(
+fn x64(
     image: &Image<'_>,
     post: &Range<u64>,
-    remove: &Range<u64>,
-    api: &Api,
-) -> Result<Encoding> {
-    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use exarmo_aarch64::{Mnemonic, Operand};
-    let bad = "通知编号的原生分派不匹配";
-    let p = arm64::instructions(image, post)?;
-    let retained = p
-        .windows(2)
-        .position(|w| w.iter().all(|q| q.branch().target == Some(api.retain)))
-        .ok_or(bad)?;
-    let length = objc::selectors(image, image.chained_pointers()?, "length")?;
-    let i = (retained + 2..p.len())
-        .find(|&i| objc::arm_selector(image, &p, i, api.send).is_some_and(|a| length.contains(&a)))
-        .ok_or(bad)?;
-    if p[retained - 1].word != 0xaa1603e0
-        || p[i + 1].word != 0xaa1603f7
-        || p[i + 2].mnemonic() != Mnemonic::Cbnz
-    {
-        return Err(bad.into());
-    }
-    let end = p[i + 2].branch().target.ok_or(bad)?;
-    let j = p
-        .binary_search_by_key(&end, |q| q.address)
-        .map_err(|_| bad)?;
-    if p[j - 4].word != 0xaa1603e0
-        || p[j - 3].branch().target != Some(api.release)
-        || p[j - 2].mnemonic() != Mnemonic::Adrp
-        || p[j - 1].word & 0xffc003ff != 0x910002f7
-    {
-        return Err(bad.into());
-    }
-    let page = p[j - 2]
-        .instruction
-        .operands()
+    retain: u64,
+    selectors: &[u64],
+    target: u64,
+) -> Result<Code> {
+    use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register::*, code_asm::*};
+    let b = image.instructions(post)?;
+    let bad = "通知编号的原生参数不匹配";
+    let selector = b
         .iter()
-        .find_map(|op| {
-            if let Operand::Label { offset, pc } = op {
-                Some(pc.target(p[j - 2].address, *offset, 64))
-            } else {
-                None
-            }
+        .position(|op| {
+            op.is_ip_rel_memory_operand() && selectors.contains(&op.ip_rel_memory_address())
         })
         .ok_or(bad)?;
-    let empty = page + u64::from((p[j - 1].word >> 10) & 4095);
-    let area = p[retained + 2].address..end;
-    if p.iter().any(|q| {
-        !area.contains(&q.address)
-            && q.branch()
-                .target
-                .is_some_and(|a| (area.start + 1..area.end).contains(&a))
+    let call = selector
+        + b[selector..]
+            .iter()
+            .position(|op| op.mnemonic() == Mnemonic::Call)
+            .ok_or(bad)?;
+    let mut usage = iced_x86::InstructionInfoFactory::new();
+    let retained = b[..selector]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            (op.mnemonic() == Mnemonic::Call
+                && (op.is_ip_rel_memory_operand() && op.ip_rel_memory_address() == retain
+                    || matches!(op.op0_register(), RBX | R12 | R13 | R14 | R15)
+                        && b[..i]
+                            .iter()
+                            .rev()
+                            .find(|prior| {
+                                usage.info(prior).used_registers().iter().any(|used| {
+                                    used.register().full_register() == op.op0_register()
+                                        && matches!(
+                                            used.access(),
+                                            iced_x86::OpAccess::Write
+                                                | iced_x86::OpAccess::CondWrite
+                                                | iced_x86::OpAccess::ReadWrite
+                                                | iced_x86::OpAccess::ReadCondWrite
+                                        )
+                                })
+                            })
+                            .is_some_and(|def| {
+                                def.is_ip_rel_memory_operand()
+                                    && def.ip_rel_memory_address() == retain
+                            })))
+            .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    let calls = retained.last_chunk::<2>().ok_or(bad)?;
+    let input = b[calls[0] - 1];
+    if input.mnemonic() != Mnemonic::Mov
+        || input.op0_register() != RDI
+        || input.op1_kind() != OpKind::Register
+        || b[selector - 1].op0_register() != R12
+        || b[selector - 1].op1_register() != RAX
+        || b[call + 1].op0_register() != RCX
+        || b[call + 1].op1_register() != R12
+        || b[call + 2].mnemonic() != Mnemonic::Test
+        || b[call + 3].mnemonic() != Mnemonic::Jne
+    {
+        return Err(bad.into());
+    }
+    let end = b[call + 3].near_branch_target();
+    let join = b
+        .binary_search_by_key(&end, Instruction::ip)
+        .map_err(|_| bad)?;
+    let save = b[join];
+    if save.mnemonic() != Mnemonic::Mov || save.memory_base() != RBP || save.op1_register() != RCX {
+        return Err(bad.into());
+    }
+    let area = input.ip()..save.next_ip();
+    if b.iter().any(|op| {
+        !area.contains(&op.ip())
+            && (op.is_jcc_short_or_near() || op.is_jmp_short_or_near())
+            && (area.start + 1..area.end).contains(&op.near_branch_target())
     }) {
-        return Err(bad.into());
+        return Err("通知编号存在额外入口".into());
     }
-    let mut c = arm64::Assembler::new(area.start as usize);
-    dynasm!(c;.arch aarch64;mov x2,x22;mov x0,xzr;bl extern remove.start as usize;mov x23,x0;mov x0,x22;bl extern api.release as usize);
-    let call = c.finalize()?;
-    let b = arm64::instructions(image, remove)?;
-    let reg = b
-        .iter()
-        .position(|q| q.branch().target == Some(api.retain))
-        .ok_or(bad)?;
-    if b[reg - 1].word != 0xaa0203e0
-        || ![0xaa0203f3, 0xaa0003f4]
-            .into_iter()
-            .all(|w| b[..reg - 1].iter().any(|q| q.word == w))
-    {
-        return Err(bad.into());
-    }
-    let ret = b
-        .iter()
-        .position(|q| q.mnemonic() == Mnemonic::Ret)
-        .ok_or(bad)?;
-    let end = b[..ret]
-        .iter()
-        .rposition(|q| q.branch().target == Some(api.release))
-        .ok_or(bad)?
-        + 1;
-    if b[end].mnemonic() != Mnemonic::Ldr
-        || b[end]
-            .memory()
-            .is_none_or(|s| s.base != 31 || s.offset < 16)
-    {
-        return Err(bad.into());
-    }
-    let origin = b[reg - 1].address;
-    let mut c = arm64::Assembler::new(origin as usize);
-    let slot = api.slot;
-    let fmt = api.format;
-    let append = api.append;
-    let array = api.callbacks;
-    dynasm!(c;.arch aarch64;cbz x20,>make;cbz x19,>done;mov x0,x19;bl extern api.length as usize;cbz x0,>done
-        ;make:;adrp x0,extern (empty&!4095) as usize;add x0,x0,(empty&4095) as u32;cmp x19,0;csel x19,x0,x19,eq
-        ;adrp x8,extern (slot&!4095) as usize;ldr x8,[x8,(slot&4095) as u32];ldrb w8,[x8];stp x19,x8,[sp]
-        ;adrp x2,extern (fmt&!4095) as usize;add x2,x2,(fmt&4095) as u32
-        ;adrp x8,extern (append&!4095) as usize;ldr x1,[x8,(append&4095) as u32];bl extern api.send as usize
-        ;cbz x20,>publish;cbz x0,>done;str x0,[sp];mov x0,xzr;mov x1,sp;mov w2,1
-        ;adrp x8,extern (array&!4095) as usize;ldr x3,[x8,(array&4095) as u32];bl extern api.array as usize
-        ;bl extern api.autorelease as usize;cbz x0,>done;mov x19,x0);
-    for sels in &api.remove {
-        let j = unique(
-            (0..b.len()).filter(|&j| {
-                objc::arm_selector(image, &b, j, api.send).is_some_and(|a| sels.contains(&a))
-            }),
-            "通知移除调用",
-        )?;
-        let target = b[j].branch().target.ok_or(bad)?;
-        let s = sels[0];
-        dynasm!(c;.arch aarch64;mov x0,x20;mov x2,x19);
-        if target == api.send {
-            dynasm!(c;.arch aarch64;adrp x8,extern (s&!4095) as usize;ldr x1,[x8,(s&4095) as u32]);
+    let mut c = CodeAssembler::new(64)?;
+    c.add_instruction(input)?;
+    c.xor(r12d, r12d)?;
+    let mut slots = Vec::new();
+    for op in &b[selector + 1..call] {
+        if op.mnemonic() != Mnemonic::Mov {
+            return Err(bad.into());
         }
-        dynasm!(c;.arch aarch64;bl extern target as usize);
-    }
-    dynasm!(c;.arch aarch64;b >done;publish:;bl extern api.retain as usize;done:);
-    for q in &b[end..=ret] {
-        if q.mnemonic() == Mnemonic::Adrp {
-            let page = q
-                .instruction
-                .operands()
-                .iter()
-                .find_map(|o| match o {
-                    Operand::Label { offset, pc } => Some(pc.target(q.address, *offset, 64)),
-                    _ => None,
-                })
-                .ok_or(bad)?;
-            if q.register(0).is_none_or(|r| r.num() != 9) {
-                return Err(bad.into());
+        if op.op0_kind() == OpKind::Memory && op.memory_base() == RBP {
+            if op.op1_register() == RAX {
+                let slot = op.memory_displacement64() as i64;
+                slots.push(slot);
+                c.mov(qword_ptr(rbp + slot), 0)?;
+            } else {
+                c.add_instruction(*op)?;
             }
-            dynasm!(c;.arch aarch64;adrp x9,extern page as usize);
-        } else if q.word & 0xff00_001f == 0x5400_0001 {
-            dynasm!(c;.arch aarch64;b.ne >fail);
-        } else {
-            c.push_u32(q.word);
+        } else if !(op.op0_register() == RDI && op.op1_register() == RAX) {
+            return Err(bad.into());
         }
     }
-    let fail = b[ret + 1].branch().target.ok_or(bad)?;
-    dynasm!(c;.arch aarch64;fail:;bl extern fail as usize);
-    let mut body = image
-        .data(remove.start, (origin - remove.start) as usize)?
-        .to_vec();
-    body.extend(c.finalize()?);
-    Ok((area, p[i].address, empty, call, body, 0))
+    let mut invoke = c.create_label();
+    let mut after = c.create_label();
+    c.set_label(&mut invoke)?;
+    c.call(target)?;
+    c.set_label(&mut after)?;
+    c.mov(r12, rax)?;
+    for slot in slots {
+        c.mov(qword_ptr(rbp + slot), rax)?;
+    }
+    c.mov(rdi, rax)?;
+    c.add_instruction(Instruction::with1(
+        Code::Call_rm64,
+        super::super::relative(retain),
+    )?)?;
+    c.mov(qword_ptr(rbp + save.memory_displacement64() as i64), rax)?;
+    c.jmp(area.end)?;
+    let code = c.assemble_options(
+        area.start,
+        iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+    )?;
+    Ok((
+        area,
+        b[call].ip(),
+        code.label_ip(&invoke)?..code.label_ip(&after)?,
+        code.inner.code_buffer,
+    ))
 }

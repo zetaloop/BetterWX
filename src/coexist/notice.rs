@@ -6,10 +6,11 @@ use crate::{
     image::{Image, References, Symbols, functions, objc},
 };
 
+mod action;
+mod bridge;
 mod identifier;
 mod publish;
 mod queue;
-mod service;
 mod session;
 
 pub(super) const LOGIN: &str = "WeChatApplication Did Login";
@@ -18,7 +19,6 @@ pub(super) const APPLICATION: &str = "wechat_application.cc";
 
 struct Origin {
     keys: [u64; 2],
-    identifier: Range<u64>,
     metadata: u64,
     get: u64,
     send: u64,
@@ -49,12 +49,6 @@ fn origin(image: &Image<'_>, imports: &Symbols) -> Result<Origin> {
     let arm = image.architecture() == object::Architecture::Aarch64;
     Ok(Origin {
         keys: [key(c"chatname")?, key(c"unique_id")?],
-        identifier: objc::method(
-            image,
-            chains,
-            c"MMNotificationService",
-            c"removeNotificationByID:",
-        )?,
         metadata: objc::string(image, chains, c"metadata")?,
         get: objc::import(imports, &stub, "_objc_getAssociatedObject", true)?,
         send: objc::import(imports, &stub, "_objc_msgSend", arm)?,
@@ -87,14 +81,13 @@ pub(super) fn prepare(
         origin.keys,
         imports,
     )?;
-    edits.extend(service::prepare(image, &origin, imports)?);
     let post = objc::method(
         image,
         chains,
         c"MMNotificationService",
         c"postNotification:content:chatName:uniqueId:AllowReply:",
     )?;
-    edits.extend(publish::prepare(image, &post, &origin, imports, slot)?);
     edits.extend(queue::prepare(image, &post, &origin, imports)?);
+    edits.extend(bridge::prepare(image, refs, &origin, imports, post, slot)?);
     Ok(edits)
 }
