@@ -8,10 +8,11 @@ use std::{
 use std::{fs, io::ErrorKind};
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, OpKind, Register,
+    BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction, MemoryOperand,
+    Mnemonic, OpKind, Register,
     code_asm::{
-        CodeAssembler, al, byte_ptr, dl, dword_ptr, eax, ecx, edi, edx, esi, ptr, qword_ptr, r8d,
-        r9, r9d, r10, r11, rax, rbp, rcx, rdi, rdx, rsi, rsp, word_ptr,
+        CodeAssembler, al, byte_ptr, dl, dword_ptr, eax, ecx, edx, esi, ptr, qword_ptr, r8d, r9,
+        r9d, r10, r11, rax, rbp, rcx, rdi, rdx, rsi, rsp, word_ptr,
     },
 };
 
@@ -20,7 +21,7 @@ use crate::store;
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions, strings},
+    image::{Image, References, Symbols, argument, functions, strings},
     progress::Progress,
     xlog,
 };
@@ -519,19 +520,6 @@ fn forward(
 ) -> Result<Vec<Edit>> {
     let body = image.instructions(function)?;
     let pid = address(imports, "GetCurrentProcessId")?;
-    let classes: Vec<_> = body
-        .iter()
-        .filter(|instruction| {
-            instruction.code() == Code::Lea_r64_m
-                && instruction.op0_register() == Register::R8
-                && instruction.is_ip_rel_memory_operand()
-                && symbols[CLASS].contains(&instruction.ip_rel_memory_address())
-        })
-        .map(Instruction::ip_rel_memory_address)
-        .collect();
-    let [class] = classes[..] else {
-        return Err("无法定位消息窗口查找使用的窗口类".into());
-    };
     let candidates: Vec<_> = body
         .windows(3)
         .filter(|part| {
@@ -547,8 +535,8 @@ fn forward(
         return Err("无法定位其它实例的进程判断".into());
     };
     let found = candidate[2].near_branch_target();
-    let end = candidate[2].next_ip();
-    let missing: Vec<_> = body
+    let next = candidate[2].next_ip();
+    let checks: Vec<_> = body
         .windows(2)
         .filter(|part| {
             part[0].ip() < candidate[0].ip()
@@ -557,11 +545,45 @@ fn forward(
                 && part[0].op1_register() == Register::RSI
                 && matches!(part[1].code(), Code::Je_rel8_64 | Code::Je_rel32_64)
         })
-        .map(|part| part[1].near_branch_target())
+        .map(|part| part[0].ip())
         .collect();
-    let [missing] = missing[..] else {
+    let [check] = checks[..] else {
         return Err("无法定位消息窗口的查找结果".into());
     };
+    let find = address(imports, "FindWindowExW")?;
+    let enumerate = &body[body.partition_point(|q| q.ip() < next)..];
+    let lookup = enumerate
+        .iter()
+        .position(|q| q.flow_control() != FlowControl::Next)
+        .filter(|&i| {
+            let q = enumerate[i];
+            q.code() == Code::Call_rm64
+                && q.is_ip_rel_memory_operand()
+                && q.ip_rel_memory_address() == find
+        })
+        .ok_or("找不到原消息窗口枚举")?;
+    let parent = argument(enumerate, lookup, Register::RCX)?;
+    let class = crate::image::literal(enumerate, lookup, Register::R8)?;
+    let title = argument(enumerate, lookup, Register::R9)?;
+    let window = address(symbols, WINDOW)?;
+    let [result, resume, ..] = &enumerate[lookup + 1..] else {
+        return Err("找不到窗口枚举的后续操作".into());
+    };
+    if !matches!(
+        parent.op1_kind(),
+        OpKind::Immediate64 | OpKind::Immediate32to64
+    ) || parent.immediate(1) != (-3i64) as u64
+        || !symbols[CLASS].contains(&class)
+        || title.code() != Code::Lea_r64_m
+        || !title.is_ip_rel_memory_operand()
+        || title.ip_rel_memory_address() != window
+        || argument(enumerate, lookup, Register::RDX)?.op1_register() != Register::RSI
+        || result.mnemonic() != Mnemonic::Mov
+        || result.op0_register() != Register::RSI
+        || result.op1_register() != Register::RAX
+    {
+        return Err("无法识别原消息窗口枚举参数与结果".into());
+    }
     let begin = body
         .iter()
         .find(|instruction| {
@@ -572,35 +594,11 @@ fn forward(
         .ok_or("找不到消息窗口查找的函数入口")?
         .next_ip();
     let mut code = CodeAssembler::new(64)?;
-    let mut next = code.create_label();
+    let mut classify = code.create_label();
     let mut prefix = code.create_label();
-    code.add_instruction(Instruction::with1(Code::Call_rm64, relative(pid))?)?;
-    code.mov(edi, eax)?;
     code.xor(esi, esi)?;
-    code.set_label(&mut next)?;
-    code.mov(rcx, -3i64)?;
-    code.mov(rdx, rsi)?;
-    code.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::R8,
-        relative(class),
-    )?)?;
-    code.xor(r9d, r9d)?;
-    code.add_instruction(Instruction::with1(
-        Code::Call_rm64,
-        relative(address(imports, "FindWindowExW")?),
-    )?)?;
-    code.mov(rsi, rax)?;
-    code.test(rsi, rsi)?;
-    code.je(missing)?;
-    code.mov(rcx, rsi)?;
-    code.lea(rdx, ptr(rsp + 64))?;
-    code.add_instruction(Instruction::with1(
-        Code::Call_rm64,
-        relative(address(imports, "GetWindowThreadProcessId")?),
-    )?)?;
-    code.cmp(dword_ptr(rsp + 64), edi)?;
-    code.je(next)?;
+    code.jmp(next)?;
+    code.set_label(&mut classify)?;
     code.mov(rcx, rsi)?;
     code.lea(rdx, ptr(rsp + 32))?;
     code.mov(r8d, i32::try_from(WINDOW.len() + 2)?)?;
@@ -623,7 +621,7 @@ fn forward(
     code.add_instruction(Instruction::with2(
         Code::Lea_r64_m,
         Register::RDI,
-        relative(address(symbols, WINDOW)?),
+        relative(window),
     )?)?;
     code.mov(ecx, u32::try_from(WINDOW.len() - 1)?)?;
     code.repe().cmpsw()?;
@@ -631,19 +629,38 @@ fn forward(
     code.mov(rdi, r11)?;
     code.jne(next)?;
     code.jmp(found)?;
-    let mut bytes = code.assemble(begin)?;
-    let length = usize::try_from(end - begin)?;
-    if bytes.len() > length {
-        return Err("原消息窗口查找代码的空间不足".into());
+    let filter =
+        code.assemble_options(begin, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)?;
+    let mut other = CodeAssembler::new(64)?;
+    other.jne(filter.label_ip(&classify)?)?;
+    let mut any_title = CodeAssembler::new(64)?;
+    any_title.xor(r9d, r9d)?;
+    let mut validate = CodeAssembler::new(64)?;
+    validate.jmp(check)?;
+    let mut edits = Vec::new();
+    for (start, end, mut bytes) in [
+        (begin, check, filter.inner.code_buffer),
+        (candidate[2].ip(), next, other.assemble(candidate[2].ip())?),
+        (title.ip(), title.next_ip(), any_title.assemble(title.ip())?),
+        (
+            resume.ip(),
+            resume.next_ip(),
+            validate.assemble(resume.ip())?,
+        ),
+    ] {
+        let length = end
+            .checked_sub(start)
+            .filter(|&len| len >= bytes.len() as u64)
+            .ok_or("原消息窗口查找代码的空间不足")? as usize;
+        bytes.resize(length, 0x90);
+        let offset = image.offset(start)?;
+        edits.push(Edit {
+            range: offset..offset + length,
+            bytes,
+        });
     }
-    bytes.resize(length, 0x90);
-    let offset = image.offset(begin)?;
-    let mut edits = vec![Edit {
-        range: offset..offset + length,
-        bytes,
-    }];
     for state in image.exception_states(function.start)? {
-        if (begin..end).contains(&state.instruction) && state.state != -1 {
+        if (begin..check).contains(&state.instruction) && state.state != -1 {
             edits.push(Edit {
                 range: state.offset + 4..state.offset + 8,
                 bytes: (-1i32).to_le_bytes().to_vec(),
