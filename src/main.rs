@@ -14,6 +14,7 @@ mod instance;
 mod login;
 mod macho;
 mod notify;
+#[cfg(windows)]
 mod probe;
 #[cfg(windows)]
 mod process;
