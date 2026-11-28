@@ -54,7 +54,7 @@ const KEYS: &[&str] = &[
 pub const FEATURE: Feature = Feature {
     id: "coexist",
     name: "多账号共存",
-    description: "各字母入口分别记住各自的账号，共用程序文件和聊天数据",
+    description: "主程序加上各个共存字母入口，分别记住各自的账号，共用程序文件和聊天数据",
     targets: &[Target {
         file: None,
         find,
