@@ -33,6 +33,7 @@ const UPDATE: &str = "mmui::MessageNotificationUIService::UpdateSession";
 const FILTER: &str = "mmui::MessageNotificationUIService::ShouldFilter";
 const ADD: &str = "mmui::MessageNotificationUIService::AddOrUpdateUnreadSession";
 const WINDOW: &str = "mmui::UnreadMessageHoverWindow::UnreadMessageHoverWindow";
+const HOVER_CLASS: &str = "mmui::UnreadMessageHoverWindow";
 const DISPLAY: &str = "mmui::UnreadMessageHoverWindow::ShowUnreadMessageHoverWindow";
 const ROUTER: &str = "mmui::AppRouter::Navigate";
 const SUMMARY: &str = "virtual kernel::xweb::JsApiReadSubscriptionSessionSummary::Invoke";
@@ -978,18 +979,85 @@ impl Native {
     }
 }
 
-fn runtime(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
+// Moving a moc name to the retired timer's constants frees its writable storage.
+fn hover_string<'a>(
+    image: &Image<'a>,
+    symbols: &Symbols,
+    refs: &References,
+) -> Result<(u64, u64, &'a [u8])> {
+    let (base, data) = image.writable_data()?;
+    let class = unique(
+        symbols[HOVER_CLASS]
+            .iter()
+            .copied()
+            .filter(|a| (base..base + data.len() as u64).contains(a))
+            .collect(),
+        "悬浮窗口类名",
+    )?;
+    let mut header = class;
+    let mut storage: Option<(u64, u64, &[u8])> = None;
+    for bytes in data[..(class - base) as usize].rchunks_exact(24) {
+        header -= 24;
+        if bytes[..4] != [0xff; 4] || bytes[8..12] != [0; 4] {
+            break;
+        }
+        let length = u64::from(u32::from_le_bytes(bytes[4..8].try_into()?));
+        let offset = i64::from_le_bytes(bytes[16..24].try_into()?);
+        let Some(name) = header.checked_add_signed(offset) else {
+            break;
+        };
+        if name == class {
+            if length as usize == HOVER_CLASS.len()
+                && let Some(storage) = storage
+            {
+                return Ok(storage);
+            }
+            break;
+        }
+        if (class..base + data.len() as u64).contains(&name)
+            && let Some(text) = data[(name - base) as usize..].get(..=length as usize)
+            && text.last() == Some(&0)
+            && name.next_multiple_of(8) + 8 <= name + length
+            && storage.is_none_or(|(_, _, old)| text.len() < old.len())
+            && (name..name + length).all(|a| refs.get(a).is_none())
+        {
+            storage = Some((header, name.next_multiple_of(8), text));
+        }
+    }
+    Err("找不到可复用的悬浮窗口名称存储".into())
+}
+
+fn runtime(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    native: &Native,
+    (header, once, text): (u64, u64, &[u8]),
+) -> Result<Vec<Edit>> {
     let mut code = CodeAssembler::new(64)?;
     let mut constants = Constants::new(function.end);
     let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0x20)?;
+    let unwind = begin(&mut code, &saved, 0x30)?;
+    let mut ready = code.create_label();
     let mut error = code.create_label();
-    let mut unload = code.create_label();
+    let mut failed = code.create_label();
+    let mut retry = code.create_label();
     let mut done = code.create_label();
     let library = constants.push(wide(BOOTSTRAP));
-    code.mov(rbx, rcx)?;
+    code.lea(rbx, relative(once))?;
+    code.mov(rcx, rbx)?;
+    code.xor(edx, edx)?;
+    code.lea(r8, ptr(rsp + 0x20))?;
+    code.xor(r9d, r9d)?;
+    code.call(relative(native.import("InitOnceBeginInitialize")?))?;
+    code.mov(edi, 0x8000_4005u32)?;
+    code.test(eax, eax)?;
+    code.jz(done)?;
+    code.cmp(dword_ptr(rsp + 0x20), 0)?;
+    code.je(ready)?;
     code.lea(rcx, relative(library))?;
-    code.call(relative(native.import("LoadLibraryW")?))?;
+    code.xor(edx, edx)?;
+    code.mov(r8d, 0xa00)?; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+    code.call(relative(native.import("LoadLibraryExW")?))?;
     code.mov(rsi, rax)?;
     code.test(rax, rax)?;
     code.jz(error)?;
@@ -1002,22 +1070,45 @@ fn runtime(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<
     code.xor(r9d, r9d)?;
     code.call(rax)?;
     code.mov(edi, eax)?;
-    hresult(&mut code, unload)?;
-    code.mov(qword_ptr(rbx + 16), rsi)?;
+    hresult(&mut code, failed)?;
+    // The SDK and queued actions live until process exit, across notification service instances.
+    code.mov(rcx, rbx)?;
+    code.xor(edx, edx)?;
+    code.mov(r8, rsi)?;
+    code.call(relative(native.import("InitOnceComplete")?))?;
+    code.set_label(&mut ready)?;
+    code.xor(edi, edi)?;
     code.jmp(done)?;
     code.set_label(&mut error)?;
     code.call(relative(native.import("GetLastError")?))?;
     code.mov(edi, eax)?;
     code.or(edi, 0x8007_0000u32 as i32)?;
-    code.set_label(&mut unload)?;
+    code.set_label(&mut failed)?;
     code.test(rsi, rsi)?;
-    code.jz(done)?;
+    code.jz(retry)?;
     code.mov(rcx, rsi)?;
     code.call(relative(native.import("FreeLibrary")?))?;
+    code.set_label(&mut retry)?;
+    code.mov(rcx, rbx)?;
+    code.mov(edx, 4)?; // INIT_ONCE_INIT_FAILED
+    code.xor(r8d, r8d)?;
+    code.call(relative(native.import("InitOnceComplete")?))?;
     code.set_label(&mut done)?;
     code.mov(eax, edi)?;
-    end(&mut code, &saved, 0x20)?;
-    finish(image, function, code, constants, &unwind)
+    end(&mut code, &saved, 0x30)?;
+    let name = constants.push(text.to_vec());
+    let mut edits = finish(image, function, code, constants, &unwind)?;
+    let offset = image.offset(header + 16)?;
+    edits.push(Edit {
+        range: offset..offset + 8,
+        bytes: (name as i64 - header as i64).to_le_bytes().to_vec(),
+    });
+    let offset = image.offset(once)?;
+    edits.push(Edit {
+        range: offset..offset + 8,
+        bytes: vec![0; 8],
+    });
+    Ok(edits)
 }
 
 fn window(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
@@ -1101,21 +1192,15 @@ fn create(
     code.jne(done)?;
     code.mov(qword_ptr(rsp + 0x20), 0)?;
     code.mov(qword_ptr(rsp + 0x28), 0)?;
-    code.mov(ecx, 128)?;
+    code.mov(ecx, 120)?;
     code.call(native.allocate)?;
     code.mov(rsi, rax)?;
-    code.xorps(xmm0, xmm0)?;
-    code.movups(ptr(rsi), xmm0)?;
-    code.movups(ptr(rsi + 16), xmm0)?;
-    code.movups(ptr(rsi + 32), xmm0)?;
-    code.movups(ptr(rsi + 48), xmm0)?;
-    code.movups(ptr(rsi + 64), xmm0)?;
-    code.movups(ptr(rsi + 80), xmm0)?;
-    code.movups(ptr(rsi + 96), xmm0)?;
-    code.movups(ptr(rsi + 112), xmm0)?;
+    code.mov(rdi, rsi)?;
+    code.xor(eax, eax)?;
+    code.mov(ecx, 15)?;
+    code.rep().stosq()?;
     code.mov(qword_ptr(rsi + 64), 7)?;
     code.mov(qword_ptr(rbx + native.state), rsi)?;
-    code.mov(rcx, rsi)?;
     code.call(found[TIMER].start)?;
     code.mov(edi, eax)?;
     hresult(&mut code, cleanup)?;
@@ -1227,7 +1312,7 @@ fn registration(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Re
     code.mov(qword_ptr(rsi + 112), rax)?;
     native.group(&mut code, 0x48, 0xb0)?;
     code.mov(rax, qword_ptr(rsp + 0x50))?;
-    code.mov(qword_ptr(rsi + 120), rax)?;
+    code.mov(qword_ptr(rsi + 16), rax)?;
     code.xor(edi, edi)?;
     code.mov(rax, qword_ptr(rsi + 104))?;
     native.proc(&mut code, &mut constants, rax, "RegisterActiveObject")?;
@@ -1305,12 +1390,11 @@ fn registration(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Re
 
 fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
     let mut code = CodeAssembler::new(64)?;
-    let mut constants = Constants::new(function.end);
+    let constants = Constants::new(function.end);
     let saved = [rbx];
     let unwind = begin(&mut code, &saved, 0x70)?;
     let mut done = code.create_label();
     let mut package = code.create_label();
-    let mut free = code.create_label();
     let mut revoked = code.create_label();
     let mut unloaded = code.create_label();
     let mut cleared = code.create_label();
@@ -1327,11 +1411,11 @@ fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Ve
     code.mov(rcx, qword_ptr(rbx))?;
     code.test(rcx, rcx)?;
     code.jz(package)?;
-    code.cmp(qword_ptr(rbx + 120), 0)?;
+    code.cmp(qword_ptr(rbx + 16), 0)?;
     code.je(cleared)?;
     code.mov(qword_ptr(rsp + 0x20), 0)?;
     code.mov(rcx, qword_ptr(rbx))?;
-    code.mov(rdx, qword_ptr(rbx + 120))?;
+    code.mov(rdx, qword_ptr(rbx + 16))?;
     code.lea(r8, ptr(rsp + 0x20))?;
     com(&mut code, 18)?;
     release(&mut code, 0x20)?;
@@ -1346,7 +1430,7 @@ fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Ve
     code.set_label(&mut package)?;
     code.mov(rcx, qword_ptr(rbx + 96))?;
     code.call(native.delete_string)?;
-    code.mov(rcx, qword_ptr(rbx + 120))?;
+    code.mov(rcx, qword_ptr(rbx + 16))?;
     code.call(native.delete_string)?;
     for offset in [32, 24] {
         let mut released = code.create_label();
@@ -1358,18 +1442,6 @@ fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Ve
     }
     code.lea(rcx, ptr(rbx + 40))?;
     code.call(native.registry.destroy_path)?;
-    code.mov(rcx, qword_ptr(rbx + 16))?;
-    code.test(rcx, rcx)?;
-    code.jz(free)?;
-    native.proc(&mut code, &mut constants, rcx, "MddBootstrapShutdown")?;
-    let mut unload = code.create_label();
-    code.test(rax, rax)?;
-    code.jz(unload)?;
-    code.call(rax)?;
-    code.set_label(&mut unload)?;
-    code.mov(rcx, qword_ptr(rbx + 16))?;
-    code.call(relative(native.import("FreeLibrary")?))?;
-    code.set_label(&mut free)?;
     code.mov(rcx, qword_ptr(rbx + 104))?;
     code.test(rcx, rcx)?;
     code.jz(unloaded)?;
@@ -1542,7 +1614,7 @@ fn show(image: &Image<'_>, function: &Range<u64>, native: &Native, crop: i32) ->
     fluent(&mut code, 6, cleanup)?;
     code.mov(rcx, qword_ptr(rsp + 0x38))?;
     code.mov(rax, qword_ptr(rbx + native.state))?;
-    code.mov(rdx, qword_ptr(rax + 120))?;
+    code.mov(rdx, qword_ptr(rax + 16))?;
     code.lea(r8, ptr(rsp + 0x20))?;
     fluent(&mut code, 34, cleanup)?;
     for offset in [0x68, 0x80] {
@@ -1913,7 +1985,12 @@ fn prepare(
     let step = progress.activity("定位系统通知");
     let (native, click_function, clear_function, alert_call) =
         native(image, symbols, found, references)?;
-    let mut edits = runtime(image, &found[TIMER], &native)?;
+    let mut edits = runtime(
+        image,
+        &found[TIMER],
+        &native,
+        hover_string(image, symbols, references)?,
+    )?;
     edits.extend(window(image, &found[WINDOW], &native)?);
     edits.extend(registration(image, &found[DISPLAY], &native)?);
     edits.extend(close(image, &found[CLOSE], &native)?);
@@ -2033,6 +2110,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
         STRING_DELETE,
         STRING_BUFFER,
         ACCOUNT,
+        HOVER_CLASS,
     ]
     .map(|name| (name, name.bytes().chain([0]).collect::<Vec<_>>()));
     symbols.extend(image.find_many(values, progress)?);

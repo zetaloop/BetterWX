@@ -892,6 +892,21 @@ impl<'a> Image<'a> {
         Ok((section.address(), section.data()?))
     }
 
+    pub fn writable_data(&self) -> Result<(u64, &'a [u8])> {
+        let object::File::Pe64(file) = &self.file else {
+            return Err("需要 PE 数据节".into());
+        };
+        let section = file.section_by_name(".data").ok_or("找不到 PE 数据节")?;
+        let flags = section.pe_section().characteristics.get(LE);
+        if flags
+            & (pe::IMAGE_SCN_MEM_WRITE | pe::IMAGE_SCN_MEM_SHARED | pe::IMAGE_SCN_MEM_DISCARDABLE)
+            != pe::IMAGE_SCN_MEM_WRITE
+        {
+            return Err("数据节不能保存进程状态".into());
+        }
+        Ok((section.address(), section.data()?))
+    }
+
     pub fn sections(&self) -> Result<Vec<(u64, &'a [u8])>> {
         self.file
             .sections()
