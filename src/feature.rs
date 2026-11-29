@@ -10,7 +10,7 @@ use crate::{
     data::Data,
     emoticon, icon,
     image::{Image, Query, References, Symbols},
-    inherit, login, notify,
+    inherit, login,
     progress::Progress,
     remote, resources, revoke, sound,
     store::{self, Content, Store},
@@ -216,7 +216,7 @@ pub const FEATURES: &[Feature] = &[
     credentials::FEATURE,
     revoke::FEATURE,
     #[cfg(windows)]
-    notify::FEATURE,
+    crate::notify::FEATURE,
     time::FEATURE,
     timestamps::FEATURE,
     viewer::FEATURE,
@@ -604,7 +604,12 @@ fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()
     match patch.feature.id {
         id if id == sound::FEATURE.id => sound::initialize(store, patch, progress),
         id if id == icon::FEATURE.id => icon::initialize(store, patch, progress),
-        id if id == notify::FEATURE.id => notify::initialize(store, progress),
+        #[cfg(windows)]
+        id if id == crate::notify::FEATURE.id => crate::notify::bootstrap::initialize(
+            &store.target,
+            patch.state(store).enabled() && !patch.outdated(store),
+            progress,
+        ),
         _ => Ok(()),
     }
 }

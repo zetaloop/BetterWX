@@ -133,6 +133,12 @@ pub fn backup(target: &Path, primary: &Path) -> Result<PathBuf> {
 
 #[cfg(windows)]
 pub fn version(path: &Path) -> Result<String> {
+    let [major, minor, build, revision] = file_version(path)?;
+    Ok(format!("{major}.{minor}.{build}.{revision}"))
+}
+
+#[cfg(windows)]
+pub fn file_version(path: &Path) -> Result<[u16; 4]> {
     use std::{io, os::windows::ffi::OsStrExt, ptr::null_mut};
 
     use windows_sys::Win32::Storage::FileSystem::{
@@ -164,13 +170,12 @@ pub fn version(path: &Path) -> Result<String> {
         return Err("无法读取文件版本".into());
     }
     let version = unsafe { value.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
-    Ok(format!(
-        "{}.{}.{}.{}",
-        version.dwFileVersionMS >> 16,
-        version.dwFileVersionMS & 0xffff,
-        version.dwFileVersionLS >> 16,
-        version.dwFileVersionLS & 0xffff,
-    ))
+    Ok([
+        (version.dwFileVersionMS >> 16) as u16,
+        version.dwFileVersionMS as u16,
+        (version.dwFileVersionLS >> 16) as u16,
+        version.dwFileVersionLS as u16,
+    ])
 }
 
 #[cfg(target_os = "macos")]
