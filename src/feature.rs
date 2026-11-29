@@ -443,6 +443,7 @@ fn recognize<'a>(
     original: &[u8],
     current: &Data,
     modes: impl Iterator<Item = (usize, &'a [Edit])>,
+    resolve: impl FnOnce() -> Option<usize>,
 ) -> Option<usize> {
     let mut touched = false;
     let mut matches = Vec::new();
@@ -475,7 +476,7 @@ fn recognize<'a>(
         .collect();
     Some(match candidates.as_slice() {
         [mode] => *mode,
-        _ => 0,
+        _ => resolve().unwrap_or(0),
     })
 }
 
@@ -507,7 +508,13 @@ pub fn inspect(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
                     .get(target)
                     .map(|edits| (mode, edits.as_slice()))
             });
-            if let Some(mode) = recognize(&file.original, current, choices) {
+            if let Some(mode) = recognize(&file.original, current, choices, || {
+                if patch.feature.id == crate::notify::FEATURE.id {
+                    crate::notify::avatar_mode(current, modes, target)
+                } else {
+                    None
+                }
+            }) {
                 enabled.insert(patch.feature.id.to_owned(), mode);
             }
         }

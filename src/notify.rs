@@ -4,7 +4,7 @@ use std::{
 };
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
+    BlockEncoderOptions, Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
     code_asm::{
         AsmMemoryOperand, AsmRegister64, CodeAssembler, CodeLabel, al, byte_ptr, dword_ptr, eax,
         ecx, edi, edx, ptr, qword_ptr, r8, r8d, r9, r9d, r14, rax, rbx, rcx, rdi, rdx, rsi, rsp,
@@ -785,7 +785,23 @@ fn finish(
     constants: Constants,
     unwind: &[u8],
 ) -> Result<Vec<Edit>> {
-    let cursor = function.start + code.assemble(function.start)?.len() as u64;
+    finish_bytes(
+        image,
+        function,
+        code.assemble(function.start)?,
+        constants,
+        unwind,
+    )
+}
+
+fn finish_bytes(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    bytes: Vec<u8>,
+    constants: Constants,
+    unwind: &[u8],
+) -> Result<Vec<Edit>> {
+    let cursor = function.start + bytes.len() as u64;
     if cursor > constants.start {
         return Err(format!(
             "RVA {:#x} 的指令空间不足：需要 {} 字节，可用 {} 字节",
@@ -795,7 +811,7 @@ fn finish(
         )
         .into());
     }
-    let mut edits = image.replace_function(function, code.assemble(function.start)?, unwind)?;
+    let mut edits = image.replace_function(function, bytes, unwind)?;
     for (address, bytes) in constants.entries.into_iter().rev() {
         let offset = image.offset(address)?;
         edits.push(Edit {
@@ -1526,7 +1542,12 @@ fn fluent(code: &mut CodeAssembler, method: i32, cleanup: CodeLabel) -> Result<(
     Ok(())
 }
 
-fn show(image: &Image<'_>, function: &Range<u64>, native: &Native, crop: i32) -> Result<Vec<Edit>> {
+fn show(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    native: &Native,
+    mut common: Vec<Edit>,
+) -> Result<Vec<Mode>> {
     let mut code = CodeAssembler::new(64)?;
     let mut constants = Constants::new(function.end);
     let saved = [rbx, rsi, rdi, r14];
@@ -1536,6 +1557,7 @@ fn show(image: &Image<'_>, function: &Range<u64>, native: &Native, crop: i32) ->
     let mut matched = code.create_label();
     let mut cleanup = code.create_label();
     let mut build = code.create_label();
+    let mut after_crop = code.create_label();
     let mut done = code.create_label();
     code.mov(rbx, rcx)?;
     code.mov(rsi, rdx)?;
@@ -1646,7 +1668,8 @@ fn show(image: &Image<'_>, function: &Range<u64>, native: &Native, crop: i32) ->
     hresult(&mut code, cleanup)?;
     code.mov(rcx, qword_ptr(rsp + 0x38))?;
     code.mov(rdx, qword_ptr(rsp + 0x28))?;
-    code.mov(r8d, crop)?;
+    code.mov(r8d, 0)?;
+    code.set_label(&mut after_crop)?;
     code.lea(r9, ptr(rsp + 0x20))?;
     fluent(&mut code, 18, cleanup)?;
     code.set_label(&mut build)?;
@@ -1681,7 +1704,58 @@ fn show(image: &Image<'_>, function: &Range<u64>, native: &Native, crop: i32) ->
     )?;
     code.set_label(&mut done)?;
     end(&mut code, &saved, 0x118)?;
-    finish(image, function, code, constants, &unwind)
+    let encoded = code.assemble_options(
+        function.start,
+        BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+    )?;
+    let end = (encoded.label_ip(&after_crop)? - function.start) as usize;
+    let body = common.len();
+    common.extend(finish_bytes(
+        image,
+        function,
+        encoded.inner.code_buffer,
+        constants,
+        &unwind,
+    )?);
+    Ok([("square", "方形头像", 0u32), ("circle", "圆形头像", 1u32)]
+        .map(|(id, name, crop)| {
+            let mut edits = common.clone();
+            edits[body].bytes[end - 4..end].copy_from_slice(&crop.to_le_bytes());
+            Mode { id, name, edits }
+        })
+        .into())
+}
+
+pub fn avatar_mode(
+    current: &crate::data::Data,
+    modes: &[Mode<crate::feature::Edits>],
+    target: &std::path::Path,
+) -> Option<usize> {
+    let [square, circle] = modes else { return None };
+    let (show, _) = square
+        .edits
+        .get(target)?
+        .iter()
+        .zip(circle.edits.get(target)?)
+        .find(|(a, b)| a.range == b.range && a.bytes != b.bytes)?;
+    let bytes = current.get(show.range.clone())?;
+    let body: Vec<_> = Decoder::new(64, &bytes, DecoderOptions::NONE)
+        .into_iter()
+        .take_while(|op| op.mnemonic() != Mnemonic::Ret)
+        .collect();
+    // SetAppLogoOverride's crop argument also identifies a display function built with a different layout.
+    let mut choices = body.iter().enumerate().filter_map(|(i, op)| {
+        if op.code() != Code::Call_rm64
+            || op.memory_base() != Register::RAX
+            || op.memory_displacement64() != 18 * 8
+        {
+            return None;
+        }
+        let crop = crate::image::argument(&body, i, Register::R8).ok()?;
+        (crop.code() == Code::Mov_r32_imm32 && crop.immediate32() < 2)
+            .then(|| crop.immediate32() as usize)
+    });
+    choices.next().filter(|_| choices.next().is_none())
 }
 
 fn click(
@@ -2089,14 +2163,7 @@ fn prepare(
     ] {
         step.record(format!("{name}；RVA 0x{:08X}", address - image.base()));
     }
-    let modes = [("square", "方形头像", 0), ("circle", "圆形头像", 1)]
-        .into_iter()
-        .map(|(id, name, crop)| {
-            let mut edits = edits.clone();
-            edits.extend(show(image, &found[SHOW], &native, crop)?);
-            Ok(Mode { id, name, edits })
-        })
-        .collect::<Result<_>>()?;
+    let modes = show(image, &found[SHOW], &native, edits)?;
     step.finish("系统通知");
     Ok(modes)
 }
