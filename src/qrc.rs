@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
     ops::Range,
+    path::Path,
 };
 
 use iced_x86::{Code, Register};
@@ -8,9 +11,11 @@ use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
-    feature::Resources,
-    image::{Image, arm64},
+    feature::{Prepared, Resources},
+    image::{Image, Symbols, arm64},
+    install,
     progress::Progress,
+    store::{self, Store},
 };
 
 pub fn find(image: &Image<'_>, root: &str, progress: &Progress) -> Result<Vec<u64>> {
@@ -71,13 +76,13 @@ fn hash(data: &[u8]) -> u32 {
 
 pub struct Scan {
     names: Vec<u64>,
-    paths: BTreeMap<String, String>,
+    paths: BTreeSet<String>,
     tables: BTreeSet<u64>,
     pub resources: Resources,
 }
 
 impl Scan {
-    pub fn new(names: Vec<u64>, paths: BTreeMap<String, String>) -> Self {
+    pub fn new(names: Vec<u64>, paths: BTreeSet<String>) -> Self {
         Self {
             names,
             paths,
@@ -105,15 +110,15 @@ impl Scan {
                 names,
                 data,
                 |address, size| image.data(address, size),
-                |path, name, address, size| {
+                |path, address, size| {
                     let offset = image.offset(address)?;
                     let range = offset..offset + size;
                     if self
                         .resources
-                        .insert(name.to_owned(), range.clone())
+                        .insert(path.to_owned(), range.clone())
                         .is_some_and(|old| old != range)
                     {
-                        return Err(format!("资源 {name} 存在不同副本").into());
+                        return Err(format!("资源 {path} 存在不同副本").into());
                     }
                     progress.record(
                         "定位资源",
@@ -178,12 +183,12 @@ impl Scan {
 }
 
 fn walk<'a>(
-    paths: &BTreeMap<String, String>,
+    paths: &BTreeSet<String>,
     tree: u64,
     names: u64,
     data: u64,
     bytes: impl Fn(u64, usize) -> Result<&'a [u8]>,
-    mut record: impl FnMut(&str, &str, u64, usize) -> Result<()>,
+    mut record: impl FnMut(&str, u64, usize) -> Result<()>,
     progress: &Progress,
 ) -> Result<()> {
     let mut pending = vec![(0u32, String::new())];
@@ -215,7 +220,7 @@ fn walk<'a>(
             let end = first.checked_add(count).ok_or("Qt 资源索引溢出")?;
             bytes(tree + u64::from(first) * 22, count as usize * 22)?;
             pending.extend((first..end).map(|child| (child, path.clone())));
-        } else if let Some(name) = paths.get(&path) {
+        } else if paths.contains(&path) {
             if flags != 0 {
                 return Err(format!("资源 {path} 使用了压缩数据").into());
             }
@@ -223,13 +228,13 @@ fn walk<'a>(
             let address = data + u64::from(offset);
             let size = u32::from_be_bytes(bytes(address, 4)?.try_into()?) as usize;
             bytes(address + 4, size)?;
-            record(&path, name, address + 4, size)?;
+            record(&path, address + 4, size)?;
         }
     }
     Ok(())
 }
 
-pub fn file<'a>(bytes: &'a [u8], path: &str, progress: &Progress) -> Result<&'a [u8]> {
+fn archive(bytes: &[u8], paths: &BTreeSet<String>, progress: &Progress) -> Result<Resources> {
     let header = bytes.get(..24).ok_or("Qt 资源包头不完整")?;
     if &header[..4] != b"qres" || u32::from_be_bytes(header[4..8].try_into()?) != 3 {
         return Err("无法识别 Qt 资源包格式".into());
@@ -247,20 +252,128 @@ pub fn file<'a>(bytes: &'a [u8], path: &str, progress: &Progress) -> Result<&'a 
             .and_then(|tail| tail.get(..size))
             .ok_or_else(|| "Qt 资源超出文件范围".into())
     };
-    let mut found = None;
+    let mut found = Resources::new();
     walk(
-        &BTreeMap::from([(path.to_owned(), path.to_owned())]),
+        paths,
         table(8)?,
         table(16)?,
         table(12)?,
         slice,
-        |_, _, address, size| {
-            if found.replace(slice(address, size)?).is_some() {
+        |path, address, size| {
+            let start = usize::try_from(address)?;
+            if found.insert(path.to_owned(), start..start + size).is_some() {
                 return Err(format!("资源 {path} 存在不同副本").into());
             }
             Ok(())
         },
         progress,
     )?;
-    found.ok_or_else(|| format!("找不到 Qt 资源 {path}").into())
+    Ok(found)
+}
+
+pub struct Source<'a> {
+    pub target: &'a Path,
+    original: Option<&'a [u8]>,
+    ranges: Option<&'a Resources>,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(target: &'a Path) -> Self {
+        Self {
+            target,
+            original: None,
+            ranges: None,
+        }
+    }
+
+    pub fn loaded(store: &'a Store, patch: Option<&'a Prepared>) -> Self {
+        Self {
+            target: &store.target,
+            original: Some(&store.files[&store.target].original),
+            ranges: patch.and_then(|p| p.resources.get(&store.target)),
+        }
+    }
+
+    pub fn read(
+        &self,
+        mut paths: BTreeSet<String>,
+        progress: &Progress,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut extract =
+            |paths: &mut BTreeSet<String>, bytes: &[u8], ranges: &Resources| -> Result<()> {
+                for (path, range) in ranges {
+                    if paths.remove(path) {
+                        let data = bytes.get(range.clone()).ok_or("Qt 资源超出文件范围")?;
+                        files.insert(path.clone(), data.to_vec());
+                    }
+                }
+                Ok(())
+            };
+        if let (Some(bytes), Some(ranges)) = (self.original, self.ranges) {
+            extract(&mut paths, bytes, ranges)?;
+        }
+        if cfg!(target_os = "macos") && !paths.is_empty() {
+            match fs::read(self.target.with_file_name("wechat.rcc")) {
+                Ok(bytes) => {
+                    let ranges = archive(&bytes, &paths, progress)?;
+                    extract(&mut paths, &bytes, &ranges)?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if paths.is_empty() {
+            return Ok(files);
+        }
+        let module;
+        let bytes = match self.original {
+            Some(bytes) => bytes,
+            None => {
+                let backup = install::backup(self.target, self.target)?;
+                module = store::read(
+                    if backup.try_exists()? {
+                        &backup
+                    } else {
+                        self.target
+                    },
+                    progress,
+                )?;
+                &module
+            }
+        };
+        let name = self
+            .target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        for image in Image::parse(bytes)?.iter().rev() {
+            let mut symbols = Symbols::new();
+            for path in &paths {
+                let (root, _) = path
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .ok_or("Qt 资源缺少目录")?;
+                if !symbols.contains_key(root) {
+                    symbols.insert(root.to_owned(), names(image, root, progress)?);
+                }
+            }
+            let tables: Vec<_> = symbols.values().flatten().copied().collect();
+            if tables.is_empty() {
+                continue;
+            }
+            let mut scan = Scan::new(tables, paths.clone());
+            image.references(&name, symbols, progress, |_, function, _| {
+                scan.visit(image, function, progress)
+            })?;
+            extract(&mut paths, bytes, &scan.resources)?;
+            if paths.is_empty() {
+                break;
+            }
+        }
+        if let Some(path) = paths.first() {
+            return Err(format!("找不到 Qt 资源 {path}").into());
+        }
+        Ok(files)
+    }
 }

@@ -887,8 +887,12 @@ fn sound(
             None
         };
         notice = match screen.work(sound.name, &detail, |progress| match selected {
-            0 => sound.import(store, file.as_deref().ok_or("缺少音频文件")?, progress),
-            1 => sound.restore(store, patch, progress),
+            0 => sound.import(
+                &store.target,
+                file.as_deref().ok_or("缺少音频文件")?,
+                progress,
+            ),
+            1 => sound.restore(&crate::qrc::Source::loaded(store, Some(patch)), progress),
             _ => unreachable!(),
         }) {
             Ok(_) => String::new(),
@@ -1052,10 +1056,14 @@ fn icon(
             None
         };
         notice = match screen.work(patch.feature.name, &detail, |progress| match selected {
-            index if index == patches.len() => {
-                crate::icon::import(store, file.as_deref().ok_or("缺少图片文件")?, progress)
+            index if index == patches.len() => crate::icon::import(
+                &store.target,
+                file.as_deref().ok_or("缺少图片文件")?,
+                progress,
+            ),
+            index if index == patches.len() + 1 => {
+                crate::icon::restore(&crate::qrc::Source::loaded(store, Some(patch)), progress)
             }
-            index if index == patches.len() + 1 => crate::icon::restore(store, patch, progress),
             _ => unreachable!(),
         }) {
             Ok(_) => String::new(),

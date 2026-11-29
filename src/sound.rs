@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     fs,
     io::ErrorKind,
     ops::Range,
@@ -8,7 +7,7 @@ use std::{
 
 use crate::{
     Result,
-    feature::{self, Analysis, Edit, Feature, Mode, Prepared, Resources, Target},
+    feature::{Analysis, Edit, Feature, Mode, Prepared, Resources, Target},
     image::{Image, References, Symbols},
     progress::Progress,
     qrc,
@@ -68,6 +67,10 @@ pub const SOUNDS: &[Sound] = &[
 ];
 
 impl Sound {
+    fn resource(&self) -> String {
+        format!("/{ROOT}/wav/{}", self.file)
+    }
+
     fn notification(&self) -> bool {
         cfg!(target_os = "macos") && self.id == "message"
     }
@@ -87,43 +90,13 @@ impl Sound {
         Ok(base.join(ROOT).join("wav").join(self.file))
     }
 
-    fn original<'a>(
-        &self,
-        store: &'a Store,
-        patch: &Prepared,
-        progress: &Progress,
-    ) -> Result<Cow<'a, [u8]>> {
-        if self.notification() {
-            return Ok(decode(&store.target.with_file_name(NOTIFICATION), progress)?.into());
-        }
-        if let Some(range) = patch
-            .resources
-            .get(&store.target)
-            .and_then(|r| r.get(self.file))
-        {
-            return store.files[&store.target]
-                .original
-                .get(range.clone())
-                .map(Cow::Borrowed)
-                .ok_or_else(|| "音频资源超出文件范围".into());
-        }
-        if cfg!(target_os = "macos") {
-            let data = fs::read(store.target.with_file_name("wechat.rcc"))?;
-            return Ok(
-                qrc::file(&data, &format!("/{ROOT}/wav/{}", self.file), progress)?
-                    .to_vec()
-                    .into(),
-            );
-        }
-        Err(format!("找不到{}的内置音频", self.name).into())
+    pub fn import(&self, target: &Path, source: &Path, progress: &Progress) -> Result<()> {
+        self.write(target, &decode(source, progress)?, progress)
     }
 
-    pub fn import(&self, store: &Store, source: &Path, progress: &Progress) -> Result<()> {
-        self.write(store, &decode(source, progress)?, progress)
-    }
-
-    pub fn restore(&self, store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
-        self.write(store, &self.original(store, patch, progress)?, progress)
+    pub fn restore(&self, source: &qrc::Source<'_>, progress: &Progress) -> Result<()> {
+        let data = originals(source, &[self], progress)?;
+        self.write(source.target, &data[0], progress)
     }
 
     fn validate(&self, data: &[u8]) -> Result<()> {
@@ -134,12 +107,35 @@ impl Sound {
         Ok(())
     }
 
-    fn write(&self, store: &Store, data: &[u8], progress: &Progress) -> Result<()> {
+    fn write(&self, target: &Path, data: &[u8], progress: &Progress) -> Result<()> {
         self.validate(data)?;
-        let path = self.path(&store.target)?;
+        let path = self.path(target)?;
         fs::create_dir_all(path.parent().ok_or("音频文件缺少父目录")?)?;
         store::write(&path, data, progress)
     }
+}
+
+fn originals(
+    source: &qrc::Source<'_>,
+    sounds: &[&Sound],
+    progress: &Progress,
+) -> Result<Vec<Vec<u8>>> {
+    let paths = sounds
+        .iter()
+        .filter(|s| !s.notification())
+        .map(|s| s.resource())
+        .collect();
+    let mut files = source.read(paths, progress)?;
+    sounds
+        .iter()
+        .map(|s| {
+            if s.notification() {
+                decode(&source.target.with_file_name(NOTIFICATION), progress)
+            } else {
+                Ok(files.remove(&s.resource()).expect("requested sound"))
+            }
+        })
+        .collect()
 }
 
 pub fn get(id: &str) -> Result<&'static Sound> {
@@ -154,6 +150,7 @@ pub fn pick(sound: &Sound) -> Result<Option<PathBuf>> {
 }
 
 pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
+    let mut missing = Vec::new();
     for sound in SOUNDS {
         progress.check()?;
         let path = sound.path(&store.target)?;
@@ -162,15 +159,19 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
                 .validate(&data)
                 .map_err(|error| format!("{}：{error}", store::display(&path)))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                sound.restore(store, patch, progress)?;
+                missing.push(sound);
             }
             Err(error) => return Err(error.into()),
         }
     }
+    let files = originals(&qrc::Source::loaded(store, Some(patch)), &missing, progress)?;
+    for (sound, data) in missing.into_iter().zip(files) {
+        sound.write(&store.target, &data, progress)?;
+    }
     Ok(())
 }
 
-pub fn cleanup(store: &mut Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {
+pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {
     let mut files = Vec::new();
     for sound in SOUNDS {
         let path = sound.path(&store.target)?;
@@ -180,23 +181,18 @@ pub fn cleanup(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
     }
     let step = progress.activity("清理默认音效");
     if !files.is_empty() {
-        let analyzed;
-        let patch = match prepared.iter().find(|patch| patch.feature.id == FEATURE.id) {
-            Some(patch) => patch,
-            None => {
-                analyzed = feature::analyze(store, &[FEATURE], progress)?;
-                analyzed.first().ok_or("找不到提示音分析结果")?
-            }
-        };
-        patch.edits.as_ref().map_err(|error| error.clone())?;
-        for (sound, path) in files {
+        let source =
+            qrc::Source::loaded(store, prepared.iter().find(|p| p.feature.id == FEATURE.id));
+        let sounds = files.iter().map(|(sound, _)| *sound).collect::<Vec<_>>();
+        let defaults = originals(&source, &sounds, progress)?;
+        for ((_, path), default) in files.into_iter().zip(defaults) {
             progress.check()?;
             let data = match fs::read(&path) {
                 Ok(data) => data,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if data.as_slice() == sound.original(store, patch, progress)?.as_ref() {
+            if data == default {
                 fs::remove_file(&path)?;
                 step.record(format!("删除 {}", store::display(&path)));
             }
@@ -258,7 +254,7 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
         symbols[ROOT].clone(),
         SOUNDS[usize::from(symbols.contains_key(NOTIFICATION))..]
             .iter()
-            .map(|sound| (format!("/{ROOT}/wav/{}", sound.file), sound.file.to_owned()))
+            .map(Sound::resource)
             .collect(),
     );
     Box::new(Scan { symbols, qrc })
@@ -298,7 +294,7 @@ impl Analysis for Scan {
             let range = self
                 .qrc
                 .resources
-                .get(sound.file)
+                .get(&sound.resource())
                 .ok_or_else(|| format!("找不到{}音频资源", sound.name))?;
             validate(image.data(image.address(range.start)?, range.len())?)?;
             step.record(format!(

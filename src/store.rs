@@ -49,7 +49,7 @@ pub fn display(path: &Path) -> String {
     }
 }
 
-fn read(path: &Path, progress: &Progress, name: &str) -> Result<Vec<u8>> {
+pub fn read(path: &Path, progress: &Progress) -> Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     let total = file.metadata()?.len();
     let mut data = Vec::with_capacity(total as usize);
@@ -63,7 +63,7 @@ fn read(path: &Path, progress: &Progress, name: &str) -> Result<Vec<u8>> {
         data.extend_from_slice(&buffer[..count]);
     }
     progress.record(
-        name,
+        "载入文件",
         &path.file_name().unwrap_or_default().to_string_lossy(),
     );
     Ok(data)
@@ -556,11 +556,7 @@ impl File {
         progress: &Progress,
     ) -> Result<Self> {
         let backed_up = backup.try_exists()?;
-        let original = Arc::new(read(
-            if backed_up { &backup } else { target },
-            progress,
-            "载入文件",
-        )?);
+        let original = Arc::new(read(if backed_up { &backup } else { target }, progress)?);
         let current = Data::from(original.clone());
         let mut file = Self {
             target: target.to_owned(),

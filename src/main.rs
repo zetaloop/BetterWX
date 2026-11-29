@@ -107,8 +107,11 @@ fn run() -> Result<()> {
         .peekable();
     let mut entry = None;
     let mut remove = false;
-    let mut audio = None;
-    let mut picture = None;
+    enum Resource {
+        Sound(&'static sound::Sound),
+        Icon,
+    }
+    let mut resource = None;
     let feature = match command {
         "enable" | "disable" => {
             let argument = arguments.next().ok_or("需要指定功能名称")?;
@@ -127,29 +130,25 @@ fn run() -> Result<()> {
             entry = Some(coexist::letter(name.to_str().ok_or("入口名称必须为文字")?)?);
             Some(feature::find(coexist::FEATURE.id)?)
         }
-        "sound" => {
+        "sound" | "icon" => {
             let operation = arguments.next().ok_or("需要指定 import 或 restore")?;
-            let operation = operation.to_str().ok_or("操作名称必须为文字")?.to_owned();
-            let name = arguments.next().ok_or("需要指定提示音类型")?;
-            let sound = sound::get(name.to_str().ok_or("提示音类型必须为文字")?)?;
-            let file = match operation.as_str() {
-                "import" => Some(PathBuf::from(arguments.next().ok_or("需要指定音频文件")?)),
-                "restore" => None,
-                _ => return Err(format!("未知提示音操作：{operation}").into()),
+            let (kind, label, missing) = if command == "sound" {
+                let name = arguments.next().ok_or("需要指定提示音类型")?;
+                (
+                    Resource::Sound(sound::get(name.to_str().ok_or("提示音类型必须为文字")?)?),
+                    "提示音",
+                    "需要指定音频文件",
+                )
+            } else {
+                (Resource::Icon, "图标", "需要指定图片文件")
             };
-            audio = Some((operation, sound, file));
-            Some(feature::find(sound::FEATURE.id)?)
-        }
-        "icon" => {
-            let operation = arguments.next().ok_or("需要指定 import 或 restore")?;
-            let operation = operation.to_str().ok_or("操作名称必须为文字")?.to_owned();
-            let file = match operation.as_str() {
-                "import" => Some(PathBuf::from(arguments.next().ok_or("需要指定图片文件")?)),
+            let file = match operation.to_str().ok_or("操作名称必须为文字")? {
+                "import" => Some(PathBuf::from(arguments.next().ok_or(missing)?)),
                 "restore" => None,
-                _ => return Err(format!("未知图标操作：{operation}").into()),
+                operation => return Err(format!("未知{label}操作：{operation}").into()),
             };
-            picture = Some((operation, file));
-            Some(feature::find(icon::FEATURE.id)?)
+            resource = Some((kind, file));
+            None
         }
         "status" | "update" | "restore" => None,
         _ => return Err(format!("未知命令：{command}").into()),
@@ -172,6 +171,36 @@ fn run() -> Result<()> {
             .ok_or("安装目录中找不到微信版本")?,
     })?;
     let progress = Progress::default();
+    if let Some((kind, file)) = resource {
+        let target = path.canonicalize()?;
+        if !target.metadata()?.is_file() {
+            return Err(format!("目标不是文件：{}", store::display(&target)).into());
+        }
+        println!("目标：{}", store::display(&target));
+        let message = if file.is_some() {
+            "已替换"
+        } else {
+            "已恢复"
+        };
+        let name = match kind {
+            Resource::Sound(sound) => {
+                match file {
+                    Some(file) => sound.import(&target, &file, &progress)?,
+                    None => sound.restore(&qrc::Source::new(&target), &progress)?,
+                }
+                sound.name
+            }
+            Resource::Icon => {
+                match file {
+                    Some(file) => icon::import(&target, &file, &progress)?,
+                    None => icon::restore(&qrc::Source::new(&target), &progress)?,
+                }
+                "托盘图标"
+            }
+        };
+        println!("{name}：{message}");
+        return Ok(());
+    }
     if remove {
         let entry = coexist::entry(&path.canonicalize()?, entry.ok_or("缺少入口字母")?)?;
         coexist::remove(&entry, &progress)?;
@@ -223,44 +252,6 @@ fn run() -> Result<()> {
                     println!("  {issue}");
                 }
             }
-        }
-        "sound" => {
-            let (operation, sound, file) = audio.ok_or("缺少提示音操作")?;
-            let patch = prepared
-                .iter()
-                .find(|patch| patch.feature.id == sound::FEATURE.id)
-                .ok_or("找不到提示音分析结果")?;
-            let message = match operation.as_str() {
-                "import" => {
-                    sound.import(&store, &file.ok_or("缺少音频文件")?, &progress)?;
-                    "已替换"
-                }
-                "restore" => {
-                    sound.restore(&store, patch, &progress)?;
-                    "已恢复"
-                }
-                _ => unreachable!(),
-            };
-            println!("{}：{message}", sound.name);
-        }
-        "icon" => {
-            let (operation, file) = picture.ok_or("缺少图标操作")?;
-            let patch = prepared
-                .iter()
-                .find(|patch| patch.feature.id == icon::FEATURE.id)
-                .ok_or("找不到图标分析结果")?;
-            let message = match operation.as_str() {
-                "import" => {
-                    icon::import(&store, &file.ok_or("缺少图片文件")?, &progress)?;
-                    "已替换"
-                }
-                "restore" => {
-                    icon::restore(&store, patch, &progress)?;
-                    "已恢复"
-                }
-                _ => unreachable!(),
-            };
-            println!("托盘图标：{message}");
         }
         "enable" | "disable" | "coexist" => {
             let feature = feature.ok_or("缺少功能名称")?;
@@ -315,10 +306,10 @@ fn run() -> Result<()> {
             let contents = feature::change(&store, patch, mode, &prepared, &progress)?;
             store.save(contents, &progress)?;
             if feature.id == sound::FEATURE.id && !enable {
-                sound::cleanup(&mut store, &prepared, &progress)?;
+                sound::cleanup(&store, &prepared, &progress)?;
             }
             if feature.id == icon::FEATURE.id && !enable {
-                icon::cleanup(&mut store, &prepared, &progress)?;
+                icon::cleanup(&store, &prepared, &progress)?;
             }
             println!("{}：{}", feature.name, patch.label(requested));
         }
@@ -344,8 +335,8 @@ fn run() -> Result<()> {
         "restore" => {
             let changed = !store.changed().is_empty();
             store.save(store.originals()?, &progress)?;
-            sound::cleanup(&mut store, &prepared, &progress)?;
-            icon::cleanup(&mut store, &prepared, &progress)?;
+            sound::cleanup(&store, &prepared, &progress)?;
+            icon::cleanup(&store, &prepared, &progress)?;
             println!(
                 "{}",
                 if changed {

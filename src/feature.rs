@@ -254,15 +254,7 @@ pub fn find(id: &str) -> Result<&'static Feature> {
 }
 
 pub fn scan(store: &mut Store, progress: &Progress) -> Result<Vec<Prepared>> {
-    analyze(store, FEATURES, progress)
-}
-
-pub fn analyze(
-    store: &mut Store,
-    features: &'static [Feature],
-    progress: &Progress,
-) -> Result<Vec<Prepared>> {
-    prepare(store, features, progress, |_| true)
+    prepare(store, FEATURES, progress, |_| true)
 }
 
 pub fn prepare(
