@@ -34,10 +34,23 @@ enum Change<'a> {
 }
 
 impl Change<'_> {
-    fn targets(&self, store: &Store) -> Result<Vec<PathBuf>> {
+    fn targets(&self, store: &Store, prepared: &[feature::Prepared]) -> Result<Vec<PathBuf>> {
         match self {
             Self::Feature(patch, mode) => patch.targets(store, *mode),
-            Self::Update(contents, _) => Ok(contents.keys().cloned().collect()),
+            Self::Update(contents, _) => {
+                let mut targets: Vec<_> = contents.keys().cloned().collect();
+                for patch in prepared {
+                    if store.files.iter().any(|(target, file)| {
+                        contents
+                            .get(target)
+                            .map_or(&file.enabled, |content| &content.enabled)
+                            .contains_key(patch.feature.id)
+                    }) {
+                        targets.extend(patch.pending(&store.target)?);
+                    }
+                }
+                Ok(targets)
+            }
             Self::Restore => Ok(store.changed()),
         }
     }
@@ -60,10 +73,10 @@ impl Item {
         }
     }
 
-    fn feature(patch: &feature::Prepared, store: &Store, label: &str) -> Self {
+    fn feature(patch: &feature::Prepared, store: &Store, label: &str) -> Result<Self> {
         let error = patch.error(store);
         let label = label.to_owned();
-        Self {
+        Ok(Self {
             marker: if patch.state(store).enabled() {
                 "■"
             } else {
@@ -71,7 +84,7 @@ impl Item {
             },
             label: if error.is_some() {
                 label.red()
-            } else if patch.outdated(store) {
+            } else if patch.outdated(store)? {
                 label.dark_green()
             } else {
                 style(label)
@@ -79,10 +92,10 @@ impl Item {
             value: if error.is_some() {
                 "不可用".to_owned()
             } else {
-                patch.status(store)
+                patch.status(store)?
             },
             detail: error.unwrap_or_else(|| patch.feature.description.to_owned()),
-        }
+        })
     }
 }
 
@@ -407,7 +420,9 @@ impl Screen {
 
     fn sources(&mut self, store: &mut Store, targets: &[PathBuf]) -> Result<bool> {
         for target in targets {
-            let file = store.files.get_mut(target).ok_or("找不到目标文件")?;
+            let Some(file) = store.files.get_mut(target) else {
+                continue;
+            };
             if file.confirmed || file.source_issue.is_none() {
                 continue;
             }
@@ -443,7 +458,7 @@ impl Screen {
         change: Change<'_>,
         pending: bool,
     ) -> Result<(bool, String)> {
-        let targets = change.targets(store)?;
+        let targets = change.targets(store, prepared)?;
         if !self.sources(store, &targets)? {
             return Ok((false, String::new()));
         }
@@ -680,7 +695,7 @@ fn apply(
     let _ = terminate;
     #[cfg(windows)]
     if terminate {
-        let targets = change.targets(store)?;
+        let targets = change.targets(store, prepared)?;
         let step = progress.activity("查询占用进程");
         step.detail(
             targets
@@ -703,7 +718,7 @@ fn apply(
         }
     }
     if let Change::Update(contents, inherited) = change {
-        return feature::update(store, contents, prepared, inherited, progress);
+        return feature::update(store, contents, prepared, inherited, progress).map(|_| ());
     }
     let step = progress.activity("准备文件内容");
     let contents = match &change {
@@ -751,7 +766,7 @@ fn coexist(
     loop {
         let state = patch.state(store);
         let enabled = state.enabled();
-        let mut support = Item::feature(patch, store, "共存支持");
+        let mut support = Item::feature(patch, store, "共存支持")?;
         if pending {
             support.label = support.label.dark_green();
             support.value = occupied(if enabled { "关闭" } else { "开启" });
@@ -917,7 +932,7 @@ fn sounds(
     loop {
         let state = patch.state(store);
         let enabled = state.enabled();
-        let mut support = Item::feature(patch, store, "外置提示音支持");
+        let mut support = Item::feature(patch, store, "外置提示音支持")?;
         if patch.edits.is_ok() {
             support.detail = "启用后可以编辑外置提示音".to_owned();
         }
@@ -1000,14 +1015,14 @@ fn icon(
                 } else {
                     patch.feature.name
                 };
-                let mut item = Item::feature(patch, store, label);
+                let mut item = Item::feature(patch, store, label)?;
                 if pending == Some(index) {
                     item.label = item.label.dark_green();
                     item.value = occupied_feature(patch, store);
                 }
-                item
+                Ok(item)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         if enabled {
             for label in ["更换图标", "恢复默认"] {
                 let mut item = Item::action(style(label));
@@ -1099,14 +1114,16 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     let mut pending = None;
+    let mut outdated = false;
     loop {
         if inherited.is_some() && store.files[&store.target].backed_up()? {
             inherited = None;
-            if store.files.values().all(|file| file.issue.is_none()) {
-                selected = selected.saturating_sub(1);
-            }
         }
-        let outdated = inherited.is_some() || store.files.values().any(|file| file.issue.is_some());
+        let updates = feature::updates(&store, &prepared, inherited.as_ref())?;
+        if outdated && updates.is_empty() {
+            selected = selected.saturating_sub(1);
+        }
+        outdated = !updates.is_empty();
         let offset = usize::from(outdated);
         let mut items: Vec<Item> = menu
             .iter()
@@ -1122,31 +1139,19 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                 {
                     let mut item = Item::action(style(name));
                     item.detail = patch.feature.description.to_owned();
-                    return item;
+                    return Ok(item);
                 }
-                let mut item = Item::feature(patch, &store, patch.feature.name);
+                let mut item = Item::feature(patch, &store, patch.feature.name)?;
                 if pending == Some(index) {
                     item.label = item.label.dark_green();
                     item.value = occupied_feature(patch, &store);
                 }
-                item
+                Ok(item)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         if outdated {
             let mut update = Item::action("更新补丁".dark_green());
-            update.detail = store
-                .files
-                .values()
-                .filter_map(|file| file.issue.as_deref())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(source) = &inherited {
-                update.detail = if update.detail.is_empty() {
-                    source.detail.clone()
-                } else {
-                    format!("{}\n{}", source.detail, update.detail)
-                };
-            }
+            update.detail = updates.join("\n");
             if pending == Some(menu.len() + 1) {
                 update.value = occupied("更新");
             }
@@ -1238,10 +1243,6 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
             screen.change(&mut store, &prepared, change, pending == Some(index))?;
         pending = retry.then_some(index);
         notice = message;
-        if outdated && inherited.is_none() && store.files.values().all(|file| file.issue.is_none())
-        {
-            selected = selected.saturating_sub(1);
-        }
         if screen.exiting {
             return Ok(());
         }

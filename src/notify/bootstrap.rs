@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     os::windows::io::AsRawHandle,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use tempfile::Builder;
@@ -25,6 +25,21 @@ const DLL: &[u8] = include_bytes!(concat!(
     "/Microsoft.WindowsAppRuntime.Bootstrap.dll"
 ));
 const INSTALL: &str = "系统通知需要 Windows App Runtime 2（x64），请安装后重新启用：\nhttps://learn.microsoft.com/windows/apps/windows-app-sdk/downloads";
+
+include!(concat!(env!("OUT_DIR"), "/bootstrap.rs"));
+
+pub fn path(target: &Path) -> Result<PathBuf> {
+    Ok(target
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("找不到微信安装目录")?
+        .join(BOOTSTRAP))
+}
+
+pub fn outdated(target: &Path) -> Result<bool> {
+    let path = path(target)?;
+    Ok(!path.try_exists()? || install::file_version(&path)? < VERSION)
+}
 
 fn check(path: &Path) -> Result<()> {
     let path = HSTRING::from(path.as_os_str());
@@ -93,7 +108,7 @@ fn register(progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<()> {
+pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<bool> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -102,15 +117,11 @@ pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<(
     }
 
     progress.check()?;
-    let directory = target
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("找不到微信安装目录")?;
-    let path = directory.join(BOOTSTRAP);
+    let path = path(target)?;
     if enabled && path.is_file() {
-        return Ok(());
+        return Ok(false);
     }
-    let launcher = File::open(directory.join("Weixin.exe"))?;
+    let launcher = File::open(path.with_file_name("Weixin.exe"))?;
     let mut embedded = Builder::new().suffix(".dll").tempfile()?;
     embedded.write_all(DLL)?;
     let embedded = embedded.into_temp_path();
@@ -132,14 +143,13 @@ pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<(
         return Err(io::Error::last_os_error().into());
     }
     match fs::read(&path) {
-        Ok(current)
-            if current == DLL
-                || install::file_version(&path)? > install::file_version(&embedded)? =>
-        {
-            Ok(())
+        Ok(current) if current == DLL || install::file_version(&path)? > VERSION => {
+            return Ok(false);
         }
-        Ok(_) => store::write(&path, DLL, progress),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => store::write(&path, DLL, progress),
-        Err(e) => Err(e.into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+    store::write(&path, DLL, progress)?;
+    Ok(true)
 }

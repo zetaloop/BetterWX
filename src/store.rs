@@ -358,6 +358,7 @@ impl Store {
                 .write(true)
                 .open(target)
                 .err()
+                .filter(|error| error.kind() != std::io::ErrorKind::NotFound)
                 .map(|error| format!("无法写入 {}：{error}", display(target)))
         })
     }

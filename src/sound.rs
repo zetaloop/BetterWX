@@ -149,7 +149,7 @@ pub fn pick(sound: &Sound) -> Result<Option<PathBuf>> {
     crate::dialog::pick(&format!("更换提示音：{}", sound.name), Vec::new())
 }
 
-pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
+pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<bool> {
     let mut missing = Vec::new();
     for sound in SOUNDS {
         progress.check()?;
@@ -164,11 +164,12 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
             Err(error) => return Err(error.into()),
         }
     }
+    let changed = !missing.is_empty();
     let files = originals(&qrc::Source::loaded(store, Some(patch)), &missing, progress)?;
     for (sound, data) in missing.into_iter().zip(files) {
         sound.write(&store.target, &data, progress)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {

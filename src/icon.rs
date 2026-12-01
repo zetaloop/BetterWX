@@ -77,17 +77,18 @@ pub fn restore(source: &qrc::Source<'_>, progress: &Progress) -> Result<()> {
     write(source.target, &original(source, progress)?, progress)
 }
 
-pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
+pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<bool> {
     let path = path(&store.target)?;
     match fs::read(&path) {
         Ok(data) => validate(&data, progress)
             .map_err(|error| format!("{}：{error}", store::display(&path)))?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            restore(&qrc::Source::loaded(store, Some(patch)), progress)?
+            restore(&qrc::Source::loaded(store, Some(patch)), progress)?;
+            return Ok(true);
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {

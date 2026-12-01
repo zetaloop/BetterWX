@@ -158,11 +158,11 @@ impl Prepared {
         }
     }
 
-    pub fn outdated(&self, store: &Store) -> bool {
+    pub fn outdated(&self, store: &Store) -> Result<bool> {
         let Ok(modes) = &self.edits else {
-            return false;
+            return Ok(false);
         };
-        store.files.iter().any(|(target, file)| {
+        if store.files.iter().any(|(target, file)| {
             let Some(mode) = file.enabled.get(self.feature.id) else {
                 return false;
             };
@@ -173,19 +173,48 @@ impl Prepared {
                         .any(|edit| current.matches(edit.range.start, &edit.bytes) != Some(true))
                 })
             })
-        })
+        }) {
+            return Ok(true);
+        }
+        Ok(self.state(store).enabled() && !self.pending(&store.target)?.is_empty())
     }
 
-    pub fn status(&self, store: &Store) -> String {
+    pub fn pending(&self, target: &Path) -> Result<Vec<PathBuf>> {
+        let files = match self.feature.id {
+            id if id == icon::FEATURE.id => vec![icon::path(target)?],
+            id if id == sound::FEATURE.id => sound::SOUNDS
+                .iter()
+                .map(|sound| sound.path(target))
+                .collect::<Result<_>>()?,
+            #[cfg(windows)]
+            id if id == crate::notify::FEATURE.id => {
+                return Ok(if crate::notify::bootstrap::outdated(target)? {
+                    vec![crate::notify::bootstrap::path(target)?]
+                } else {
+                    Vec::new()
+                });
+            }
+            _ => Vec::new(),
+        };
+        let mut pending = Vec::new();
+        for file in files {
+            if !file.try_exists()? {
+                pending.push(file);
+            }
+        }
+        Ok(pending)
+    }
+
+    pub fn status(&self, store: &Store) -> Result<String> {
         if let Some(error) = self.error(store) {
-            return format!("不可用：{error}");
+            return Ok(format!("不可用：{error}"));
         }
         let label = self.label(self.state(store));
-        if self.outdated(store) {
+        Ok(if self.outdated(store)? {
             format!("{label}，待更新")
         } else {
             label.to_owned()
-        }
+        })
     }
 
     pub fn next(&self, store: &Store) -> Option<usize> {
@@ -570,7 +599,7 @@ pub fn change(
     let targets = patch.targets(store, mode)?;
     sources(store, targets.iter())?;
     if mode.is_some() {
-        initialize(store, patch, progress)?;
+        initialize(store, patch, patch.state(store).enabled(), progress)?;
     }
     let mut contents = BTreeMap::new();
     for target in targets {
@@ -599,17 +628,17 @@ fn sources<'a>(store: &Store, targets: impl Iterator<Item = &'a PathBuf>) -> Res
     Ok(())
 }
 
-fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<()> {
+fn initialize(store: &Store, patch: &Prepared, enabled: bool, progress: &Progress) -> Result<bool> {
+    #[cfg(not(windows))]
+    let _ = enabled;
     match patch.feature.id {
         id if id == sound::FEATURE.id => sound::initialize(store, patch, progress),
         id if id == icon::FEATURE.id => icon::initialize(store, patch, progress),
         #[cfg(windows)]
-        id if id == crate::notify::FEATURE.id => crate::notify::bootstrap::initialize(
-            &store.target,
-            patch.state(store).enabled() && !patch.outdated(store),
-            progress,
-        ),
-        _ => Ok(()),
+        id if id == crate::notify::FEATURE.id => {
+            crate::notify::bootstrap::initialize(&store.target, enabled, progress)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -677,21 +706,49 @@ pub fn update(
     prepared: &[Prepared],
     inherited: Option<&inherit::Source>,
     progress: &Progress,
-) -> Result<()> {
+) -> Result<bool> {
     sources(store, contents.keys())?;
+    let mut changed = !contents.is_empty();
     if let Some(source) = inherited {
         source.copy(store, &contents, progress)?;
     }
     for patch in prepared {
-        if contents
-            .values()
-            .any(|content| content.enabled.contains_key(patch.feature.id))
-        {
-            initialize(store, patch, progress)?;
+        let active = store.files.iter().any(|(target, file)| {
+            contents
+                .get(target)
+                .map_or(&file.enabled, |content| &content.enabled)
+                .contains_key(patch.feature.id)
+        });
+        if active && (!patch.state(store).enabled() || patch.outdated(store)?) {
+            changed |= initialize(store, patch, false, progress)?;
         }
     }
     describe(store, &contents, prepared, progress)?;
-    store.save(contents, progress)
+    store.save(contents, progress)?;
+    Ok(changed)
+}
+
+pub fn updates(
+    store: &Store,
+    prepared: &[Prepared],
+    inherited: Option<&inherit::Source>,
+) -> Result<Vec<String>> {
+    let mut details: Vec<_> = inherited
+        .map(|source| source.detail.clone())
+        .into_iter()
+        .chain(store.files.values().filter_map(|file| file.issue.clone()))
+        .collect();
+    for patch in prepared {
+        if patch.state(store).enabled() {
+            details.extend(
+                patch
+                    .pending(&store.target)?
+                    .iter()
+                    .map(|path| format!("{} 待更新", store::display(path))),
+            );
+        }
+    }
+    Ok(details)
 }
 
 pub fn describe(

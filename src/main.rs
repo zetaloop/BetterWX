@@ -236,20 +236,13 @@ fn run() -> Result<()> {
                 println!("{issue}");
             }
             for patch in &prepared {
-                println!("{}：{}", patch.feature.name, patch.status(&store));
+                println!("{}：{}", patch.feature.name, patch.status(&store)?);
             }
-            let issues = store
-                .files
-                .values()
-                .filter_map(|file| file.issue.as_ref())
-                .collect::<Vec<_>>();
-            if !issues.is_empty() || inherited.is_some() {
+            let updates = feature::updates(&store, &prepared, inherited.as_ref())?;
+            if !updates.is_empty() {
                 println!("更新补丁：");
-                if let Some(source) = &inherited {
-                    println!("{}", source.detail);
-                }
-                for issue in issues {
-                    println!("  {issue}");
+                for detail in updates {
+                    println!("  {detail}");
                 }
             }
         }
@@ -315,8 +308,7 @@ fn run() -> Result<()> {
         }
         "update" => {
             let contents = feature::rebuild(&store, &prepared, inherited.as_ref(), &progress)?;
-            let changed = !contents.is_empty();
-            feature::update(
+            let changed = feature::update(
                 &mut store,
                 contents,
                 &prepared,

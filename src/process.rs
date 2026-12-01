@@ -77,15 +77,8 @@ pub fn using(paths: &[PathBuf]) -> Result<Vec<Process>> {
     let session = Session(handle);
     let paths: Vec<Vec<u16>> = paths
         .iter()
-        .map(|path| {
-            Ok(path
-                .canonicalize()?
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect())
-        })
-        .collect::<Result<_>>()?;
+        .map(|path| path.as_os_str().encode_wide().chain([0]).collect())
+        .collect();
     let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
     let error = unsafe {
         RmRegisterResources(
