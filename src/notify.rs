@@ -1265,6 +1265,13 @@ fn create(
     code.mov(rcx, rsi)?;
     code.call(found[DISPLAY].start)?;
     code.mov(edi, eax)?;
+    code.test(edi, edi)?;
+    code.jle(cleanup)?;
+    native.trace(
+        &mut code,
+        &mut constants,
+        "Notification title registration failed.\n",
+    )?;
     code.set_label(&mut cleanup)?;
     release(&mut code, 0x28)?;
     release(&mut code, 0x20)?;
@@ -1397,7 +1404,7 @@ fn registration(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Re
     }
     code.test(edi, edi)?;
     code.jz(cleanup)?;
-    code.or(edi, 0x8007_0000u32 as i32)?;
+    code.mov(edi, 1)?;
     code.set_label(&mut cleanup)?;
     code.mov(eax, edi)?;
     end(&mut code, &saved, 0xe8)?;
