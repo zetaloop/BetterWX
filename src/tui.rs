@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     io::{IsTerminal, Stdout, Write, stdout},
     path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError},
@@ -20,41 +20,14 @@ use crossterm::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    Result, feature, inherit, install,
+    Result, feature,
+    feature::{Change, Plan},
+    inherit, install,
     progress::{FRAME, Progress, Step},
-    store::{self, Content, Store},
+    store::{self, Store},
 };
 
 type Line = StyledContent<String>;
-
-enum Change<'a> {
-    Feature(&'a feature::Prepared, Option<usize>),
-    Update(BTreeMap<PathBuf, Content>, Option<&'a inherit::Source>),
-    Restore,
-}
-
-impl Change<'_> {
-    fn targets(&self, store: &Store, prepared: &[feature::Prepared]) -> Result<Vec<PathBuf>> {
-        match self {
-            Self::Feature(patch, mode) => patch.targets(store, *mode),
-            Self::Update(contents, _) => {
-                let mut targets: Vec<_> = contents.keys().cloned().collect();
-                for patch in prepared {
-                    if store.files.iter().any(|(target, file)| {
-                        contents
-                            .get(target)
-                            .map_or(&file.enabled, |content| &content.enabled)
-                            .contains_key(patch.feature.id)
-                    }) {
-                        targets.extend(patch.pending(&store.target)?);
-                    }
-                }
-                Ok(targets)
-            }
-            Self::Restore => Ok(store.changed()),
-        }
-    }
-}
 
 struct Item {
     marker: &'static str,
@@ -451,36 +424,46 @@ impl Screen {
         Ok(true)
     }
 
-    fn change(
+    fn change<'a>(
         &mut self,
         store: &mut Store,
-        prepared: &[feature::Prepared],
-        change: Change<'_>,
-        pending: bool,
-    ) -> Result<(bool, String)> {
-        let targets = change.targets(store, prepared)?;
-        if !self.sources(store, &targets)? {
-            return Ok((false, String::new()));
+        prepared: &'a [feature::Prepared],
+        change: Change<'a>,
+        pending: Option<Plan<'a>>,
+    ) -> Result<(Option<Plan<'a>>, String)> {
+        let detail = format!(" -- {}", version(&store.target)?);
+        let retry = pending.is_some();
+        let plan = match pending {
+            Some(plan) => plan,
+            None => match self.work("准备文件内容", &detail, |progress| {
+                change.prepare(store, prepared, progress)
+            }) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Ok((None, String::new())),
+                Err(error) => return Ok((None, error.to_string())),
+            },
+        };
+        if !self.sources(store, &plan.targets)? {
+            return Ok((None, String::new()));
         }
-        let error = store.write_error(&targets);
-        let terminate = error.is_some() && pending;
+        let error = store.write_error(&plan.targets);
+        let terminate = error.is_some() && retry;
         if let Some(error) = error
             && !terminate
         {
             return Ok(if cfg!(windows) {
-                (true, String::new())
+                (Some(plan), String::new())
             } else {
-                (false, error)
+                (None, error)
             });
         }
-        let detail = format!(" -- {}", version(&store.target)?);
         let notice = match self.work("写入", &detail, |progress| {
-            apply(store, prepared, change, terminate, progress)
+            apply(store, prepared, plan, terminate, progress)
         }) {
             Ok(_) => String::new(),
             Err(error) => error.to_string(),
         };
-        Ok((false, notice))
+        Ok((None, notice))
     }
 
     fn about(&mut self) -> Result<()> {
@@ -674,20 +657,23 @@ fn occupied(action: &str) -> String {
     format!("再按一下可以结束进程以继续{action}")
 }
 
-fn occupied_feature(patch: &feature::Prepared, store: &Store) -> String {
-    match patch.next(store) {
+fn occupied_feature(patch: &feature::Prepared, store: &Store) -> Result<String> {
+    if patch.outdated(store)? {
+        return Ok(occupied("更新"));
+    }
+    Ok(match patch.next(store)? {
         None => occupied("关闭"),
         Some(mode) if patch.edits.as_ref().is_ok_and(|modes| modes.len() > 1) => occupied(
             &format!("切换为{}", patch.label(feature::State::Enabled(mode))),
         ),
         Some(_) => occupied("开启"),
-    }
+    })
 }
 
 fn apply(
     store: &mut Store,
     prepared: &[feature::Prepared],
-    change: Change<'_>,
+    plan: Plan<'_>,
     terminate: bool,
     progress: &Progress,
 ) -> Result<()> {
@@ -695,16 +681,15 @@ fn apply(
     let _ = terminate;
     #[cfg(windows)]
     if terminate {
-        let targets = change.targets(store, prepared)?;
         let step = progress.activity("查询占用进程");
         step.detail(
-            targets
+            plan.targets
                 .iter()
                 .map(|path| store::display(path))
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        let processes = crate::process::using(&targets)?;
+        let processes = crate::process::using(&plan.targets)?;
         step.finish(
             processes
                 .iter()
@@ -717,41 +702,7 @@ fn apply(
             process.terminate(progress)?;
         }
     }
-    if let Change::Update(contents, inherited) = change {
-        return feature::update(store, contents, prepared, inherited, progress).map(|_| ());
-    }
-    let step = progress.activity("准备文件内容");
-    let contents = match &change {
-        Change::Feature(patch, mode) => {
-            let contents = feature::change(store, patch, *mode, prepared, progress)?;
-            step.finish(format!(
-                "{}；{}",
-                patch.feature.name,
-                patch.label(mode.map_or(feature::State::Disabled, feature::State::Enabled))
-            ));
-            contents
-        }
-        Change::Restore => {
-            let contents = store.originals()?;
-            step.finish("恢复原始内容");
-            contents
-        }
-        Change::Update(..) => unreachable!(),
-    };
-    feature::describe(store, &contents, prepared, progress)?;
-    store.save(contents, progress)?;
-    let mut source = crate::qrc::Source::loaded(store, prepared);
-    if matches!(&change, Change::Restore)
-        || matches!(&change, Change::Feature(patch, None) if patch.feature.id == crate::sound::FEATURE.id)
-    {
-        crate::sound::cleanup(&mut source, progress)?;
-    }
-    if matches!(&change, Change::Restore)
-        || matches!(&change, Change::Feature(patch, None) if patch.feature.id == crate::icon::FEATURE.id)
-    {
-        crate::icon::cleanup(&mut source, progress)?;
-    }
-    Ok(())
+    plan.apply(store, prepared, progress).map(|_| ())
 }
 
 fn coexist(
@@ -762,15 +713,15 @@ fn coexist(
 ) -> Result<()> {
     let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
-    let mut pending = false;
+    let mut pending = None;
     let mut notice = String::new();
     loop {
         let state = patch.state(store);
         let enabled = state.enabled();
         let mut support = Item::feature(patch, store, "共存支持")?;
-        if pending {
+        if pending.is_some() {
             support.label = support.label.dark_green();
-            support.value = occupied(if enabled { "关闭" } else { "开启" });
+            support.value = occupied_feature(patch, store)?;
         }
         let mut items = vec![support];
         if enabled {
@@ -812,22 +763,18 @@ fn coexist(
             return Ok(());
         }
         if selected == 0 {
-            if let Some(error) = patch.issue(store) {
-                notice = error.clone();
+            if let Some(error) = patch.error(store) {
+                notice = error;
                 continue;
             }
-            (pending, notice) = screen.change(
-                store,
-                prepared,
-                Change::Feature(patch, (!enabled).then_some(0)),
-                pending,
-            )?;
+            let change = Change::Feature(patch, patch.next(store)?);
+            (pending, notice) = screen.change(store, prepared, change, pending.take())?;
             if screen.exiting {
                 return Ok(());
             }
             continue;
         }
-        pending = false;
+        pending = None;
         let letter = char::from(b'A' + selected as u8 - 1);
         let path = crate::coexist::entry(&store.target, letter)?;
         let exists = match crate::coexist::exists(&path) {
@@ -931,7 +878,7 @@ fn sounds(
 ) -> Result<()> {
     let detail = format!(" -- {}", version(&store.target)?);
     let mut selected = 0;
-    let mut pending = false;
+    let mut pending = None;
     let mut notice = String::new();
     loop {
         let state = patch.state(store);
@@ -940,9 +887,9 @@ fn sounds(
         if patch.edits.is_ok() {
             support.detail = "启用后可以编辑外置提示音".to_owned();
         }
-        if pending {
+        if pending.is_some() {
             support.label = support.label.dark_green();
-            support.value = occupied(if enabled { "关闭" } else { "开启" });
+            support.value = occupied_feature(patch, store)?;
         }
         let mut items = vec![support];
         if enabled {
@@ -965,7 +912,7 @@ fn sounds(
             return Ok(());
         }
         if selected != 0 {
-            pending = false;
+            pending = None;
             notice = match sound(screen, store, patch, &crate::sound::SOUNDS[selected - 1]) {
                 Ok(()) => String::new(),
                 Err(error) => error.to_string(),
@@ -975,16 +922,12 @@ fn sounds(
             }
             continue;
         }
-        if let Some(error) = patch.issue(store) {
-            notice = error.clone();
+        if let Some(error) = patch.error(store) {
+            notice = error;
             continue;
         }
-        (pending, notice) = screen.change(
-            store,
-            prepared,
-            Change::Feature(patch, (!enabled).then_some(0)),
-            pending,
-        )?;
+        let change = Change::Feature(patch, patch.next(store)?);
+        (pending, notice) = screen.change(store, prepared, change, pending.take())?;
         if screen.exiting {
             return Ok(());
         }
@@ -1006,7 +949,7 @@ fn icon(
         .chain([patch])
         .collect();
     let mut selected = 0;
-    let mut pending = None;
+    let mut pending: Option<(usize, Plan<'_>)> = None;
     let mut notice = String::new();
     loop {
         let enabled = patch.state(store).enabled();
@@ -1020,9 +963,9 @@ fn icon(
                     patch.feature.name
                 };
                 let mut item = Item::feature(patch, store, label)?;
-                if pending == Some(index) {
+                if pending.as_ref().is_some_and(|(item, _)| *item == index) {
                     item.label = item.label.dark_green();
-                    item.value = occupied_feature(patch, store);
+                    item.value = occupied_feature(patch, store)?;
                 }
                 Ok(item)
             })
@@ -1047,14 +990,17 @@ fn icon(
             return Ok(());
         }
         if let Some(patch) = patches.get(selected) {
-            if let Some(error) = patch.issue(store) {
-                notice = error.clone();
+            if let Some(error) = patch.error(store) {
+                notice = error;
                 continue;
             }
-            let change = Change::Feature(patch, patch.next(store));
-            let (retry, message) =
-                screen.change(store, prepared, change, pending == Some(selected))?;
-            pending = retry.then_some(selected);
+            let change = Change::Feature(patch, patch.next(store)?);
+            let plan = pending
+                .take()
+                .filter(|(index, _)| *index == selected)
+                .map(|(_, plan)| plan);
+            let (retry, message) = screen.change(store, prepared, change, plan)?;
+            pending = retry.map(|plan| (selected, plan));
             notice = message;
             if screen.exiting {
                 return Ok(());
@@ -1097,7 +1043,7 @@ fn icon(
 
 fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
     let detail = format!(" -- {}", version(path)?);
-    let Some((mut store, prepared, mut inherited)) = screen.work("分析", &detail, |progress| {
+    let Some((mut store, prepared, inherited)) = screen.work("分析", &detail, |progress| {
         let mut store = Store::open(path, progress)?;
         let prepared = feature::scan(&mut store, progress)?;
         feature::inspect(&mut store, &prepared, progress)?;
@@ -1118,13 +1064,14 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
         .filter_map(|file| file.source_issue.as_deref())
         .collect::<Vec<_>>()
         .join("\n");
-    let mut pending = None;
+    let mut inherited = inherited.as_ref();
+    let mut pending: Option<(usize, Plan<'_>)> = None;
     let mut outdated = false;
     loop {
         if inherited.is_some() && store.files[&store.target].backed_up()? {
             inherited = None;
         }
-        let updates = feature::updates(&store, &prepared, inherited.as_ref())?;
+        let updates = feature::updates(&store, &prepared, inherited)?;
         if outdated && updates.is_empty() {
             selected = selected.saturating_sub(1);
         }
@@ -1147,9 +1094,9 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                     return Ok(item);
                 }
                 let mut item = Item::feature(patch, &store, patch.feature.name)?;
-                if pending == Some(index) {
+                if pending.as_ref().is_some_and(|(item, _)| *item == index) {
                     item.label = item.label.dark_green();
-                    item.value = occupied_feature(patch, &store);
+                    item.value = occupied_feature(patch, &store)?;
                 }
                 Ok(item)
             })
@@ -1157,14 +1104,20 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
         if outdated {
             let mut update = Item::action("更新补丁".dark_green());
             update.detail = updates.join("\n");
-            if pending == Some(menu.len() + 1) {
+            if pending
+                .as_ref()
+                .is_some_and(|(item, _)| *item == menu.len() + 1)
+            {
                 update.value = occupied("更新");
             }
             items.insert(0, update);
         }
         let mut restore = Item::action(style("恢复原版"));
         restore.detail = "还原已备份的原版文件".to_owned();
-        if pending == Some(menu.len()) {
+        if pending
+            .as_ref()
+            .is_some_and(|(item, _)| *item == menu.len())
+        {
             restore.label = restore.label.dark_green();
             restore.value = occupied("恢复");
         } else if store.changed().is_empty() {
@@ -1192,23 +1145,7 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
             selected - offset
         };
         let change = if outdated && selected == 0 {
-            let targets: Vec<_> = store.files.keys().cloned().collect();
-            if !screen.sources(&mut store, &targets)? {
-                if screen.exiting {
-                    return Ok(());
-                }
-                continue;
-            }
-            match screen.work("准备更新", &detail, |progress| {
-                feature::rebuild(&store, &prepared, inherited.as_ref(), progress)
-            }) {
-                Ok(Some(contents)) => Change::Update(contents, inherited.as_ref()),
-                Ok(None) => return Ok(()),
-                Err(error) => {
-                    notice = error.to_string();
-                    continue;
-                }
-            }
+            Change::Update(inherited)
         } else if let Some(patch) = menu.get(index) {
             if [
                 crate::coexist::FEATURE.id,
@@ -1234,19 +1171,22 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                 }
                 continue;
             }
-            if let Some(error) = patch.issue(&store) {
-                notice = error.clone();
+            if let Some(error) = patch.error(&store) {
+                notice = error;
                 continue;
             }
-            Change::Feature(patch, patch.next(&store))
+            Change::Feature(patch, patch.next(&store)?)
         } else if index == menu.len() {
             Change::Restore
         } else {
             return Ok(());
         };
-        let (retry, message) =
-            screen.change(&mut store, &prepared, change, pending == Some(index))?;
-        pending = retry.then_some(index);
+        let plan = pending
+            .take()
+            .filter(|(item, _)| *item == index)
+            .map(|(_, plan)| plan);
+        let (retry, message) = screen.change(&mut store, &prepared, change, plan)?;
+        pending = retry.map(|plan| (index, plan));
         notice = message;
         if screen.exiting {
             return Ok(());

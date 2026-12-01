@@ -94,6 +94,21 @@ pub struct Prepared {
     pub resources: BTreeMap<PathBuf, qrc::Tables>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Change<'a> {
+    Feature(&'a Prepared, Option<usize>),
+    Update(Option<&'a inherit::Source>),
+    Restore,
+}
+
+pub struct Plan<'a> {
+    pub targets: Vec<PathBuf>,
+    contents: BTreeMap<PathBuf, Content>,
+    initialize: Vec<(&'a Prepared, bool)>,
+    cleanup: Vec<&'static Feature>,
+    inherited: Option<&'a inherit::Source>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Disabled,
@@ -120,16 +135,6 @@ impl Prepared {
                         .err()
                         .map(|error| format!("{}：{error}", store::display(target)))
                 }),
-        }
-    }
-
-    pub fn issue<'a>(&'a self, store: &'a Store) -> Option<&'a String> {
-        match &self.edits {
-            Err(error) => Some(error),
-            Ok(modes) => modes
-                .iter()
-                .flat_map(|mode| mode.edits.keys())
-                .find_map(|target| store.files[target].issue.as_ref()),
         }
     }
 
@@ -175,10 +180,12 @@ impl Prepared {
         }) {
             return Ok(true);
         }
-        Ok(self.state(store).enabled() && !self.pending(&store.target)?.is_empty())
+        Ok(self.state(store).enabled() && !self.pending(&store.target, false)?.is_empty())
     }
 
-    pub fn pending(&self, target: &Path) -> Result<Vec<PathBuf>> {
+    pub fn pending(&self, target: &Path, enabled: bool) -> Result<Vec<PathBuf>> {
+        #[cfg(not(windows))]
+        let _ = enabled;
         let files = match self.feature.id {
             id if id == icon::FEATURE.id => vec![icon::path(target)?],
             id if id == sound::FEATURE.id => sound::SOUNDS
@@ -187,6 +194,9 @@ impl Prepared {
                 .collect::<Result<_>>()?,
             #[cfg(windows)]
             id if id == crate::notify::FEATURE.id => {
+                if enabled && crate::notify::bootstrap::path(target)?.is_file() {
+                    return Ok(Vec::new());
+                }
                 return Ok(if crate::notify::bootstrap::outdated(target)? {
                     vec![crate::notify::bootstrap::path(target)?]
                 } else {
@@ -216,26 +226,17 @@ impl Prepared {
         })
     }
 
-    pub fn next(&self, store: &Store) -> Option<usize> {
-        match self.state(store) {
+    pub fn next(&self, store: &Store) -> Result<Option<usize>> {
+        if let State::Enabled(mode) = self.state(store)
+            && self.outdated(store)?
+        {
+            return Ok(Some(mode));
+        }
+        Ok(match self.state(store) {
             State::Enabled(mode) if mode + 1 == self.edits.as_ref().expect("modes").len() => None,
             State::Enabled(mode) => Some(mode + 1),
             _ => Some(0),
-        }
-    }
-
-    pub fn targets(&self, store: &Store, mode: Option<usize>) -> Result<Vec<PathBuf>> {
-        Ok(self
-            .edits
-            .as_ref()
-            .map_err(|error| error.clone())?
-            .iter()
-            .flat_map(|mode| mode.edits.keys())
-            .filter(|target| store.files[*target].enabled.get(self.feature.id).copied() != mode)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect())
+        })
     }
 }
 
@@ -585,36 +586,6 @@ pub fn inspect(store: &mut Store, prepared: &[Prepared], progress: &Progress) ->
     Ok(())
 }
 
-pub fn change(
-    store: &Store,
-    patch: &Prepared,
-    mode: Option<usize>,
-    prepared: &[Prepared],
-    progress: &Progress,
-) -> Result<BTreeMap<PathBuf, Content>> {
-    if let Some(issue) = patch.issue(store) {
-        return Err(issue.clone().into());
-    }
-    let targets = patch.targets(store, mode)?;
-    sources(store, targets.iter())?;
-    if mode.is_some() {
-        initialize(store, patch, patch.state(store).enabled(), progress)?;
-    }
-    let mut contents = BTreeMap::new();
-    for target in targets {
-        let file = &store.files[&target];
-        let mut enabled = file.enabled.clone();
-        if let Some(mode) = mode {
-            enabled.insert(patch.feature.id.to_owned(), mode);
-        } else {
-            enabled.remove(patch.feature.id);
-        }
-        let data = generate(&file.original, &enabled, prepared, &target)?;
-        contents.insert(target, Content { data, enabled });
-    }
-    Ok(contents)
-}
-
 fn sources<'a>(store: &Store, targets: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
     for target in targets {
         let file = &store.files[target];
@@ -641,90 +612,170 @@ fn initialize(store: &Store, patch: &Prepared, enabled: bool, progress: &Progres
     }
 }
 
-pub fn rebuild(
-    store: &Store,
-    prepared: &[Prepared],
-    inherited: Option<&inherit::Source>,
-    progress: &Progress,
-) -> Result<BTreeMap<PathBuf, Content>> {
-    sources(store, store.files.keys())?;
-    let mut enabled = Vec::new();
-    for patch in prepared {
-        let mode = if let Some(source) = inherited {
-            let Some(mode) = source.modes.get(patch.feature.id) else {
-                continue;
-            };
-            patch
-                .edits
-                .as_ref()
-                .map_err(|error| format!("{}：{error}", patch.feature.name))?
-                .iter()
-                .position(|choice| choice.id == *mode)
-                .ok_or_else(|| format!("{} 找不到模式：{mode}", patch.feature.name))?
-        } else {
-            match patch.state(store) {
-                State::Disabled => continue,
-                State::Enabled(mode) => mode,
-                State::Partial => 0,
-            }
+impl<'a> Change<'a> {
+    pub fn prepare(
+        self,
+        store: &Store,
+        prepared: &'a [Prepared],
+        progress: &Progress,
+    ) -> Result<Plan<'a>> {
+        let inherited = match self {
+            Self::Update(source) => source,
+            _ => None,
         };
-        enabled.push((patch, mode));
-    }
-    let mut contents = BTreeMap::new();
-    for (target, file) in &store.files {
-        progress.check()?;
-        let current = file
-            .current()
-            .map_err(|error| format!("{}：{error}", store::display(target)))?;
-        let selected = enabled
-            .iter()
-            .filter(|(patch, mode)| {
-                patch.edits.as_ref().expect("mode not prepared")[*mode]
-                    .edits
-                    .contains_key(target)
-            })
-            .map(|(patch, mode)| (patch.feature.id.to_owned(), *mode))
-            .collect();
-        let data = generate(&file.original, &selected, prepared, target)?;
-        if file.issue.is_some() || current != &data {
-            contents.insert(
-                target.clone(),
-                Content {
-                    data,
-                    enabled: selected,
-                },
-            );
+        let mut enabled = Vec::new();
+        if matches!(self, Self::Update(_)) {
+            for patch in prepared {
+                let mode = if let Some(source) = inherited {
+                    let Some(mode) = source.modes.get(patch.feature.id) else {
+                        continue;
+                    };
+                    patch
+                        .edits
+                        .as_ref()
+                        .map_err(|error| format!("{}：{error}", patch.feature.name))?
+                        .iter()
+                        .position(|choice| choice.id == *mode)
+                        .ok_or_else(|| format!("{} 找不到模式：{mode}", patch.feature.name))?
+                } else {
+                    match patch.state(store) {
+                        State::Disabled => continue,
+                        State::Enabled(mode) => mode,
+                        State::Partial => 0,
+                    }
+                };
+                enabled.push((patch, mode));
+            }
         }
+        let mut contents = if matches!(self, Self::Restore) {
+            store.originals()?
+        } else {
+            BTreeMap::new()
+        };
+        if !matches!(self, Self::Restore) {
+            let targets: BTreeSet<_> = match self {
+                Self::Feature(patch, _) => {
+                    if let Some(error) = patch.error(store) {
+                        return Err(error.into());
+                    }
+                    patch
+                        .edits
+                        .as_ref()
+                        .expect("modes")
+                        .iter()
+                        .flat_map(|mode| mode.edits.keys())
+                        .collect()
+                }
+                _ => store.files.keys().collect(),
+            };
+            for target in targets {
+                progress.check()?;
+                let file = &store.files[target];
+                let current = file
+                    .current()
+                    .map_err(|error| format!("{}：{error}", store::display(target)))?;
+                let selected = match self {
+                    Self::Feature(patch, mode) => {
+                        let mut selected = file.enabled.clone();
+                        if let Some(mode) = mode {
+                            selected.insert(patch.feature.id.to_owned(), mode);
+                        } else {
+                            selected.remove(patch.feature.id);
+                        }
+                        selected
+                    }
+                    _ => enabled
+                        .iter()
+                        .filter(|(patch, mode)| {
+                            patch.edits.as_ref().expect("modes")[*mode]
+                                .edits
+                                .contains_key(target)
+                        })
+                        .map(|(patch, mode)| (patch.feature.id.to_owned(), *mode))
+                        .collect(),
+                };
+                let data = generate(&file.original, &selected, prepared, target)?;
+                if file.issue.is_some() || current != &data {
+                    contents.insert(
+                        target.clone(),
+                        Content {
+                            data,
+                            enabled: selected,
+                        },
+                    );
+                }
+            }
+        }
+        let mut targets: BTreeSet<_> = contents.keys().cloned().collect();
+        let mut initialize = Vec::new();
+        if !matches!(self, Self::Restore) {
+            for patch in prepared {
+                let requested = matches!(self, Self::Feature(selected, Some(_)) if selected.feature.id == patch.feature.id);
+                let active = requested
+                    || store.files.iter().any(|(target, file)| {
+                        contents
+                            .get(target)
+                            .map(|content| &content.enabled)
+                            .or_else(|| matches!(self, Self::Update(_)).then_some(&file.enabled))
+                            .is_some_and(|enabled| enabled.contains_key(patch.feature.id))
+                    });
+                if active && (requested || patch.outdated(store)? || !patch.state(store).enabled())
+                {
+                    let switching = matches!(
+                        self,
+                        Self::Feature(selected, Some(mode))
+                            if selected.feature.id == patch.feature.id
+                                && matches!(patch.state(store), State::Enabled(previous) if previous != mode)
+                    );
+                    let enabled =
+                        patch.state(store).enabled() && (switching || !patch.outdated(store)?);
+                    targets.extend(patch.pending(&store.target, enabled)?);
+                    initialize.push((patch, enabled));
+                }
+            }
+        }
+        let cleanup = match self {
+            Self::Feature(patch, None) => vec![patch.feature],
+            Self::Restore => FEATURES.iter().collect(),
+            _ => Vec::new(),
+        };
+        Ok(Plan {
+            targets: targets.into_iter().collect(),
+            contents,
+            initialize,
+            cleanup,
+            inherited,
+        })
     }
-    Ok(contents)
 }
 
-pub fn update(
-    store: &mut Store,
-    contents: BTreeMap<PathBuf, Content>,
-    prepared: &[Prepared],
-    inherited: Option<&inherit::Source>,
-    progress: &Progress,
-) -> Result<bool> {
-    sources(store, contents.keys())?;
-    let mut changed = !contents.is_empty();
-    if let Some(source) = inherited {
-        source.copy(store, &contents, progress)?;
-    }
-    for patch in prepared {
-        let active = store.files.iter().any(|(target, file)| {
-            contents
-                .get(target)
-                .map_or(&file.enabled, |content| &content.enabled)
-                .contains_key(patch.feature.id)
-        });
-        if active && (!patch.state(store).enabled() || patch.outdated(store)?) {
-            changed |= initialize(store, patch, false, progress)?;
+impl Plan<'_> {
+    pub fn apply(
+        self,
+        store: &mut Store,
+        prepared: &[Prepared],
+        progress: &Progress,
+    ) -> Result<bool> {
+        sources(store, self.contents.keys())?;
+        let mut changed = !self.contents.is_empty();
+        if let Some(source) = self.inherited {
+            source.copy(store, &self.contents, progress)?;
         }
+        for (patch, enabled) in self.initialize {
+            changed |= initialize(store, patch, enabled, progress)?;
+        }
+        describe(store, &self.contents, prepared, progress)?;
+        store.save(self.contents, progress)?;
+        let mut source = qrc::Source::loaded(store, prepared);
+        for feature in self.cleanup {
+            match feature.id {
+                id if id == sound::FEATURE.id => sound::cleanup(&mut source, progress)?,
+                id if id == icon::FEATURE.id => icon::cleanup(&mut source, progress)?,
+                _ => {}
+            }
+        }
+        Ok(changed)
     }
-    describe(store, &contents, prepared, progress)?;
-    store.save(contents, progress)?;
-    Ok(changed)
 }
 
 pub fn updates(
@@ -741,7 +792,7 @@ pub fn updates(
         if patch.state(store).enabled() {
             details.extend(
                 patch
-                    .pending(&store.target)?
+                    .pending(&store.target, false)?
                     .iter()
                     .map(|path| format!("{} 待更新", store::display(path))),
             );

@@ -252,8 +252,8 @@ fn run() -> Result<()> {
                 .iter()
                 .find(|patch| patch.feature.id == feature.id)
                 .ok_or("找不到功能分析结果")?;
-            if let Some(issue) = patch.issue(&store) {
-                return Err(issue.clone().into());
+            if let Some(error) = patch.error(&store) {
+                return Err(error.into());
             }
             if let Some(letter) = entry {
                 if !patch.state(&store).enabled() {
@@ -296,26 +296,15 @@ fn run() -> Result<()> {
                 None
             };
             let requested = mode.map_or(feature::State::Disabled, feature::State::Enabled);
-            let contents = feature::change(&store, patch, mode, &prepared, &progress)?;
-            store.save(contents, &progress)?;
-            let mut source = qrc::Source::loaded(&store, &prepared);
-            if feature.id == sound::FEATURE.id && !enable {
-                sound::cleanup(&mut source, &progress)?;
-            }
-            if feature.id == icon::FEATURE.id && !enable {
-                icon::cleanup(&mut source, &progress)?;
-            }
+            feature::Change::Feature(patch, mode)
+                .prepare(&store, &prepared, &progress)?
+                .apply(&mut store, &prepared, &progress)?;
             println!("{}：{}", feature.name, patch.label(requested));
         }
         "update" => {
-            let contents = feature::rebuild(&store, &prepared, inherited.as_ref(), &progress)?;
-            let changed = feature::update(
-                &mut store,
-                contents,
-                &prepared,
-                inherited.as_ref(),
-                &progress,
-            )?;
+            let changed = feature::Change::Update(inherited.as_ref())
+                .prepare(&store, &prepared, &progress)?
+                .apply(&mut store, &prepared, &progress)?;
             println!(
                 "{}",
                 if changed {
@@ -326,11 +315,9 @@ fn run() -> Result<()> {
             );
         }
         "restore" => {
-            let changed = !store.changed().is_empty();
-            store.save(store.originals()?, &progress)?;
-            let mut source = qrc::Source::loaded(&store, &prepared);
-            sound::cleanup(&mut source, &progress)?;
-            icon::cleanup(&mut source, &progress)?;
+            let changed = feature::Change::Restore
+                .prepare(&store, &prepared, &progress)?
+                .apply(&mut store, &prepared, &progress)?;
             println!(
                 "{}",
                 if changed {
