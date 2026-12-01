@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     Result,
-    feature::{Analysis, Edit, Feature, Mode, Prepared, Resources, Target},
+    feature::{Analysis, Edit, Feature, Mode, Prepared, Target},
     image::{Image, References, Symbols},
     progress::Progress,
     qrc,
@@ -94,7 +94,7 @@ impl Sound {
         self.write(target, &decode(source, progress)?, progress)
     }
 
-    pub fn restore(&self, source: &qrc::Source<'_>, progress: &Progress) -> Result<()> {
+    pub fn restore(&self, source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
         let data = originals(source, &[self], progress)?;
         self.write(source.target, &data[0], progress)
     }
@@ -116,7 +116,7 @@ impl Sound {
 }
 
 fn originals(
-    source: &qrc::Source<'_>,
+    source: &mut qrc::Source<'_>,
     sounds: &[&Sound],
     progress: &Progress,
 ) -> Result<Vec<Vec<u8>>> {
@@ -165,27 +165,29 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
         }
     }
     let changed = !missing.is_empty();
-    let files = originals(&qrc::Source::loaded(store, Some(patch)), &missing, progress)?;
+    let files = originals(
+        &mut qrc::Source::loaded(store, std::slice::from_ref(patch)),
+        &missing,
+        progress,
+    )?;
     for (sound, data) in missing.into_iter().zip(files) {
         sound.write(&store.target, &data, progress)?;
     }
     Ok(changed)
 }
 
-pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {
+pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
     let mut files = Vec::new();
     for sound in SOUNDS {
-        let path = sound.path(&store.target)?;
+        let path = sound.path(source.target)?;
         if path.try_exists()? {
             files.push((sound, path));
         }
     }
     let step = progress.activity("清理默认音效");
     if !files.is_empty() {
-        let source =
-            qrc::Source::loaded(store, prepared.iter().find(|p| p.feature.id == FEATURE.id));
         let sounds = files.iter().map(|(sound, _)| *sound).collect::<Vec<_>>();
-        let defaults = originals(&source, &sounds, progress)?;
+        let defaults = originals(source, &sounds, progress)?;
         for ((_, path), default) in files.into_iter().zip(defaults) {
             progress.check()?;
             let data = match fs::read(&path) {
@@ -200,7 +202,7 @@ pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Res
         }
     }
     {
-        let file = get("ring")?.path(&store.target)?;
+        let file = get("ring")?.path(source.target)?;
         let wav = file.parent().ok_or("音频文件缺少父目录")?;
         for path in [wav, wav.parent().ok_or("音效目录缺少父目录")?] {
             progress.check()?;
@@ -229,10 +231,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
             return Err("无法唯一定位新消息通知声音名称".into());
         };
         symbols.insert(NOTIFICATION.to_owned(), vec![name + 1]);
-        symbols.insert(
-            ROOT.to_owned(),
-            qrc::names(image, "lock_closing.wav", progress)?,
-        );
+        symbols.insert(ROOT.to_owned(), qrc::names(image, ROOT, progress)?);
         return Ok(symbols);
     }
     let paths = image.find(PREFIX, PREFIX.as_bytes(), progress)?;
@@ -240,7 +239,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
         return Err("找不到提示音资源路径".into());
     }
     Ok(Symbols::from([
-        (ROOT.to_owned(), qrc::find(image, ROOT, progress)?),
+        (ROOT.to_owned(), qrc::names(image, ROOT, progress)?),
         (PREFIX.to_owned(), paths),
     ]))
 }
@@ -251,19 +250,13 @@ struct Scan {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    let qrc = qrc::Scan::new(
-        symbols[ROOT].clone(),
-        SOUNDS[usize::from(symbols.contains_key(NOTIFICATION))..]
-            .iter()
-            .map(Sound::resource)
-            .collect(),
-    );
+    let qrc = qrc::Scan::new(symbols[ROOT].clone());
     Box::new(Scan { symbols, qrc })
 }
 
 impl Analysis for Scan {
-    fn resources(&self) -> Resources {
-        self.qrc.resources.clone()
+    fn resources(&self) -> qrc::Tables {
+        self.qrc.tables.clone()
     }
 
     fn visit(
@@ -273,10 +266,7 @@ impl Analysis for Scan {
         _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        if !self.symbols[ROOT].is_empty()
-            && crate::image::functions(ROOT, &self.symbols, _references)
-                .contains_key(&function.start)
-        {
+        if crate::image::functions(ROOT, &self.symbols, _references).contains_key(&function.start) {
             self.qrc.visit(image, function, progress)?;
         }
         Ok(Vec::new())
@@ -291,21 +281,6 @@ impl Analysis for Scan {
         let step = progress.activity("准备提示音资源");
         let mac = self.symbols.contains_key(NOTIFICATION);
         let sounds = &SOUNDS[usize::from(mac)..];
-        for sound in sounds.iter().filter(|_| !self.symbols[ROOT].is_empty()) {
-            let range = self
-                .qrc
-                .resources
-                .get(&sound.resource())
-                .ok_or_else(|| format!("找不到{}音频资源", sound.name))?;
-            validate(image.data(image.address(range.start)?, range.len())?)?;
-            step.record(format!(
-                "{}；{}；offset 0x{:08X}；{} 字节",
-                sound.name,
-                sound.file,
-                range.start,
-                range.len(),
-            ));
-        }
         if mac {
             let address = self.symbols[NOTIFICATION][0];
             let offset = image.offset(address)?;

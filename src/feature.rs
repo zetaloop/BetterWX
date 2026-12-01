@@ -12,13 +12,12 @@ use crate::{
     image::{Image, Query, References, Symbols},
     inherit, login,
     progress::Progress,
-    remote, resources, revoke, sound,
+    qrc, remote, resources, revoke, sound,
     store::{self, Content, Store},
     time, timestamps, uia, updates, viewer, writable,
 };
 
 pub type Edits = BTreeMap<PathBuf, Vec<Edit>>;
-pub type Resources = BTreeMap<String, Range<usize>>;
 
 pub struct Feature {
     pub id: &'static str,
@@ -38,8 +37,8 @@ pub trait Analysis {
         Vec::new()
     }
 
-    fn resources(&self) -> Resources {
-        Resources::new()
+    fn resources(&self) -> qrc::Tables {
+        qrc::Tables::new()
     }
 
     fn visit(
@@ -92,7 +91,7 @@ impl<T> Mode<T> {
 pub struct Prepared {
     pub feature: &'static Feature,
     pub edits: std::result::Result<Vec<Mode<Edits>>, String>,
-    pub resources: BTreeMap<PathBuf, Resources>,
+    pub resources: BTreeMap<PathBuf, qrc::Tables>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,6 +430,9 @@ pub fn prepare(
                 }
                 let progress = progress.group(features[index].name);
                 let resources = analysis.resources();
+                if !resources.is_empty() {
+                    prepared[index].resources.insert(path.clone(), resources);
+                }
                 match analysis.finish(image, &references, &progress) {
                     Ok(modes) => {
                         if let Ok(choices) = &mut prepared[index].edits {
@@ -451,9 +453,6 @@ pub fn prepare(
                                 edits.extend(common.iter().cloned());
                                 edits.extend(mode.edits);
                             }
-                        }
-                        if !resources.is_empty() {
-                            prepared[index].resources.insert(path.clone(), resources);
                         }
                     }
                     Err(error) => {

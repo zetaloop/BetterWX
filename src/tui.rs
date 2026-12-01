@@ -740,15 +740,16 @@ fn apply(
     };
     feature::describe(store, &contents, prepared, progress)?;
     store.save(contents, progress)?;
+    let mut source = crate::qrc::Source::loaded(store, prepared);
     if matches!(&change, Change::Restore)
         || matches!(&change, Change::Feature(patch, None) if patch.feature.id == crate::sound::FEATURE.id)
     {
-        crate::sound::cleanup(store, prepared, progress)?;
+        crate::sound::cleanup(&mut source, progress)?;
     }
     if matches!(&change, Change::Restore)
         || matches!(&change, Change::Feature(patch, None) if patch.feature.id == crate::icon::FEATURE.id)
     {
-        crate::icon::cleanup(store, prepared, progress)?;
+        crate::icon::cleanup(&mut source, progress)?;
     }
     Ok(())
 }
@@ -907,7 +908,10 @@ fn sound(
                 file.as_deref().ok_or("缺少音频文件")?,
                 progress,
             ),
-            1 => sound.restore(&crate::qrc::Source::loaded(store, Some(patch)), progress),
+            1 => sound.restore(
+                &mut crate::qrc::Source::loaded(store, std::slice::from_ref(patch)),
+                progress,
+            ),
             _ => unreachable!(),
         }) {
             Ok(_) => String::new(),
@@ -1076,9 +1080,10 @@ fn icon(
                 file.as_deref().ok_or("缺少图片文件")?,
                 progress,
             ),
-            index if index == patches.len() + 1 => {
-                crate::icon::restore(&crate::qrc::Source::loaded(store, Some(patch)), progress)
-            }
+            index if index == patches.len() + 1 => crate::icon::restore(
+                &mut crate::qrc::Source::loaded(store, std::slice::from_ref(patch)),
+                progress,
+            ),
             _ => unreachable!(),
         }) {
             Ok(_) => String::new(),

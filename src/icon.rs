@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     Result,
-    feature::{Analysis, Edit, Feature, Mode, Prepared, Resources, Target},
+    feature::{Analysis, Edit, Feature, Mode, Prepared, Target},
     image::{Image, References, Symbols},
     progress::Progress,
     qrc,
@@ -49,7 +49,7 @@ pub fn path(target: &Path) -> Result<PathBuf> {
     Ok(root(target)?.join(resource(cfg!(target_os = "macos")).trim_start_matches('/')))
 }
 
-fn original(source: &qrc::Source<'_>, progress: &Progress) -> Result<Vec<u8>> {
+fn original(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<Vec<u8>> {
     let path = resource(cfg!(target_os = "macos"));
     Ok(source
         .read(BTreeSet::from([path]), progress)?
@@ -73,7 +73,7 @@ fn write(target: &Path, data: &[u8], progress: &Progress) -> Result<()> {
     store::write(&path, data, progress)
 }
 
-pub fn restore(source: &qrc::Source<'_>, progress: &Progress) -> Result<()> {
+pub fn restore(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
     write(source.target, &original(source, progress)?, progress)
 }
 
@@ -83,7 +83,10 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
         Ok(data) => validate(&data, progress)
             .map_err(|error| format!("{}：{error}", store::display(&path)))?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            restore(&qrc::Source::loaded(store, Some(patch)), progress)?;
+            restore(
+                &mut qrc::Source::loaded(store, std::slice::from_ref(patch)),
+                progress,
+            )?;
             return Ok(true);
         }
         Err(error) => return Err(error.into()),
@@ -91,14 +94,12 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
     Ok(false)
 }
 
-pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Result<()> {
-    let path = path(&store.target)?;
+pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
+    let path = path(source.target)?;
     let step = progress.activity("清理默认图标");
     match fs::read(&path) {
         Ok(data) => {
-            let source =
-                qrc::Source::loaded(store, prepared.iter().find(|p| p.feature.id == FEATURE.id));
-            if data == original(&source, progress)? {
+            if data == original(source, progress)? {
                 progress.check()?;
                 fs::remove_file(&path)?;
                 step.record(format!("删除 {}", store::display(&path)));
@@ -107,7 +108,7 @@ pub fn cleanup(store: &Store, prepared: &[Prepared], progress: &Progress) -> Res
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let root = root(&store.target)?;
+    let root = root(source.target)?;
     for directory in path
         .ancestors()
         .skip(1)
@@ -141,11 +142,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     if paths.is_empty() {
         return Err("找不到托盘图标资源路径".into());
     }
-    let names = if native {
-        qrc::names(image, "Status_Bar_Icon@2x.png", progress)?
-    } else {
-        qrc::find(image, ROOT, progress)?
-    };
+    let names = qrc::names(image, ROOT, progress)?;
     Ok(Symbols::from([
         (ROOT.to_owned(), names),
         (icon.to_owned(), paths),
@@ -158,16 +155,13 @@ struct Scan {
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
-    let qrc = qrc::Scan::new(
-        symbols[ROOT].clone(),
-        BTreeSet::from([resource(symbols.contains_key(MENU))]),
-    );
+    let qrc = qrc::Scan::new(symbols[ROOT].clone());
     Box::new(Scan { symbols, qrc })
 }
 
 impl Analysis for Scan {
-    fn resources(&self) -> Resources {
-        self.qrc.resources.clone()
+    fn resources(&self) -> qrc::Tables {
+        self.qrc.tables.clone()
     }
 
     fn visit(
@@ -177,7 +171,9 @@ impl Analysis for Scan {
         _references: &References,
         progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        self.qrc.visit(image, function, progress)?;
+        if crate::image::functions(ROOT, &self.symbols, _references).contains_key(&function.start) {
+            self.qrc.visit(image, function, progress)?;
+        }
         Ok(Vec::new())
     }
 
@@ -188,24 +184,6 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let step = progress.activity("准备托盘图标");
-        if let Some(range) = self
-            .qrc
-            .resources
-            .get(&resource(self.symbols.contains_key(MENU)))
-        {
-            step.record(format!(
-                "{}；offset 0x{:08X}；{} 字节",
-                if self.symbols.contains_key(MENU) {
-                    MENU
-                } else {
-                    ICON
-                },
-                range.start,
-                range.len()
-            ));
-        } else if !self.symbols.contains_key(MENU) || !self.symbols[ROOT].is_empty() {
-            return Err("找不到内置托盘图标".into());
-        }
         let name = if self.symbols.contains_key(MENU) {
             MENU
         } else {

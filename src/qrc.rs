@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
     io::ErrorKind,
     ops::Range,
@@ -11,20 +11,15 @@ use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
-    feature::{Prepared, Resources},
-    image::{Image, Symbols, arm64},
+    feature::Prepared,
+    image::{Image, References, Symbols, arm64},
     install,
     progress::Progress,
     store::{self, Store},
 };
 
-pub fn find(image: &Image<'_>, root: &str, progress: &Progress) -> Result<Vec<u64>> {
-    let found = names(image, root, progress)?;
-    if found.is_empty() {
-        return Err("找不到 Qt 资源名称表".into());
-    }
-    Ok(found)
-}
+pub type Tables = BTreeMap<usize, (u64, usize, usize)>;
+type Resources = BTreeMap<String, Range<usize>>;
 
 pub fn names(image: &Image<'_>, root: &str, progress: &Progress) -> Result<Vec<u64>> {
     let encoded: Vec<_> = root.encode_utf16().flat_map(u16::to_be_bytes).collect();
@@ -76,18 +71,14 @@ fn hash(data: &[u8]) -> u32 {
 
 pub struct Scan {
     names: Vec<u64>,
-    paths: BTreeSet<String>,
-    tables: BTreeSet<u64>,
-    pub resources: Resources,
+    pub tables: Tables,
 }
 
 impl Scan {
-    pub fn new(names: Vec<u64>, paths: BTreeSet<String>) -> Self {
+    pub fn new(names: Vec<u64>) -> Self {
         Self {
             names,
-            paths,
-            tables: BTreeSet::new(),
-            resources: Resources::new(),
+            tables: Tables::new(),
         }
     }
 
@@ -98,37 +89,17 @@ impl Scan {
         progress: &Progress,
     ) -> Result<()> {
         let mut register = |version, tree, names, data| -> Result<()> {
-            if !self.names.contains(&names) || !self.tables.insert(tree) {
+            if !self.names.contains(&names) {
                 return Ok(());
             }
-            if version != 3 {
-                return Err("无法识别 Qt 资源目录格式".into());
-            }
-            walk(
-                &self.paths,
-                tree,
-                names,
-                data,
-                |address, size| image.data(address, size),
-                |path, address, size| {
-                    let offset = image.offset(address)?;
-                    let range = offset..offset + size;
-                    if self
-                        .resources
-                        .insert(path.to_owned(), range.clone())
-                        .is_some_and(|old| old != range)
-                    {
-                        return Err(format!("资源 {path} 存在不同副本").into());
-                    }
-                    progress.record(
-                        "定位资源",
-                        &format!("{path} → RVA {:#x}", address - image.base()),
-                    );
-                    Ok(())
-                },
-                progress,
-            )
+            self.tables.entry(image.offset(tree)?).or_insert((
+                version,
+                image.offset(names)?,
+                image.offset(data)?,
+            ));
+            Ok(())
         };
+        progress.check()?;
         match image.architecture() {
             Architecture::X86_64 => {
                 let params = match image.format() {
@@ -239,13 +210,27 @@ fn archive(bytes: &[u8], paths: &BTreeSet<String>, progress: &Progress) -> Resul
     if &header[..4] != b"qres" || u32::from_be_bytes(header[4..8].try_into()?) != 3 {
         return Err("无法识别 Qt 资源包格式".into());
     }
-    let table = |start| -> Result<u64> {
+    let table = |start| -> Result<usize> {
         let offset = u32::from_be_bytes(header[start..start + 4].try_into()?) as usize;
         if !(header.len()..bytes.len()).contains(&offset) {
             return Err("Qt 资源表超出文件范围".into());
         }
-        Ok(offset as u64)
+        Ok(offset)
     };
+    resources(
+        bytes,
+        paths,
+        &Tables::from([(table(8)?, (3, table(16)?, table(12)?))]),
+        progress,
+    )
+}
+
+fn resources(
+    bytes: &[u8],
+    paths: &BTreeSet<String>,
+    tables: &Tables,
+    progress: &Progress,
+) -> Result<Resources> {
     let slice = |address: u64, size: usize| -> Result<&[u8]> {
         bytes
             .get(usize::try_from(address)?..)
@@ -253,28 +238,42 @@ fn archive(bytes: &[u8], paths: &BTreeSet<String>, progress: &Progress) -> Resul
             .ok_or_else(|| "Qt 资源超出文件范围".into())
     };
     let mut found = Resources::new();
-    walk(
-        paths,
-        table(8)?,
-        table(16)?,
-        table(12)?,
-        slice,
-        |path, address, size| {
-            let start = usize::try_from(address)?;
-            if found.insert(path.to_owned(), start..start + size).is_some() {
-                return Err(format!("资源 {path} 存在不同副本").into());
-            }
-            Ok(())
-        },
-        progress,
-    )?;
+    for (&tree, &(version, names, data)) in tables {
+        if version != 3 {
+            return Err("无法识别 Qt 资源目录格式".into());
+        }
+        walk(
+            paths,
+            tree as u64,
+            names as u64,
+            data as u64,
+            slice,
+            |path, address, size| {
+                let start = usize::try_from(address)?;
+                let range = start..start + size;
+                if found
+                    .insert(path.to_owned(), range.clone())
+                    .is_some_and(|old| old != range)
+                {
+                    return Err(format!("资源 {path} 存在不同副本").into());
+                }
+                progress.record(
+                    "定位资源",
+                    &format!("{path}；offset {start:#x}；{size} 字节"),
+                );
+                Ok(())
+            },
+            progress,
+        )?;
+    }
     Ok(found)
 }
 
 pub struct Source<'a> {
     pub target: &'a Path,
     original: Option<&'a [u8]>,
-    ranges: Option<&'a Resources>,
+    tables: Tables,
+    references: BTreeMap<usize, References>,
 }
 
 impl<'a> Source<'a> {
@@ -282,24 +281,33 @@ impl<'a> Source<'a> {
         Self {
             target,
             original: None,
-            ranges: None,
+            tables: Tables::new(),
+            references: BTreeMap::new(),
         }
     }
 
-    pub fn loaded(store: &'a Store, patch: Option<&'a Prepared>) -> Self {
+    pub fn loaded(store: &'a Store, prepared: &[Prepared]) -> Self {
         Self {
             target: &store.target,
             original: Some(&store.files[&store.target].original),
-            ranges: patch.and_then(|p| p.resources.get(&store.target)),
+            tables: prepared
+                .iter()
+                .filter_map(|patch| patch.resources.get(&store.target))
+                .flat_map(|tables| tables.iter().map(|(&tree, &fields)| (tree, fields)))
+                .collect(),
+            references: BTreeMap::new(),
         }
     }
 
     pub fn read(
-        &self,
+        &mut self,
         mut paths: BTreeSet<String>,
         progress: &Progress,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
+        if paths.is_empty() {
+            return Ok(files);
+        }
         let mut extract =
             |paths: &mut BTreeSet<String>, bytes: &[u8], ranges: &Resources| -> Result<()> {
                 for (path, range) in ranges {
@@ -310,8 +318,9 @@ impl<'a> Source<'a> {
                 }
                 Ok(())
             };
-        if let (Some(bytes), Some(ranges)) = (self.original, self.ranges) {
-            extract(&mut paths, bytes, ranges)?;
+        if let Some(bytes) = self.original {
+            let ranges = resources(bytes, &paths, &self.tables, progress)?;
+            extract(&mut paths, bytes, &ranges)?;
         }
         if cfg!(target_os = "macos") && !paths.is_empty() {
             match fs::read(self.target.with_file_name("wechat.rcc")) {
@@ -347,7 +356,7 @@ impl<'a> Source<'a> {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        for image in Image::parse(bytes)?.iter().rev() {
+        for (index, image) in Image::parse(bytes)?.iter().enumerate().rev() {
             let mut symbols = Symbols::new();
             for path in &paths {
                 let (root, _) = path
@@ -358,15 +367,28 @@ impl<'a> Source<'a> {
                     symbols.insert(root.to_owned(), names(image, root, progress)?);
                 }
             }
-            let tables: Vec<_> = symbols.values().flatten().copied().collect();
-            if tables.is_empty() {
+            let names: Vec<_> = symbols.values().flatten().copied().collect();
+            if names.is_empty() {
                 continue;
             }
-            let mut scan = Scan::new(tables, paths.clone());
-            image.references(&name, symbols, progress, |_, function, _| {
-                scan.visit(image, function, progress)
-            })?;
-            extract(&mut paths, bytes, &scan.resources)?;
+            let references = match self.references.entry(index) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(image.references(&name, symbols, progress, |_, _, _| Ok(()))?)
+                }
+            };
+            let functions: BTreeMap<_, _> = names
+                .iter()
+                .filter_map(|address| references.get(*address))
+                .flatten()
+                .map(|function| (function.start, function))
+                .collect();
+            let mut scan = Scan::new(names);
+            for function in functions.into_values() {
+                scan.visit(image, function, progress)?;
+            }
+            let ranges = resources(bytes, &paths, &scan.tables, progress)?;
+            extract(&mut paths, bytes, &ranges)?;
             if paths.is_empty() {
                 break;
             }

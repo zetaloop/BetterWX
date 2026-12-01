@@ -186,14 +186,14 @@ fn run() -> Result<()> {
             Resource::Sound(sound) => {
                 match file {
                     Some(file) => sound.import(&target, &file, &progress)?,
-                    None => sound.restore(&qrc::Source::new(&target), &progress)?,
+                    None => sound.restore(&mut qrc::Source::new(&target), &progress)?,
                 }
                 sound.name
             }
             Resource::Icon => {
                 match file {
                     Some(file) => icon::import(&target, &file, &progress)?,
-                    None => icon::restore(&qrc::Source::new(&target), &progress)?,
+                    None => icon::restore(&mut qrc::Source::new(&target), &progress)?,
                 }
                 "托盘图标"
             }
@@ -298,11 +298,12 @@ fn run() -> Result<()> {
             let requested = mode.map_or(feature::State::Disabled, feature::State::Enabled);
             let contents = feature::change(&store, patch, mode, &prepared, &progress)?;
             store.save(contents, &progress)?;
+            let mut source = qrc::Source::loaded(&store, &prepared);
             if feature.id == sound::FEATURE.id && !enable {
-                sound::cleanup(&store, &prepared, &progress)?;
+                sound::cleanup(&mut source, &progress)?;
             }
             if feature.id == icon::FEATURE.id && !enable {
-                icon::cleanup(&store, &prepared, &progress)?;
+                icon::cleanup(&mut source, &progress)?;
             }
             println!("{}：{}", feature.name, patch.label(requested));
         }
@@ -327,8 +328,9 @@ fn run() -> Result<()> {
         "restore" => {
             let changed = !store.changed().is_empty();
             store.save(store.originals()?, &progress)?;
-            sound::cleanup(&store, &prepared, &progress)?;
-            icon::cleanup(&store, &prepared, &progress)?;
+            let mut source = qrc::Source::loaded(&store, &prepared);
+            sound::cleanup(&mut source, &progress)?;
+            icon::cleanup(&mut source, &progress)?;
             println!(
                 "{}",
                 if changed {
