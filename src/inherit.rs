@@ -28,6 +28,9 @@ pub fn find(store: &Store, progress: &Progress) -> Result<Option<Source>> {
     };
     let progress = progress.group("读取旧版设置");
     let mut previous = Store::open(&target, &progress)?;
+    if previous.changed().is_empty() {
+        return Ok(None);
+    }
     let primary = previous.target.clone();
     let prepared = feature::prepare(&mut previous, feature::FEATURES, &progress, |path| {
         path == primary
