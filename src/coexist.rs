@@ -1,11 +1,10 @@
 use std::{
     collections::BTreeMap,
+    fs,
+    io::ErrorKind,
     ops::Range,
     path::{Path, PathBuf},
 };
-
-#[cfg(not(target_os = "macos"))]
-use std::{fs, io::ErrorKind};
 
 use iced_x86::{
     BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction, MemoryOperand,
@@ -16,14 +15,12 @@ use iced_x86::{
     },
 };
 
-#[cfg(not(target_os = "macos"))]
-use crate::store;
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{Image, References, Symbols, argument, functions, strings},
     progress::Progress,
-    xlog,
+    store, xlog,
 };
 
 mod ipc;
@@ -101,27 +98,69 @@ pub fn launch_path(entry: &Path) -> PathBuf {
         entry.join("Weixin.exe")
     }
 }
-#[cfg(not(target_os = "macos"))]
-pub fn exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    }
-    let directory = path.parent().ok_or("入口缺少父目录")?;
-    let target = fs::read_link(path)
-        .map_err(|error| format!("无法读取 {} 的联接目标：{error}", store::display(path)))?;
-    if directory.join(target).canonicalize()? != directory.canonicalize()? {
-        return Err(format!("{} 指向其他目录", store::display(path)).into());
-    }
-    Ok(true)
+
+enum Entry {
+    Missing,
+    Owned,
+    Other,
 }
 
-#[cfg(windows)]
+fn identify(path: &Path) -> Result<Entry> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if owned(path, metadata.file_type())? => Ok(Entry::Owned),
+        Ok(_) => Ok(Entry::Other),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Entry::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn exists(path: &Path) -> Result<bool> {
+    match identify(path)? {
+        Entry::Missing => Ok(false),
+        Entry::Owned => Ok(true),
+        Entry::Other => Err(format!("{} 不是共存入口", store::display(path)).into()),
+    }
+}
+
 pub fn remove(path: &Path, progress: &Progress) -> Result<()> {
     if !exists(path)? {
         return Err(format!("{} 不存在", store::display(path)).into());
     }
+    remove_entry(path, progress)
+}
+
+pub fn cleanup(target: &Path, progress: &Progress) -> Result<bool> {
+    let mut changed = false;
+    for letter in (b'A'..=b'Z').map(char::from) {
+        progress.check()?;
+        let path = entry(target, letter)?;
+        if matches!(identify(&path)?, Entry::Owned) {
+            remove_entry(&path, progress)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn owned(path: &Path, kind: fs::FileType) -> Result<bool> {
+    if !kind.is_symlink() {
+        return Ok(false);
+    }
+    let directory = path.parent().ok_or("入口缺少父目录")?;
+    let target = fs::read_link(path)
+        .map_err(|error| format!("无法读取 {} 的联接目标：{error}", store::display(path)))?;
+    match directory.join(target).canonicalize() {
+        Ok(target) => Ok(target == directory.canonicalize()?),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn remove_entry(path: &Path, progress: &Progress) -> Result<()> {
     let step = progress.activity("删除目录联接");
     step.detail(store::display(path));
     progress.check()?;
@@ -131,7 +170,7 @@ pub fn remove(path: &Path, progress: &Progress) -> Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn remove(_path: &Path, _progress: &Progress) -> Result<()> {
+fn remove_entry(_path: &Path, _progress: &Progress) -> Result<()> {
     Err("删除共存入口需要 Windows".into())
 }
 
@@ -228,7 +267,9 @@ pub fn create(_target: &Path, _path: &Path, _progress: &Progress) -> Result<()> 
 #[cfg(target_os = "macos")]
 mod bundle;
 #[cfg(target_os = "macos")]
-pub use bundle::{create, exists, remove};
+pub use bundle::create;
+#[cfg(target_os = "macos")]
+use bundle::{owned, remove_entry};
 
 struct Scan {
     symbols: Symbols,

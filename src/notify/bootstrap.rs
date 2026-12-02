@@ -41,6 +41,11 @@ pub fn outdated(target: &Path) -> Result<bool> {
     Ok(!path.try_exists()? || install::file_version(&path)? < VERSION)
 }
 
+pub fn cleanup_path(target: &Path) -> Result<Option<PathBuf>> {
+    let path = path(target)?;
+    Ok((path.try_exists()? && install::file_version(&path)? <= VERSION).then_some(path))
+}
+
 fn check(path: &Path) -> Result<()> {
     let path = HSTRING::from(path.as_os_str());
     // Only load our embedded copy into the patcher. The installation may contain another DLL.
@@ -152,4 +157,19 @@ pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<b
     }
     store::write(&path, DLL, progress)?;
     Ok(true)
+}
+
+pub fn cleanup(target: &Path, progress: &Progress) -> Result<bool> {
+    progress.check()?;
+    let Some(path) = cleanup_path(target)? else {
+        return Ok(false);
+    };
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            progress.record("清理通知组件", &store::display(&path));
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }

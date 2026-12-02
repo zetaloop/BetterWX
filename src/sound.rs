@@ -176,8 +176,9 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
     Ok(changed)
 }
 
-pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
+pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<bool> {
     let mut files = Vec::new();
+    let mut changed = false;
     for sound in SOUNDS {
         let path = sound.path(source.target)?;
         if path.try_exists()? {
@@ -197,6 +198,7 @@ pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> 
             };
             if data == default {
                 fs::remove_file(&path)?;
+                changed = true;
                 step.record(format!("删除 {}", store::display(&path)));
             }
         }
@@ -215,12 +217,13 @@ pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> 
             drop(entries);
             if empty {
                 fs::remove_dir(path)?;
+                changed = true;
                 step.record(format!("删除 {}", store::display(path)));
             }
         }
     }
     step.finish("默认音效清理完成");
-    Ok(())
+    Ok(changed)
 }
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {

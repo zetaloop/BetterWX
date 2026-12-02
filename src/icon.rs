@@ -94,14 +94,16 @@ pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Resul
     Ok(false)
 }
 
-pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
+pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<bool> {
     let path = path(source.target)?;
     let step = progress.activity("清理默认图标");
+    let mut changed = false;
     match fs::read(&path) {
         Ok(data) => {
             if data == original(source, progress)? {
                 progress.check()?;
                 fs::remove_file(&path)?;
+                changed = true;
                 step.record(format!("删除 {}", store::display(&path)));
             }
         }
@@ -124,11 +126,12 @@ pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> 
         drop(entries);
         if empty {
             fs::remove_dir(directory)?;
+            changed = true;
             step.record(format!("删除 {}", store::display(directory)));
         }
     }
     step.finish("默认图标清理完成");
-    Ok(())
+    Ok(changed)
 }
 
 pub fn pick() -> Result<Option<PathBuf>> {

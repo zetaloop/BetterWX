@@ -734,11 +734,18 @@ impl<'a> Change<'a> {
                 }
             }
         }
-        let cleanup = match self {
+        let cleanup: Vec<_> = match self {
             Self::Feature(patch, None) => vec![patch.feature],
             Self::Restore => FEATURES.iter().collect(),
             _ => Vec::new(),
         };
+        #[cfg(windows)]
+        if cleanup
+            .iter()
+            .any(|feature| feature.id == crate::notify::FEATURE.id)
+        {
+            targets.extend(crate::notify::bootstrap::cleanup_path(&store.target)?);
+        }
         Ok(Plan {
             targets: targets.into_iter().collect(),
             contents,
@@ -768,11 +775,16 @@ impl Plan<'_> {
         store.save(self.contents, progress)?;
         let mut source = qrc::Source::loaded(store, prepared);
         for feature in self.cleanup {
-            match feature.id {
+            changed |= match feature.id {
                 id if id == sound::FEATURE.id => sound::cleanup(&mut source, progress)?,
                 id if id == icon::FEATURE.id => icon::cleanup(&mut source, progress)?,
-                _ => {}
-            }
+                id if id == coexist::FEATURE.id => coexist::cleanup(&store.target, progress)?,
+                #[cfg(windows)]
+                id if id == crate::notify::FEATURE.id => {
+                    crate::notify::bootstrap::cleanup(&store.target, progress)?
+                }
+                _ => false,
+            };
         }
         Ok(changed)
     }

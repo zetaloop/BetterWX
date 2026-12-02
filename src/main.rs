@@ -256,14 +256,14 @@ fn run() -> Result<()> {
                 return Err(error.into());
             }
             if let Some(letter) = entry {
-                if !patch.state(&store).enabled() {
-                    return Err("启用所选版本的共存支持后可创建入口".into());
-                }
                 let path = coexist::entry(&store.target, letter)?;
-                if coexist::exists(&path)? {
-                    return Err(format!("{} 已存在", store::display(&path)).into());
+                let exists = coexist::exists(&path)?;
+                feature::Change::Feature(patch, Some(0))
+                    .prepare(&store, &prepared, &progress)?
+                    .apply(&mut store, &prepared, &progress)?;
+                if !exists {
+                    coexist::create(&store.target, &path, &progress)?;
                 }
-                coexist::create(&store.target, &path, &progress)?;
                 println!("入口：{}", store::display(&coexist::launch_path(&path)));
                 return Ok(());
             }

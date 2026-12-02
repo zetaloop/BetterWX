@@ -52,7 +52,10 @@ pub fn create(target: &Path, entry: &Path, progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-pub fn exists(entry: &Path) -> Result<bool> {
+pub(super) fn owned(entry: &Path, kind: fs::FileType) -> Result<bool> {
+    if !kind.is_dir() {
+        return Ok(false);
+    }
     let name = entry
         .file_stem()
         .and_then(|s| s.to_str())
@@ -64,12 +67,12 @@ pub fn exists(entry: &Path) -> Result<bool> {
     let contents = entry.join("Contents");
     let directory = contents.join("MacOS");
     let binary = directory.join(name);
-    for path in [entry, &contents, &directory, &binary] {
+    for path in [&contents, &directory, &binary] {
         match fs::symlink_metadata(path) {
-            Err(e) if path == entry && e.kind() == ErrorKind::NotFound => return Ok(false),
-            Ok(m) if path == binary && m.is_file() || path != binary && m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Ok(m) if path == &binary && m.is_file() || path != &binary && m.is_dir() => {}
             Err(e) => return Err(e.into()),
-            _ => return Err(format!("{} 不是共存入口", store::display(entry)).into()),
+            _ => return Ok(false),
         }
     }
     let source = entry
@@ -77,16 +80,10 @@ pub fn exists(entry: &Path) -> Result<bool> {
         .ok_or("入口缺少父目录")?
         .canonicalize()?
         .join(format!("{stem}.app"));
-    if fs::read(binary)? != script(&source)?.as_bytes() {
-        return Err(format!("{} 不是共存入口", store::display(entry)).into());
-    }
-    Ok(true)
+    Ok(fs::read(binary)? == script(&source)?.as_bytes())
 }
 
-pub fn remove(entry: &Path, progress: &Progress) -> Result<()> {
-    if !exists(entry)? {
-        return Err(format!("{} 不存在", store::display(entry)).into());
-    }
+pub(super) fn remove_entry(entry: &Path, progress: &Progress) -> Result<()> {
     let step = progress.activity("删除共存入口");
     step.detail(store::display(entry));
     progress.check()?;
