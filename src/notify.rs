@@ -78,10 +78,24 @@ const ACTIVATION_IID: [u8; 16] = [
 ];
 const UNKNOWN_IID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 
+const MODES: &[Mode<()>] = &[
+    Mode {
+        id: "square",
+        name: "方形头像",
+        edits: (),
+    },
+    Mode {
+        id: "circle",
+        name: "圆形头像",
+        edits: (),
+    },
+];
+
 pub const FEATURE: Feature = Feature {
     id: "notify",
     name: "系统通知",
     description: "将托盘消息菜单改为接入系统通知，可选头像样式",
+    modes: MODES,
     targets: &[Target {
         file: None,
         find,
@@ -1724,13 +1738,15 @@ fn show(
         constants,
         &unwind,
     )?);
-    Ok([("square", "方形头像", 0u32), ("circle", "圆形头像", 1u32)]
-        .map(|(id, name, crop)| {
+    Ok(MODES
+        .iter()
+        .zip([0u32, 1])
+        .map(|(mode, crop)| {
             let mut edits = common.clone();
             edits[body].bytes[end - 4..end].copy_from_slice(&crop.to_le_bytes());
-            Mode { id, name, edits }
+            mode.with(edits)
         })
-        .into())
+        .collect())
 }
 
 pub fn avatar_mode(

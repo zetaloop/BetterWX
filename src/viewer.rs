@@ -20,6 +20,7 @@ pub const FEATURE: Feature = Feature {
     id: "image-window",
     name: "弹窗打开图片",
     description: "点击图片直接打开独立查看器",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

@@ -41,6 +41,7 @@ pub const FEATURE: Feature = Feature {
     id: "revoke",
     name: "防撤回",
     description: "自己的消息仍可正常撤回",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

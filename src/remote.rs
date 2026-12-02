@@ -22,6 +22,7 @@ pub const FEATURE: Feature = Feature {
     id: "remote",
     name: "兼容外部工具",
     description: "缓解模拟输入、无障碍、Agent、远控兼容性",
+    modes: &[Mode::enabled(())],
     targets: &[
         Target {
             file: None,

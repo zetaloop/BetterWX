@@ -20,6 +20,7 @@ pub const FEATURE: Feature = Feature {
     id: "tray-flash",
     name: "关闭托盘闪烁",
     description: "有新消息时不闪烁托盘图标",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

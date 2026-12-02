@@ -16,6 +16,7 @@ pub const FEATURE: Feature = Feature {
     id: "no-appex",
     name: "关闭内置浏览器",
     description: "禁用 WeChatAppEx，将不再能够浏览内置网页和小程序等",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

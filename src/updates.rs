@@ -19,6 +19,7 @@ pub const FEATURE: Feature = Feature {
     id: "no-updates",
     name: "不要更新",
     description: "不要下载安装更新",
+    modes: &[Mode::enabled(())],
     targets: &[
         Target {
             file: None,

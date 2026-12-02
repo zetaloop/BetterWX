@@ -15,6 +15,7 @@ pub const FEATURE: Feature = Feature {
     id: "uia",
     name: "无障碍读取控件",
     description: "启用无障碍屏幕阅读器读取控件",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

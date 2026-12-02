@@ -61,25 +61,54 @@ BetterWX
 无参数启动时进入交互界面。
 文件可指定微信应用包、主程序或模块。
 省略路径时，读取微信安装目录中的最新版本。
-时间格式模式：seconds 精确到秒、full 完整时间。
 restore：还原已备份的原版文件。
 --force：确认以当前文件作为备份和补丁基准。";
 
 fn run() -> Result<()> {
-    let mut arguments = env::args_os().skip(1).peekable();
-    let Some(command) = arguments.next() else {
-        return tui::run();
-    };
-    if command == "--help" || command == "-h" {
+    let mut arguments = env::args_os().skip(1);
+    let mut parameters = Vec::new();
+    let mut force = false;
+    let mut mode = None;
+    let mut help = false;
+    let mut version = false;
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--force") => force = true,
+            Some("--mode") => mode = Some(arguments.next().ok_or("需要指定模式")?),
+            Some("-h" | "--help") => help = true,
+            Some("--version") => version = true,
+            Some("--") => {
+                parameters.extend(arguments);
+                break;
+            }
+            _ => {
+                if let Some(value) = argument
+                    .to_str()
+                    .and_then(|value| value.strip_prefix("--mode="))
+                {
+                    mode = Some(value.into());
+                } else {
+                    parameters.push(argument);
+                }
+            }
+        }
+    }
+    if help {
         println!("{HELP}");
         for feature in feature::FEATURES {
+            if feature.modes.len() > 1 {
+                let modes = feature
+                    .modes
+                    .iter()
+                    .map(|mode| format!("{} {}", mode.id, mode.name))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                println!("{}模式：{modes}。", feature.name);
+            }
+        }
+        println!();
+        for feature in feature::FEATURES {
             println!("{}：{}", feature.id, feature.name);
-            if feature.id == notify::FEATURE.id {
-                println!("系统通知头像模式：square 方形、circle 圆形。");
-            }
-            if cfg!(target_os = "macos") && feature.id == icon::FEATURE.id {
-                println!("菜单栏图标模式：mono 单色、color 彩色。");
-            }
         }
         println!("\n提示音类型：");
         for sound in sound::SOUNDS {
@@ -87,24 +116,21 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    if command == "--version" {
+    if version {
         println!("BetterWX {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let mut arguments = parameters.into_iter();
+    let Some(command) = arguments.next() else {
+        if force || mode.is_some() {
+            return Err("需要指定命令".into());
+        }
+        return tui::run();
+    };
     let command = command.to_str().ok_or("命令必须为文字")?;
-    let mut force = false;
-    let mut arguments = arguments
-        .filter(|argument| {
-            if argument == "--force" {
-                force = true;
-                false
-            } else {
-                true
-            }
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .peekable();
+    if command != "enable" && mode.is_some() {
+        return Err("此命令不接受 --mode".into());
+    }
     let mut entry = None;
     let mut remove = false;
     enum Resource {
@@ -152,12 +178,6 @@ fn run() -> Result<()> {
         }
         "status" | "update" | "restore" => None,
         _ => return Err(format!("未知命令：{command}").into()),
-    };
-    let mode = if command == "enable" && arguments.peek().is_some_and(|value| value == "--mode") {
-        arguments.next();
-        Some(arguments.next().ok_or("需要指定模式")?)
-    } else {
-        None
     };
     let path = arguments.next().map(PathBuf::from);
     if arguments.next().is_some() {

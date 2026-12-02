@@ -21,10 +21,28 @@ const MENU: &str = "gui/icon/Status_Bar_Icon@2x";
 const ROOT: &str = "gui";
 const ICON: &str = "gui/icon/tray_window_icon/wechat_icon_64x64";
 
+const MODES: &[Mode<()>] = &[
+    Mode {
+        id: "mono",
+        name: "单色",
+        edits: (),
+    },
+    Mode {
+        id: "color",
+        name: "彩色",
+        edits: (),
+    },
+];
+
 pub const FEATURE: Feature = Feature {
     id: "tray-icon",
     name: "自定义托盘图标",
     description: "替换微信托盘图标",
+    modes: if cfg!(target_os = "macos") {
+        MODES
+    } else {
+        &[Mode::enabled(())]
+    },
     targets: &[Target {
         file: None,
         find,
@@ -209,18 +227,7 @@ impl Analysis for Scan {
             monochrome.push(mono);
             edits.push(color);
             step.finish("菜单栏图标路径及显示模式");
-            return Ok(vec![
-                Mode {
-                    id: "mono",
-                    name: "单色",
-                    edits: monochrome,
-                },
-                Mode {
-                    id: "color",
-                    name: "彩色",
-                    edits,
-                },
-            ]);
+            return Ok(vec![MODES[0].with(monochrome), MODES[1].with(edits)]);
         }
         step.finish(format!("{} 资源路径", edits.len()));
         Ok(vec![Mode::enabled(edits)])

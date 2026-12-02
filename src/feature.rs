@@ -23,6 +23,7 @@ pub struct Feature {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub modes: &'static [Mode<()>],
     pub targets: &'static [Target],
 }
 
@@ -79,10 +80,20 @@ pub struct Mode<T = Vec<Edit>> {
 }
 
 impl<T> Mode<T> {
-    pub fn enabled(edits: T) -> Self {
+    pub const fn enabled(edits: T) -> Self {
         Self {
             id: "enabled",
             name: "已启用",
+            edits,
+        }
+    }
+}
+
+impl Mode<()> {
+    pub fn with<T>(&self, edits: T) -> Mode<T> {
+        Mode {
+            id: self.id,
+            name: self.name,
             edits,
         }
     }

@@ -28,6 +28,7 @@ pub const FEATURE: Feature = Feature {
     id: "timestamps",
     name: "逐条显示时间",
     description: "每条消息都显示时间",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

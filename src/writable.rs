@@ -17,6 +17,7 @@ pub const FEATURE: Feature = Feature {
     id: "writable",
     name: "不要只读保存",
     description: "不要以只读方式保存文件",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

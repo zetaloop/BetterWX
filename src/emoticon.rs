@@ -48,6 +48,7 @@ pub const FEATURE: Feature = Feature {
     id: "emoticon",
     name: "表情复制图片",
     description: "预览和复制动画表情",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

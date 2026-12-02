@@ -52,6 +52,7 @@ pub const FEATURE: Feature = Feature {
     id: "coexist",
     name: "多账号共存",
     description: "主程序加上各个共存字母入口，分别记住各自的账号，共用程序文件和聊天数据",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

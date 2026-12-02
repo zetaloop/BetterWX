@@ -28,6 +28,7 @@ pub const FEATURE: Feature = Feature {
     id: "login",
     name: "自动登录",
     description: "启动时自动点击登录按钮，为防止自动登录顶号，重复启动将唤起已有的窗口",
+    modes: &[Mode::enabled(())],
     targets: &[
         Target {
             file: None,

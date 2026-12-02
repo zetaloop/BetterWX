@@ -23,10 +23,24 @@ const SHORT: &str = "hh:mm";
 const SPACE: &str = " hh:mm";
 const SECONDS: &str = " hh:mm:ss";
 
+const MODES: &[Mode<()>] = &[
+    Mode {
+        id: "seconds",
+        name: "精确到秒",
+        edits: (),
+    },
+    Mode {
+        id: "full",
+        name: "完整时间",
+        edits: (),
+    },
+];
+
 pub const FEATURE: Feature = Feature {
     id: "time-format",
     name: "时间格式",
     description: "可以精确到秒，也可以始终显示完整的日期时间",
+    modes: MODES,
     targets: &[Target {
         file: None,
         find,
@@ -217,13 +231,18 @@ impl Analysis for Scan {
             return Err("找不到时间格式字符串参数".into());
         }
         let mut modes = Vec::new();
-        for (id, name, target) in [("seconds", "精确到秒", short), ("full", "完整时间", full)]
-        {
+        for (mode, target) in MODES.iter().zip([short, full]) {
             let mut edits = edits.clone();
             edits.push(call(image, view, short, target, &step)?);
-            modes.push(Mode { id, name, edits });
+            modes.push(mode.with(edits));
         }
-        step.finish("精确到秒、完整时间");
+        step.finish(
+            MODES
+                .iter()
+                .map(|mode| mode.name)
+                .collect::<Vec<_>>()
+                .join("、"),
+        );
         Ok(modes)
     }
 }

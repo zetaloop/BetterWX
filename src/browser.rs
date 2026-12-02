@@ -21,6 +21,7 @@ pub const FEATURE: Feature = Feature {
     id: "browser",
     name: "使用系统浏览器",
     description: "使用系统默认浏览器打开网页",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

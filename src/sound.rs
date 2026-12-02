@@ -25,6 +25,7 @@ pub const FEATURE: Feature = Feature {
     id: "sound",
     name: "自定义提示音",
     description: "替换消息提示音",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,

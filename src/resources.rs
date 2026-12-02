@@ -49,6 +49,7 @@ pub const FEATURE: Feature = Feature {
     id: "resources",
     name: "防止文件过期",
     description: "更积极地自动下载和保留各类资源",
+    modes: &[Mode::enabled(())],
     targets: &[Target {
         file: None,
         find,
