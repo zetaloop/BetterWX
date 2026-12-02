@@ -4,7 +4,7 @@ version = "2.1.1"
 edition = "2024"
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
