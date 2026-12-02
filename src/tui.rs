@@ -881,10 +881,8 @@ fn sounds(
     let mut pending = None;
     let mut notice = String::new();
     loop {
-        let state = patch.state(store);
-        let enabled = state.enabled();
         let mut support = Item::feature(patch, store, "外置提示音支持")?;
-        if patch.edits.is_ok() {
+        if patch.error(store).is_none() {
             support.detail = "启用后可以编辑外置提示音".to_owned();
         }
         if pending.is_some() {
@@ -892,7 +890,7 @@ fn sounds(
             support.value = occupied_feature(patch, store)?;
         }
         let mut items = vec![support];
-        if enabled {
+        if patch.state(store).enabled() {
             for sound in crate::sound::SOUNDS {
                 let mut item = Item::action(style(sound.name));
                 item.detail = store::display(&sound.path(&store.target)?);
@@ -941,7 +939,6 @@ fn icon(
     patch: &feature::Prepared,
 ) -> Result<()> {
     let detail = format!(" -- {}", version(&store.target)?);
-    let path = crate::icon::path(&store.target)?;
     let patches: Vec<_> = prepared
         .iter()
         .find(|item| item.feature.id == crate::tray::FEATURE.id)
@@ -952,7 +949,6 @@ fn icon(
     let mut pending: Option<(usize, Plan<'_>)> = None;
     let mut notice = String::new();
     loop {
-        let enabled = patch.state(store).enabled();
         let mut items: Vec<_> = patches
             .iter()
             .enumerate()
@@ -970,7 +966,8 @@ fn icon(
                 Ok(item)
             })
             .collect::<Result<_>>()?;
-        if enabled {
+        if patch.state(store).enabled() {
+            let path = crate::icon::path(&store.target)?;
             for label in ["更换图标", "恢复默认"] {
                 let mut item = Item::action(style(label));
                 item.detail = format!("{}\n重启微信后生效", store::display(&path));
