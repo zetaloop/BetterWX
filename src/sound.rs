@@ -110,9 +110,7 @@ impl Sound {
 
     fn write(&self, target: &Path, data: &[u8], progress: &Progress) -> Result<()> {
         self.validate(data)?;
-        let path = self.path(target)?;
-        fs::create_dir_all(path.parent().ok_or("音频文件缺少父目录")?)?;
-        store::write(&path, data, progress)
+        store::write(&self.path(target)?, data, progress)
     }
 }
 

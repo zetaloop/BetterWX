@@ -86,9 +86,7 @@ pub fn import(target: &Path, source: &Path, progress: &Progress) -> Result<()> {
 }
 
 fn write(target: &Path, data: &[u8], progress: &Progress) -> Result<()> {
-    let path = path(target)?;
-    fs::create_dir_all(path.parent().ok_or("图标文件缺少父目录")?)?;
-    store::write(&path, data, progress)
+    store::write(&path(target)?, data, progress)
 }
 
 pub fn restore(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {

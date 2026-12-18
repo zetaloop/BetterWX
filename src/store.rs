@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::{self, OpenOptions},
-    io::{BufWriter, Read, Seek, Write},
+    io::{self, BufWriter, Read, Seek, Write},
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Mutex},
 };
 
 use object::{FileKind, read::ReadCache};
-use tempfile::NamedTempFile;
+use tempfile::Builder;
 
 use crate::{Result, data::Data, install, progress::Progress};
 
@@ -79,8 +79,18 @@ fn write_parts<'a>(
     parts: impl IntoIterator<Item = &'a [u8]>,
     progress: &Progress,
 ) -> Result<()> {
+    let fail = |error: io::Error| format!("无法写入 {}：{error}", display(path));
     let parent = path.parent().ok_or("目标文件缺少父目录")?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
+    fs::create_dir_all(parent).map_err(fail)?;
+    let mut temporary = Builder::new()
+        .make_in(parent, |temporary| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(temporary)
+        })
+        .map_err(fail)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let step = progress.start("写入文件", size as u64, "字节");
     step.detail(name.as_ref());
@@ -90,14 +100,14 @@ fn write_parts<'a>(
         for part in parts {
             for chunk in part.chunks(1024 * 1024) {
                 progress.check()?;
-                output.write_all(chunk)?;
+                output.write_all(chunk).map_err(fail)?;
                 completed += chunk.len();
                 step.set(completed as u64);
             }
         }
-        output.flush()?;
+        output.flush().map_err(fail)?;
     }
-    temporary.as_file().sync_all()?;
+    temporary.as_file().sync_all().map_err(fail)?;
     progress.check()?;
     #[cfg(target_os = "macos")]
     if path.try_exists()? {
@@ -113,12 +123,12 @@ fn write_parts<'a>(
                 NSFileManagerItemReplacementOptions::empty(),
                 None,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("无法写入 {}：{error}", display(path)))?;
     } else {
-        temporary.persist(path)?;
+        temporary.persist(path).map_err(|error| fail(error.error))?;
     }
     #[cfg(not(target_os = "macos"))]
-    temporary.persist(path)?;
+    temporary.persist(path).map_err(|error| fail(error.error))?;
     step.finish(format!("{name}；{size} 字节"));
     Ok(())
 }
@@ -223,14 +233,14 @@ fn signature(_path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn port_entitlements(entry: &File, enabled: bool) -> Result<NamedTempFile> {
+fn port_entitlements(entry: &File, enabled: bool) -> Result<tempfile::NamedTempFile> {
     use objc2::runtime::AnyObject;
     use objc2_foundation::{
         NSArray, NSDictionary, NSMutableDictionary, NSString, NSURL, ns_string,
     };
     use std::process::Command;
 
-    let file = NamedTempFile::new()?;
+    let file = tempfile::NamedTempFile::new()?;
     let url = NSURL::from_file_path(file.path()).ok_or("无法读取权限文件路径")?;
     let mut original = None;
     for image in crate::image::Image::parse(&entry.original)? {
@@ -720,7 +730,6 @@ impl File {
 
     fn backup(&self, progress: &Progress) -> Result<()> {
         if !self.backup.try_exists()? {
-            fs::create_dir_all(self.backup.parent().ok_or("备份文件缺少父目录")?)?;
             write(&self.backup, &self.original, progress)?;
             #[cfg(target_os = "macos")]
             fs::set_permissions(&self.backup, fs::metadata(&self.target)?.permissions())?;

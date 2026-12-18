@@ -113,6 +113,5 @@ fn copy(
         Err(error) => return Err(error.into()),
     };
     validate(&data)?;
-    fs::create_dir_all(target.parent().ok_or("资源文件缺少父目录")?)?;
     store::write(target, &data, progress)
 }
