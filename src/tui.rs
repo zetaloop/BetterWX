@@ -446,19 +446,16 @@ impl Screen {
         if !self.sources(store, &plan.targets)? {
             return Ok((None, String::new()));
         }
-        let error = store.write_error(&plan.targets);
-        let terminate = error.is_some() && retry;
-        if let Some(error) = error
-            && !terminate
-        {
-            return Ok(if cfg!(windows) {
-                (Some(plan), String::new())
-            } else {
-                (None, error)
-            });
+        let occupied = match store.write_error(&plan.targets) {
+            Some(store::WriteError::Occupied) => true,
+            Some(store::WriteError::Failed(error)) => return Ok((None, error)),
+            None => false,
+        };
+        if occupied && !retry {
+            return Ok((Some(plan), String::new()));
         }
         let notice = match self.work("写入", &detail, |progress| {
-            apply(store, prepared, plan, terminate, progress)
+            apply(store, prepared, plan, occupied, progress)
         }) {
             Ok(_) => String::new(),
             Err(error) => error.to_string(),

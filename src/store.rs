@@ -37,6 +37,11 @@ pub struct Content {
     pub enabled: BTreeMap<String, usize>,
 }
 
+pub enum WriteError {
+    Occupied,
+    Failed(String),
+}
+
 pub fn display(path: &Path) -> String {
     let text = path.to_string_lossy();
     match path.components().next() {
@@ -131,6 +136,23 @@ fn write_parts<'a>(
     temporary.persist(path).map_err(|error| fail(error.error))?;
     step.finish(format!("{name}；{size} 字节"));
     Ok(())
+}
+
+#[cfg(windows)]
+fn occupied(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+
+    matches!(
+        error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok()),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(not(windows))]
+fn occupied(_error: &io::Error) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -362,15 +384,25 @@ impl Store {
         })
     }
 
-    pub fn write_error(&self, targets: &[PathBuf]) -> Option<String> {
-        targets.iter().find_map(|target| {
-            OpenOptions::new()
-                .write(true)
-                .open(target)
-                .err()
-                .filter(|error| error.kind() != std::io::ErrorKind::NotFound)
-                .map(|error| format!("无法写入 {}：{error}", display(target)))
-        })
+    pub fn write_error(&self, targets: &[PathBuf]) -> Option<WriteError> {
+        let mut busy = false;
+        for target in targets {
+            let Err(error) = OpenOptions::new().write(true).open(target) else {
+                continue;
+            };
+            if error.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            if occupied(&error) {
+                busy = true;
+            } else {
+                return Some(WriteError::Failed(format!(
+                    "无法写入 {}：{error}",
+                    display(target)
+                )));
+            }
+        }
+        busy.then_some(WriteError::Occupied)
     }
 
     pub fn load_backups(&mut self, targets: &[PathBuf], progress: &Progress) -> Result<()> {
