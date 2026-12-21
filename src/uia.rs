@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use iced_x86::{Code, Decoder, DecoderOptions, Register};
 
@@ -9,7 +12,7 @@ use crate::{
     progress::Progress,
 };
 
-const KEY: &str = "accessibility_enable_scheme\0";
+const KEY: &str = "accessibility_mode_show_scheme\0";
 
 pub const FEATURE: Feature = Feature {
     id: "uia",
@@ -40,18 +43,14 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     Ok(Symbols::from([(KEY.to_owned(), keys)]))
 }
 
+#[derive(Default)]
 struct Scan {
-    calls: BTreeSet<u64>,
-    setters: BTreeSet<(u64, u64)>,
-    emitted: bool,
+    settings: BTreeSet<u64>,
+    functions: BTreeMap<u64, Range<u64>>,
 }
 
 fn scan(_symbols: Symbols) -> Box<dyn Analysis> {
-    Box::new(Scan {
-        calls: BTreeSet::new(),
-        setters: BTreeSet::new(),
-        emitted: false,
-    })
+    Box::<Scan>::default()
 }
 
 fn setter(image: &Image<'_>, target: u64) -> Result<Option<u64>> {
@@ -103,51 +102,63 @@ fn setter(image: &Image<'_>, target: u64) -> Result<Option<u64>> {
         && decoder.decode().code() == Code::Retnq)
         .then(|| store.ip_rel_memory_address()))
 }
+
 impl Analysis for Scan {
     fn visit(
         &mut self,
         image: &Image<'_>,
         function: &Range<u64>,
         _references: &References,
-        progress: &Progress,
+        _progress: &Progress,
     ) -> Result<Vec<Edit>> {
-        let targets = if image.architecture() == object::Architecture::X86_64 {
-            image
-                .instructions(function)?
-                .into_iter()
-                .filter(|i| {
-                    matches!(
-                        i.code(),
-                        Code::Call_rel32_64 | Code::Jmp_rel32_64 | Code::Jmp_rel8_64
-                    )
-                })
-                .map(|i| i.near_branch_target())
-                .collect()
+        if image.format() == object::BinaryFormat::Pe {
+            // The settings page and the control tree share the accessibility preferences.
+            for op in image.instructions(function)? {
+                if op.code() == Code::Movzx_r32_rm8 && op.is_ip_rel_memory_operand() {
+                    self.settings.insert(op.ip_rel_memory_address());
+                }
+            }
         } else {
-            image
-                .calls(function)?
-                .into_iter()
-                .map(|(_, target)| target)
-                .collect::<Vec<_>>()
-        };
-        for target in targets {
-            if !self.calls.insert(target) {
-                continue;
+            self.functions.insert(function.start, function.clone());
+        }
+        Ok(Vec::new())
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        image: &Image<'_>,
+        references: &References,
+        progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        for key in self.settings {
+            for function in references.get(key).into_iter().flatten() {
+                self.functions.insert(function.start, function.clone());
             }
+        }
+        let mut targets = BTreeSet::new();
+        for function in self.functions.values() {
             progress.check()?;
-            if let Some(flag) = setter(image, target)? {
-                self.setters.insert((target, flag));
+            if image.architecture() == object::Architecture::X86_64 {
+                targets.extend(
+                    image
+                        .instructions(function)?
+                        .into_iter()
+                        .filter(|i| i.is_call_near() || i.is_jmp_short_or_near())
+                        .map(|i| i.near_branch_target()),
+                );
+            } else {
+                targets.extend(image.calls(function)?.into_iter().map(|(_, target)| target));
             }
         }
-        if self.setters.len() > 1 {
-            return Err("无法唯一定位无障碍开关写入函数".into());
+        let mut found = None;
+        for target in targets {
+            if let Some(flag) = setter(image, target)?
+                && found.replace((target, flag)).is_some()
+            {
+                return Err("无法唯一定位无障碍开关写入函数".into());
+            }
         }
-        let Some(&(address, flag)) = self.setters.first() else {
-            return Ok(Vec::new());
-        };
-        if self.emitted {
-            return Ok(Vec::new());
-        }
+        let (address, flag) = found.ok_or("找不到无障碍开关写入函数")?;
         if image.data(flag, 1)? != [1] {
             return Err("无障碍开关的初始值与预期不同".into());
         }
@@ -168,22 +179,9 @@ impl Analysis for Scan {
             ));
             vec![0xc3]
         };
-        self.emitted = true;
-        Ok(vec![Edit {
+        Ok(vec![Mode::enabled(vec![Edit {
             range: offset..offset + bytes.len(),
             bytes,
-        }])
-    }
-
-    fn finish(
-        self: Box<Self>,
-        _image: &Image<'_>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Mode>> {
-        if !self.emitted {
-            return Err("无法唯一定位无障碍开关写入函数".into());
-        }
-        Ok(vec![Mode::enabled(Vec::new())])
+        }])])
     }
 }
