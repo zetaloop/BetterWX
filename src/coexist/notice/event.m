@@ -29,7 +29,7 @@ extern OSStatus SecCodeCreateWithAuditToken(const audit_token_t *, SecCSFlags, S
     X(_CFMessagePortCreateLocalEx) X(CFMessagePortCreateRunLoopSource) \
     X(CFMessagePortCreatePerProcessRemote) X(CFMessagePortSendRequest) \
     X(SecCodeCreateWithAuditToken) X(SecCodeCheckValidity) X(SecCodeCopyPath) \
-    X(audit_token_to_euid) X(audit_token_to_pid) X(object_getClass) X(sel_registerName)
+    X(audit_token_to_euid) X(audit_token_to_pid) X(sel_registerName)
 #define INDEX(name) index_##name,
 #define NAME(name) #name "\0"
 enum { FUNCTIONS(INDEX) apiCount };
@@ -58,10 +58,9 @@ id copyNotificationIdentifier(id raw) {
 }
 
 id notificationUserInfo(id cls, SEL command, id const *values, id const *names, uintptr_t count) {
-    id tag = objc_getAssociatedObject(uniqueKey, &chatKey);
-    id objects[] = {values[0], values[1], tag};
-    id taggedKeys[] = {names[0], names[1], metadata()};
-    return [NSDictionary dictionaryWithObjects:objects forKeys:taggedKeys count:tag ? 3 : 2];
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObjects:values forKeys:names count:count];
+    info[metadata()] = objc_getAssociatedObject(uniqueKey, &chatKey);
+    return info;
 }
 
 static BOOL current(id tag) {
@@ -93,7 +92,6 @@ static void forward(UNNotificationResponse *response, NSData *tag) {
         tag.length != sizeof(audit_token_t) + 16) return;
     struct System system;
     if (!load(&system, apiCount)) return;
-    BOOL reply = [response isKindOfClass:UNTextInputNotificationResponse.class];
     audit_token_t audit;
     CFDataGetBytes((CFDataRef)tag, CFRangeMake(0, sizeof audit), (UInt8 *)&audit);
     pid_t pid = API(&system, audit_token_to_pid)(audit);
@@ -106,12 +104,12 @@ static void forward(UNNotificationResponse *response, NSData *tag) {
             SELECTOR(&system, "archivedDataWithRootObject:requiringSecureCoding:error:"),
             response, YES, NULL);
         if (body) {
-            id const *application = dlsym(RTLD_DEFAULT, "NSApp");
+            NSApplication *application = NSApplication.sharedApplication;
             SEL yield = SELECTOR(&system, "yieldActivationToApplication:");
-            if (!reply && application && [*application respondsToSelector:yield]) {
+            if (![response isKindOfClass:UNTextInputNotificationResponse.class] && [application respondsToSelector:yield]) {
                 id peer = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
                 if (peer) MESSAGE(void, SEL, id, BOOL)(
-                    *application, SELECTOR(&system, "performSelectorOnMainThread:withObject:waitUntilDone:"),
+                    application, SELECTOR(&system, "performSelectorOnMainThread:withObject:waitUntilDone:"),
                     yield, peer, YES);
             }
             API(&system, CFMessagePortSendRequest)(target, 0, (CFDataRef)body, 1, 0, NULL, NULL);
@@ -141,7 +139,7 @@ static CFDataRef receiveNotification(CFMessagePortRef endpoint, SInt32 messageID
     if (!response) return NULL;
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
     id service = center.delegate;
-    if (service && API(&system, object_getClass)(service) == (Class)&notificationClass)
+    if ([service isMemberOfClass:(Class)&notificationClass])
         notificationAction(service, NULL, center, response, NULL);
     return NULL;
 }
@@ -163,12 +161,10 @@ static void registerPort(void) {
 id initializeNotificationService(id service, SEL command) {
     CFStringRef original = &chatName;
     CFStringRef *chat = (CFStringRef *)&chatKey;
-    if (__atomic_load_n(chat, __ATOMIC_ACQUIRE) == original) {
-        CFStringRef name = (CFStringRef)copyNotificationIdentifier((id)original);
-        if (name && !__atomic_compare_exchange_n(chat, &original, name, false,
-                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            CFRelease(name);
-    }
+    CFStringRef name = (CFStringRef)copyNotificationIdentifier((id)original);
+    if (name && !__atomic_compare_exchange_n(chat, &original, name, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        CFRelease(name);
     id result = initNotificationService(service, command);
     if (result) registerPort();
     return result;
@@ -186,7 +182,7 @@ struct Descriptor {
     const char *signature;
     uintptr_t layout;
 };
-extern NATIVE struct Descriptor queryDescriptor, taskDescriptor;
+extern NATIVE struct Descriptor queryDescriptor;
 
 struct Query {
     void *isa;
@@ -214,37 +210,20 @@ static void delivered(struct Query *block, NSArray *rows) { filter(block,rows,YE
 static void pending(struct Query *block, NSArray *rows) { filter(block,rows,NO); }
 
 extern void *_NSConcreteStackBlock[];
-struct Batch {
-    void *isa;
-    int flags, reserved;
-    void (*invoke)(struct Batch *);
-    const void *descriptor;
-    NSArray *identifiers;
-};
 
-__attribute__((noinline)) static void clear(struct Batch *batch, SEL selector) {
+void clearAll(id service, SEL command) {
+    NSApplication.sharedApplication.dockTile.badgeLabel = (id)&emptyIdentifier;
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-    if (selector) ((void (*)(id, SEL, id))objc_msgSend)(center, selector, batch->identifiers);
-    else {
-        [center removeAllPendingNotificationRequests];
-        [center removeAllDeliveredNotifications];
-    }
+    [center removeAllPendingNotificationRequests];
+    [center removeAllDeliveredNotifications];
 }
-static void clearDelivered(struct Batch *batch) { clear(batch, @selector(removeDeliveredNotificationsWithIdentifiers:)); }
-static void clearPending(struct Batch *batch) { clear(batch, @selector(removePendingNotificationRequestsWithIdentifiers:)); }
-static void clearAll(struct Batch *batch) { clear(batch, NULL); }
 
-void schedule(id service, SEL command, NSArray *identifiers) {
-    void (*worker)(struct Batch *);
-    if (command == @selector(removeAllNotifications)) {
-        NSApplication.sharedApplication.dockTile.badgeLabel = (id)&emptyIdentifier;
-        identifiers = nil;
-        worker = clearAll;
-    } else {
-        worker = command == @selector(removeDeliveredNotificationsInBackgroundThread:) ? clearDelivered : clearPending;
-    }
-    struct Batch batch = {_NSConcreteStackBlock, (int)0xc2000000, 0, worker, &taskDescriptor, identifiers};
-    dispatch_async(dispatch_get_global_queue(0, 0), (dispatch_block_t)&batch);
+void clearDelivered(id service, SEL command, NSArray *identifiers) {
+    [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:identifiers];
+}
+
+void clearPending(id service, SEL command, NSArray *identifiers) {
+    [UNUserNotificationCenter.currentNotificationCenter removePendingNotificationRequestsWithIdentifiers:identifiers];
 }
 
 void query(id service, SEL command, NSString *chat) {
@@ -259,15 +238,13 @@ void query(id service, SEL command, NSString *chat) {
 void removeNotification(id<Cleanup> service, SEL command, NSString *raw) {
     if (!raw.length) return;
     id identifier = objc_autorelease(copyNotificationIdentifier(raw));
-    NSArray *identifiers = [NSArray arrayWithObjects:&identifier count:1];
+    NSArray *identifiers = [NSArray arrayWithObject:identifier];
     [service removeDeliveredNotificationsInBackgroundThread:identifiers];
     [service removePendingNotificationsInBackgroundThread:identifiers];
 }
 
 extern NATIVE void copyQuery(void *, const void *);
 extern NATIVE void disposeQuery(const void *);
-extern NATIVE void copyTask(void *, const void *);
-extern NATIVE void disposeTask(const void *);
 
 id prepareNotificationService(id service, SEL command) {
     queryDescriptor.reserved = 0;
@@ -276,11 +253,5 @@ id prepareNotificationService(id service, SEL command) {
     queryDescriptor.dispose = disposeQuery;
     queryDescriptor.signature = "v16@?0@\"NSArray\"8";
     queryDescriptor.layout = 0x200;
-    taskDescriptor.reserved = 0;
-    taskDescriptor.size = 40;
-    taskDescriptor.copy = copyTask;
-    taskDescriptor.dispose = disposeTask;
-    taskDescriptor.signature = "v8@?0";
-    taskDescriptor.layout = 0x100;
     return initializeNotificationService(service, command);
 }

@@ -86,169 +86,6 @@ fn callbacks(
         .collect()
 }
 
-fn cleanup(
-    image: &Image<'_>,
-    function: &Range<u64>,
-    imports: &Symbols,
-) -> Result<(Range<u64>, Edit)> {
-    use dynasmrt::{DynasmLabelApi, dynasm};
-    use exarmo_aarch64::{Mnemonic, Operand};
-    let body = arm64::instructions(image, function)?;
-    let end = body
-        .iter()
-        .position(|op| op.mnemonic() == Mnemonic::Ret)
-        .ok_or("找不到通知返回指令")?;
-    let release = imports
-        .get("__ZNSt3__119__shared_weak_count14__release_weakEv")
-        .ok_or("找不到通知对象清理函数")?;
-    let releases = body[..end]
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| {
-            (op.mnemonic() == Mnemonic::Bl
-                && op.branch().target.is_some_and(|t| release.contains(&t)))
-            .then_some(i)
-        })
-        .collect::<Vec<_>>();
-    let first = releases
-        .iter()
-        .position(|&i| i >= 2 && body[i - 1].mnemonic() == Mnemonic::Cbz)
-        .ok_or("找不到通知回复的对象清理")?;
-    let initial = releases[first];
-    let last = *releases.get(first + 5).ok_or("通知回复的对象清理不完整")?;
-    let span = body[initial - 2].address..body[last + 1].address;
-    let member = body[initial - 2]
-        .memory()
-        .filter(|m| m.base == 31)
-        .ok_or("通知回复对象不是栈内对象")?;
-    let object = member.offset - 0x28;
-    let immediate = |op: &arm64::Op| {
-        op.instruction.operands().iter().find_map(|v| match v {
-            Operand::Imm { value, modifier } => {
-                Some(*value << modifier.and_then(|m| m.amount).unwrap_or(0))
-            }
-            _ => None,
-        })
-    };
-    let stack = body
-        .iter()
-        .take(15)
-        .find(|op| {
-            op.mnemonic() == Mnemonic::Sub
-                && op.register(0).is_some_and(|r| r.num() == 31)
-                && op.register(1).is_some_and(|r| r.num() == 31)
-        })
-        .and_then(immediate)
-        .ok_or("找不到通知栈帧")?;
-    let frame = body
-        .iter()
-        .take(15)
-        .find(|op| {
-            op.mnemonic() == Mnemonic::Add
-                && op.register(0).is_some_and(|r| r.num() == 29)
-                && op.register(1).is_some_and(|r| r.num() == 31)
-        })
-        .and_then(immediate)
-        .ok_or("找不到通知帧指针")?
-        + stack;
-    let slot = |at| -> Result<i64> {
-        let slot = arm64::pointer(&body, at, 0)?;
-        Ok(slot.offset
-            + match slot.base {
-                31 => 0,
-                29 => frame,
-                _ => return Err("通知清理对象不是栈内对象".into()),
-            })
-    };
-    let mut candidates = Vec::new();
-    for i in end + 1..body.len().saturating_sub(12) {
-        if !matches!(body[i].mnemonic(), Mnemonic::Add | Mnemonic::Sub)
-            || !body[i].register(0).is_some_and(|r| r.num() == 0)
-            || slot(i + 1).ok() != Some(object)
-        {
-            continue;
-        }
-        let mut sequence = Vec::new();
-        for j in 0..6 {
-            let at = i + j * 2;
-            if !matches!(body[at].mnemonic(), Mnemonic::Add | Mnemonic::Sub)
-                || !body[at].register(0).is_some_and(|r| r.num() == 0)
-            {
-                break;
-            }
-            let mut call = body[at + 1];
-            if call.mnemonic() == Mnemonic::B {
-                let Some(target) = call
-                    .branch()
-                    .target
-                    .and_then(|t| body.iter().find(|q| q.address == t))
-                else {
-                    break;
-                };
-                call = *target;
-            }
-            if call.mnemonic() != Mnemonic::Bl {
-                break;
-            }
-            sequence.push((
-                body[at].word,
-                call.branch().target.ok_or("通知清理调用缺少目标")?,
-                slot(at + 1)?,
-            ));
-        }
-        if sequence.len() == 6 && sequence.iter().map(|r| r.2).collect::<BTreeSet<_>>().len() == 6 {
-            candidates.push(sequence);
-        }
-    }
-    let sequence = unique(candidates.into_iter(), "通知回复析构序列")?;
-    for op in &body {
-        if !span.contains(&op.address)
-            && op
-                .branch()
-                .target
-                .is_some_and(|t| span.start < t && t < span.end)
-        {
-            return Err("通知回复清理有额外入口".into());
-        }
-    }
-    if image
-        .exception_sites(function.start)?
-        .iter()
-        .any(|site| span.start < site.landing && site.landing < span.end)
-    {
-        return Err("通知回复清理有异常入口".into());
-    }
-    let resume = body[last + 1];
-    let next = resume
-        .branch()
-        .target
-        .and_then(|target| image.function(target).ok().flatten())
-        .ok_or("找不到通知回复的服务查询")?;
-    let next = arm64::instructions(image, &next)?;
-    if resume.mnemonic() != Mnemonic::Bl
-        || next.len() != 3
-        || next[0].mnemonic() != Mnemonic::Adrp
-        || next[1].mnemonic() != Mnemonic::Ldr
-        || next[2].mnemonic() != Mnemonic::Ret
-        || !next[1].register(0).is_some_and(|r| r.num() == 0)
-        || next[1].memory().map(|m| m.base) != next[0].register(0).map(|r| r.num())
-    {
-        return Err("通知回复的服务查询使用了额外参数".into());
-    }
-    let mut code = arm64::Assembler::new(span.start as usize);
-    for (argument, target, _) in sequence {
-        code.extend(argument.to_le_bytes());
-        dynasm!(code;.arch aarch64;bl extern target as usize);
-    }
-    dynasm!(code;.arch aarch64;b extern span.end as usize);
-    let bytes = code.finalize()?;
-    let spare = span.start + bytes.len() as u64..span.end;
-    if spare.is_empty() {
-        return Err("通知回复清理没有可复用空间".into());
-    }
-    Ok((spare, edit(image, span.start, bytes)?))
-}
-
 pub(super) fn prepare(
     image: &Image<'_>,
     refs: &References,
@@ -267,14 +104,14 @@ pub(super) fn prepare(
         c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:",
     )?;
     let methods = [
-        (c"removeAllNotifications", "_schedule"),
+        (c"removeAllNotifications", "_clearAll"),
         (
             c"removeDeliveredNotificationsInBackgroundThread:",
-            "_schedule",
+            "_clearDelivered",
         ),
         (
             c"removePendingNotificationsInBackgroundThread:",
-            "_schedule",
+            "_clearPending",
         ),
         (c"removeNotificationByChatName:", "_query"),
         (c"removeNotificationByID:", "_removeNotification"),
@@ -287,9 +124,6 @@ pub(super) fn prepare(
     .collect::<Result<Vec<_>>>()?;
     let query = blocks::find(image, &methods[3].0, 48)?;
     let task = blocks::find(image, &methods[1].0, 40)?;
-    if query.initialize != task.initialize {
-        return Err("通知回调描述的初始化方式不一致".into());
-    }
     let entry = if query.initialize {
         "_prepareNotificationService"
     } else {
@@ -342,9 +176,6 @@ pub(super) fn prepare(
         ("_queryDescriptor", query.address),
         ("_copyQuery", query.copy),
         ("_disposeQuery", query.dispose),
-        ("_taskDescriptor", task.address),
-        ("_copyTask", task.copy),
-        ("_disposeTask", task.dispose),
     ]
     .into_iter()
     .map(|(name, address)| (name.to_owned(), address))
@@ -367,8 +198,6 @@ pub(super) fn prepare(
     let directory = unwind::Directory::new(image)?;
     let metadata = directory.tables(image, &functions.keys().copied().collect())?;
     let mut edits = Vec::new();
-    let mut frames = Vec::new();
-    let mut spaces = vec![metadata];
     let mut code = template
         .parts
         .iter()
@@ -376,40 +205,6 @@ pub(super) fn prepare(
         .filter(|(_, p)| p.encoding != 0)
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
-    if code
-        .iter()
-        .map(|&i| template.parts[i].bytes.len() as u64)
-        .sum::<u64>()
-        > area.end - area.start
-    {
-        if !template.arm {
-            return Err("通知代码的原位空间不足".into());
-        }
-        let (spare, change) = cleanup(image, &action, imports)?;
-        let index = unique(
-            code.iter()
-                .copied()
-                .filter(|&i| template.parts[i].name == "_sibling"),
-            "通知来源核验",
-        )?;
-        let part = &mut template.parts[index];
-        if part.bytes.len() as u64 > spare.end - spare.start {
-            return Err("通知来源核验的原位空间不足".into());
-        }
-        let original = directory.encoding(action.start)?;
-        if original & 0x0f00_0000 != 0x0300_0000 {
-            return Err("通知回复需要原生 DWARF 展开".into());
-        }
-        part.address = spare.start;
-        // The original FDE supplies the resumed function's start and LSDA.
-        frames.extend([
-            (spare.start, part.encoding),
-            (spare.end, original & !0x4000_0000),
-        ]);
-        spaces.push(spare.start + part.bytes.len() as u64..spare.end);
-        code.retain(|&i| i != index);
-        edits.push(change);
-    }
     code.sort_by_key(|&i| {
         let p = &template.parts[i];
         (p.encoding, p.source.as_ref().map_or(u64::MAX, |r| r.start))
@@ -424,7 +219,7 @@ pub(super) fn prepare(
     if cursor > area.end {
         return Err("通知代码的原位空间不足".into());
     }
-    spaces.push(cursor..area.end);
+    let mut spaces = [metadata, cursor..area.end];
     let mut constants = template
         .parts
         .iter()
@@ -451,7 +246,7 @@ pub(super) fn prepare(
         spaces[index].start = address + part.bytes.len() as u64;
     }
     template.relocate()?;
-    edits.extend(directory.replace(image, &area, &template.parts, &frames)?);
+    edits.extend(directory.replace(image, &area, &template.parts)?);
     edits.extend(identifier::prepare(
         image,
         &post,

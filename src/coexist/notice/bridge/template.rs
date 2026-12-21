@@ -315,7 +315,9 @@ impl<'a> Template<'a> {
                 "_retainNotificationForResponse",
                 "_removeNotification",
                 "_query",
-                "_schedule",
+                "_clearAll",
+                "_clearDelivered",
+                "_clearPending",
             ] {
                 let value = file
                     .symbols()

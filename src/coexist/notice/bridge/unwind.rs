@@ -123,7 +123,7 @@ impl<'a> Directory<'a> {
         })
     }
 
-    pub fn encoding(&self, address: u64) -> Result<u32> {
+    fn encoding(&self, address: u64) -> Result<u32> {
         self.page(self.index(address)?)?
             .rows
             .range(..=address)
@@ -201,7 +201,6 @@ impl<'a> Directory<'a> {
         image: &Image<'_>,
         area: &Range<u64>,
         parts: &[Part],
-        extra: &[(u64, u32)],
     ) -> Result<Vec<Edit>> {
         let mut frames = BTreeMap::new();
         let mut code = parts
@@ -216,14 +215,8 @@ impl<'a> Directory<'a> {
             }
             previous = Some(part.encoding);
         }
-        frames.extend(extra.iter().copied());
-        let mut indexes =
-            (self.index(area.start)?..=self.index(area.end)?).collect::<BTreeSet<_>>();
-        for &(address, _) in extra {
-            indexes.insert(self.index(address)?);
-        }
         let mut edits = Vec::new();
-        for index in indexes {
+        for index in self.index(area.start)?..=self.index(area.end)? {
             let page = self.page(index)?;
             let limit = page.base..self.indexes[index + 1].0;
             let mut rows = page

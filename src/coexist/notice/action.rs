@@ -74,16 +74,6 @@ fn aarch64(
     if body[i + 1].word != 0xaa1d03fd || owned_call.branch().target != Some(owned) {
         return Err(bad.into());
     }
-    let complete = unique(
-        body[..i].iter().filter_map(|op| {
-            (op.mnemonic() == Mnemonic::Mov && op.register(1).is_some_and(|r| r.num() == 4))
-                .then(|| op.register(0))
-                .flatten()
-                .map(|r| r.num())
-                .filter(|r| (19..29).contains(r))
-        }),
-        "通知完成回调",
-    )?;
     let exit = body[..i]
         .iter()
         .rev()
@@ -93,15 +83,29 @@ fn aarch64(
     let j = body
         .binary_search_by_key(&exit, |op| op.address)
         .map_err(|_| bad)?;
-    if body[j].mnemonic() != Mnemonic::Mov
-        || body[j].register(0).is_none_or(|r| r.num() != 0)
-        || body[j].register(1).is_none_or(|r| r.num() != complete)
-    {
+    let release = body[j];
+    if release.mnemonic() != Mnemonic::Mov || release.register(0).is_none_or(|r| r.num() != 0) {
         return Err(bad.into());
     }
+    let saved = release.register(1).ok_or(bad)?;
+    let source = unique(
+        body[..i].iter().filter_map(|op| {
+            (op.mnemonic() == Mnemonic::Mov && op.register(0) == Some(saved))
+                .then(|| op.register(1))
+                .flatten()
+                .map(|r| r.num())
+                .filter(|r| matches!(r, 3 | 4))
+        }),
+        "通知参数",
+    )?;
     let start = body[i].address;
     let mut code = arm64::Assembler::new(start as usize);
-    code.push_u32(body[j].word | 1);
+    // Some implementations only retain the response, not the completion block.
+    if source == 4 {
+        code.push_u32(release.word | 1);
+    } else {
+        dynasm!(code;.arch aarch64;mov x1,xzr);
+    }
     dynasm!(code;.arch aarch64;bl extern target as usize;cbz x0,extern exit as usize);
     Ok((
         start..owned_call.address + 4,
@@ -160,10 +164,14 @@ fn x64(
     {
         return Err(bad.into());
     }
-    complete.set_op0_register(RSI);
     let mut code = CodeAssembler::new(64)?;
     let mut after = code.create_label();
-    code.add_instruction(complete)?;
+    if complete == *input {
+        code.xor(esi, esi)?;
+    } else {
+        complete.set_op0_register(RSI);
+        code.add_instruction(complete)?;
+    }
     code.add_instruction(*input)?;
     code.call(target)?;
     code.set_label(&mut after)?;
