@@ -107,16 +107,13 @@ impl Analysis for Scan {
 
 // The layer accepts both images (0) and stickers (3); a declined item opens in the native viewer.
 fn x64(body: &[Instruction]) -> Option<(u64, Vec<u8>)> {
-    let mut matches = body.windows(5).filter_map(|part| {
-        let [load, other, accept, image, reject] = part else {
+    let mut matches = body.windows(4).filter_map(|part| {
+        let [other, accept, image, reject] = part else {
             return None;
         };
-        let kind = load.op0_register();
-        (load.code() == Code::Mov_r32_rm32
-            && load.op1_kind() == OpKind::Memory
-            && load.memory_displacement64() == 4
-            && other.code() == Code::Cmp_rm32_imm8
-            && other.op0_register() == kind
+        let kind = other.op0_register();
+        (other.code() == Code::Cmp_rm32_imm8
+            && other.op0_kind() == OpKind::Register
             && other.immediate8() == 3
             && accept.mnemonic() == Mnemonic::Je
             && accept.near_branch_target() == reject.next_ip()
@@ -144,20 +141,30 @@ fn arm(body: &[arm64::Op]) -> Option<(u64, Vec<u8>)> {
         reg @ (Reg::W(_) | Reg::WSp(_)) if reg.num() < 31 => Some(reg.num()),
         _ => None,
     };
-    let mut matches = body.windows(4).filter_map(|part| {
-        let [load, other, image, reject] = part else {
+    let mut matches = body.windows(3).filter_map(|part| {
+        let [other, image, reject] = part else {
             return None;
         };
-        let kind = word_register(load)?;
-        (load.mnemonic() == Arm::Ldr
-            && load.memory().is_some_and(|s| s.offset == 4)
-            && other.mnemonic() == Arm::Cmp
-            && word_register(other) == Some(kind)
-            && matches!(
+        let kind = word_register(other)?;
+        if other.mnemonic() != Arm::Cmp
+            || !matches!(
                 other.instruction.operands().get(1),
                 Some(Operand::Imm { value: 3, .. })
             )
-            && image.mnemonic() == Arm::Ccmp
+        {
+            return None;
+        }
+        let target = reject.branch().target.filter(|&t| t > reject.address + 4)?;
+        if image.mnemonic() == Arm::B
+            && image.condition() == Some(Cond::Eq)
+            && image.branch().target == Some(reject.address + 4)
+            && reject.mnemonic() == Arm::Cbnz
+            && word_register(reject) == Some(kind)
+        {
+            let jump = 0x1400_0000 | ((target - reject.address) / 4) as u32;
+            return Some((reject.address, jump.to_le_bytes().to_vec()));
+        }
+        (image.mnemonic() == Arm::Ccmp
             && word_register(image) == Some(kind)
             && matches!(
                 image.instruction.operands().get(1),
@@ -166,11 +173,7 @@ fn arm(body: &[arm64::Op]) -> Option<(u64, Vec<u8>)> {
             && image.word & 15 == 4
             && image.condition() == Some(Cond::Ne)
             && reject.mnemonic() == Arm::B
-            && reject.condition() == Some(Cond::Ne)
-            && reject
-                .branch()
-                .target
-                .is_some_and(|t| t > reject.address + 4))
+            && reject.condition() == Some(Cond::Ne))
         .then(|| (image.address, 0xd503201fu32.to_le_bytes().to_vec()))
     });
     let result = matches.next()?;
