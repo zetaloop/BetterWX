@@ -639,16 +639,10 @@ impl<'a> Change<'a> {
         if matches!(self, Self::Update(_)) {
             for patch in prepared {
                 let mode = if let Some(source) = inherited {
-                    let Some(mode) = source.modes.get(patch.feature.id) else {
+                    let Some(&mode) = source.modes.get(patch.feature.id) else {
                         continue;
                     };
-                    patch
-                        .edits
-                        .as_ref()
-                        .map_err(|error| format!("{}：{error}", patch.feature.name))?
-                        .iter()
-                        .position(|choice| choice.id == *mode)
-                        .ok_or_else(|| format!("{} 找不到模式：{mode}", patch.feature.name))?
+                    mode
                 } else {
                     match patch.state(store) {
                         State::Disabled => continue,

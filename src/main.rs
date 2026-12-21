@@ -237,7 +237,7 @@ fn run() -> Result<()> {
     }
     println!("目标：{}", store::display(&store.target));
     let inherited = if matches!(command, "status" | "update") {
-        inherit::find(&store, &progress)?
+        inherit::find(&store, &prepared, &progress)?
     } else {
         None
     };

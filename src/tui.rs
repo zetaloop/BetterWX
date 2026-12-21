@@ -1041,7 +1041,7 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
         let mut store = Store::open(path, progress)?;
         let prepared = feature::scan(&mut store, progress)?;
         feature::inspect(&mut store, &prepared, progress)?;
-        let inherited = inherit::find(&store, progress)?;
+        let inherited = inherit::find(&store, &prepared, progress)?;
         Ok((store, prepared, inherited))
     })?
     else {

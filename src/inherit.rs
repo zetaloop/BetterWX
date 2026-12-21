@@ -15,11 +15,15 @@ use crate::{
 pub struct Source {
     target: PathBuf,
     icon: Option<PathBuf>,
-    pub modes: BTreeMap<&'static str, &'static str>,
+    pub modes: BTreeMap<&'static str, usize>,
     pub detail: String,
 }
 
-pub fn find(store: &Store, progress: &Progress) -> Result<Option<Source>> {
+pub fn find(
+    store: &Store,
+    current: &[feature::Prepared],
+    progress: &Progress,
+) -> Result<Option<Source>> {
     let file = &store.files[&store.target];
     if file.backed_up()? || file.source_issue.is_some() {
         return Ok(None);
@@ -39,12 +43,18 @@ pub fn find(store: &Store, progress: &Progress) -> Result<Option<Source>> {
     feature::inspect(&mut previous, &prepared, &progress)?;
     let mut modes = BTreeMap::new();
     let mut descriptions = Vec::new();
-    for patch in &prepared {
-        let feature::State::Enabled(mode) = patch.state(&previous) else {
+    for (old, patch) in prepared.iter().zip(current) {
+        let feature::State::Enabled(mode) = old.state(&previous) else {
             continue;
         };
-        let choices = patch.edits.as_ref().expect("mode not prepared");
-        modes.insert(patch.feature.id, choices[mode].id);
+        let id = old.edits.as_ref().expect("mode not prepared")[mode].id;
+        let Ok(choices) = &patch.edits else {
+            continue;
+        };
+        let Some(mode) = choices.iter().position(|choice| choice.id == id) else {
+            continue;
+        };
+        modes.insert(patch.feature.id, mode);
         descriptions.push(if choices.len() == 1 {
             patch.feature.name.to_owned()
         } else {
