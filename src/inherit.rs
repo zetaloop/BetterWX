@@ -14,6 +14,7 @@ use crate::{
 
 pub struct Source {
     target: PathBuf,
+    icon: Option<PathBuf>,
     pub modes: BTreeMap<&'static str, &'static str>,
     pub detail: String,
 }
@@ -58,6 +59,10 @@ pub fn find(store: &Store, progress: &Progress) -> Result<Option<Source>> {
     progress.record("可继承设置", &detail);
     Ok(Some(Source {
         target,
+        icon: modes
+            .contains_key(icon::FEATURE.id)
+            .then(|| icon::location(&previous))
+            .transpose()?,
         modes,
         detail,
     }))
@@ -86,10 +91,12 @@ impl Source {
                 )?;
             }
         }
-        if enabled(icon::FEATURE.id) {
+        if enabled(icon::FEATURE.id)
+            && let Some(source) = &self.icon
+        {
             copy(
-                &icon::path(&self.target)?,
-                &icon::path(&store.target)?,
+                source,
+                &icon::location(store)?,
                 |data| icon::validate(data, progress),
                 progress,
             )?;

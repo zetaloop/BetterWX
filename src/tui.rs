@@ -964,7 +964,7 @@ fn icon(
             })
             .collect::<Result<_>>()?;
         if patch.state(store).enabled() {
-            let path = crate::icon::path(&store.target)?;
+            let path = crate::icon::location(store)?;
             for label in ["更换图标", "恢复默认"] {
                 let mut item = Item::action(style(label));
                 item.detail = format!("{}\n重启微信后生效", store::display(&path));

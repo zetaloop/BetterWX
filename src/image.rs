@@ -446,7 +446,7 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    pub fn parse(data: &'a [u8]) -> Result<Vec<Self>> {
+    pub fn ranges(data: impl object::read::ReadRef<'a>) -> Result<Vec<(u64, u64)>> {
         let ranges: Vec<_> = match FileKind::parse(data)? {
             FileKind::MachOFat32 => MachOFatFile32::parse(data)?
                 .arches()
@@ -458,12 +458,16 @@ impl<'a> Image<'a> {
                 .iter()
                 .map(FatArch::file_range)
                 .collect(),
-            _ => vec![(0, data.len() as u64)],
+            _ => vec![(0, data.len().map_err(|()| "无法读取文件长度")?)],
         };
         if ranges.is_empty() {
             return Err("文件没有可分析的映像".into());
         }
-        ranges
+        Ok(ranges)
+    }
+
+    pub fn parse(data: &'a [u8]) -> Result<Vec<Self>> {
+        Self::ranges(data)?
             .into_iter()
             .map(|(offset, size)| {
                 let start = usize::try_from(offset)?;

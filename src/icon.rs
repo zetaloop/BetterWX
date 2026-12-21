@@ -17,9 +17,20 @@ use crate::{
     store::{self, Store},
 };
 
-const MENU: &str = "gui/icon/Status_Bar_Icon@2x";
 const ROOT: &str = "gui";
-const ICON: &str = "gui/icon/tray_window_icon/wechat_icon_64x64";
+const MENU: [&str; 2] = [
+    "gui/icon/tray_icon/wechat_tray_icon_mac",
+    "gui/icon/Status_Bar_Icon@2x",
+];
+const TRAY: [&str; 2] = [
+    "gui/icon/tray_icon/wechat_tray_icon_win",
+    "gui/icon/tray_window_icon/wechat_icon_64x64",
+];
+const ICONS: [&str; 2] = if cfg!(target_os = "macos") {
+    MENU
+} else {
+    TRAY
+};
 
 const MODES: &[Mode<()>] = &[
     Mode {
@@ -59,16 +70,46 @@ fn root(target: &Path) -> Result<PathBuf> {
     Ok(target.parent().ok_or("目标文件缺少父目录")?.to_owned())
 }
 
-fn resource(mac: bool) -> String {
-    format!("/{}.png", if mac { MENU } else { ICON })
+fn resource(data: &[u8]) -> Option<&'static str> {
+    ICONS
+        .into_iter()
+        .find(|name| memchr::memmem::find(data, format!("/{name}\0").as_bytes()).is_some())
 }
 
-pub fn path(target: &Path) -> Result<PathBuf> {
-    Ok(root(target)?.join(resource(cfg!(target_os = "macos")).trim_start_matches('/')))
+fn installed(target: &Path) -> Result<&'static str> {
+    use object::{Object, ObjectSection, read::ReadCache};
+
+    let cache = ReadCache::new(fs::File::open(target)?);
+    let (offset, size) = Image::ranges(&cache)?[0];
+    let file = object::File::parse(cache.range(offset, size))?;
+    let section = if cfg!(target_os = "macos") {
+        "__cstring"
+    } else {
+        ".rdata"
+    };
+    let data = file
+        .section_by_name(section)
+        .ok_or("找不到图标字符串节")?
+        .data()?;
+    resource(data).ok_or_else(|| "找不到托盘图标资源路径".into())
 }
 
-fn original(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<Vec<u8>> {
-    let path = resource(cfg!(target_os = "macos"));
+fn path(target: &Path, name: &str) -> Result<PathBuf> {
+    Ok(root(target)?.join(name).with_extension("png"))
+}
+
+fn name(store: &Store) -> Option<&'static str> {
+    *store
+        .icon
+        .get_or_init(|| resource(&store.files[&store.target].original))
+}
+
+pub fn location(store: &Store) -> Result<PathBuf> {
+    path(&store.target, name(store).ok_or("找不到托盘图标资源路径")?)
+}
+
+fn original(source: &mut qrc::Source<'_>, name: &str, progress: &Progress) -> Result<Vec<u8>> {
+    let path = format!("/{name}.png");
     Ok(source
         .read(BTreeSet::from([path]), progress)?
         .into_values()
@@ -82,41 +123,48 @@ pub fn import(target: &Path, source: &Path, progress: &Progress) -> Result<()> {
     step.detail(store::display(source));
     let data = decode(data, progress)?;
     step.finish(format!("{} 字节", data.len()));
-    write(target, &data, progress)
-}
-
-fn write(target: &Path, data: &[u8], progress: &Progress) -> Result<()> {
-    store::write(&path(target)?, data, progress)
+    store::write(&path(target, installed(target)?)?, &data, progress)
 }
 
 pub fn restore(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<()> {
-    write(source.target, &original(source, progress)?, progress)
+    let name = installed(source.target)?;
+    let path = path(source.target, name)?;
+    store::write(&path, &original(source, name, progress)?, progress)
 }
 
 pub fn initialize(store: &Store, patch: &Prepared, progress: &Progress) -> Result<bool> {
-    let path = path(&store.target)?;
-    match fs::read(&path) {
-        Ok(data) => validate(&data, progress)
-            .map_err(|error| format!("{}：{error}", store::display(&path)))?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            restore(
-                &mut qrc::Source::loaded(store, std::slice::from_ref(patch)),
-                progress,
-            )?;
-            return Ok(true);
+    let name = name(store).ok_or("找不到托盘图标资源路径")?;
+    let target = path(&store.target, name)?;
+    for candidate in std::iter::once(name).chain(ICONS.into_iter().filter(|&n| n != name)) {
+        let file = path(&store.target, candidate)?;
+        let data = match fs::read(&file) {
+            Ok(data) => data,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        validate(&data, progress).map_err(|error| format!("{}：{error}", store::display(&file)))?;
+        if file == target {
+            return Ok(false);
         }
-        Err(error) => return Err(error.into()),
+        store::write(&target, &data, progress)?;
+        return Ok(true);
     }
-    Ok(false)
+    let mut source = qrc::Source::loaded(store, std::slice::from_ref(patch));
+    store::write(&target, &original(&mut source, name, progress)?, progress)?;
+    Ok(true)
 }
 
-pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<bool> {
-    let path = path(source.target)?;
+pub fn cleanup(store: &Store, source: &mut qrc::Source<'_>, progress: &Progress) -> Result<bool> {
+    let Some(name) = name(store) else {
+        return Ok(false);
+    };
+    let root = root(source.target)?;
+    let path = path(source.target, name)?;
     let step = progress.activity("清理默认图标");
     let mut changed = false;
     match fs::read(&path) {
         Ok(data) => {
-            if data == original(source, progress)? {
+            if data == original(source, name, progress)? {
                 progress.check()?;
                 fs::remove_file(&path)?;
                 changed = true;
@@ -126,7 +174,6 @@ pub fn cleanup(source: &mut qrc::Source<'_>, progress: &Progress) -> Result<bool
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let root = root(source.target)?;
     for directory in path
         .ancestors()
         .skip(1)
@@ -156,16 +203,19 @@ pub fn pick() -> Result<Option<PathBuf>> {
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     let native = image.format() == object::BinaryFormat::MachO;
-    let icon = if native { MENU } else { ICON };
-    let paths = image.find(icon, format!(":/{icon}\0").as_bytes(), progress)?;
-    if paths.is_empty() {
-        return Err("找不到托盘图标资源路径".into());
+    let icons = if native { MENU } else { TRAY };
+    let mut symbols = image.find_many(
+        icons.map(|name| (name, format!(":/{name}\0").into_bytes())),
+        progress,
+    )?;
+    symbols.retain(|_, paths| !paths.is_empty());
+    match symbols.len() {
+        0 => return Err("找不到托盘图标资源路径".into()),
+        1 => {}
+        _ => return Err("无法唯一定位托盘图标资源路径".into()),
     }
-    let names = qrc::names(image, ROOT, progress)?;
-    Ok(Symbols::from([
-        (ROOT.to_owned(), names),
-        (icon.to_owned(), paths),
-    ]))
+    symbols.insert(ROOT.to_owned(), qrc::names(image, ROOT, progress)?);
+    Ok(symbols)
 }
 
 struct Scan {
@@ -203,13 +253,11 @@ impl Analysis for Scan {
         progress: &Progress,
     ) -> Result<Vec<Mode>> {
         let step = progress.activity("准备托盘图标");
-        let name = if self.symbols.contains_key(MENU) {
-            MENU
-        } else {
-            ICON
-        };
-        let mut edits = self.symbols[name]
+        let mut edits = self
+            .symbols
             .iter()
+            .filter(|(name, _)| *name != ROOT)
+            .flat_map(|(_, paths)| paths)
             .map(|&address| {
                 let offset = image.offset(address)?;
                 Ok(Edit {
@@ -218,7 +266,7 @@ impl Analysis for Scan {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if name == MENU {
+        if image.format() == object::BinaryFormat::MachO {
             let (path, [mono, color]) = loader::prepare(image, &step)?;
             edits.extend(path);
             let mut monochrome = edits.clone();

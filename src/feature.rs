@@ -191,14 +191,15 @@ impl Prepared {
         }) {
             return Ok(true);
         }
-        Ok(self.state(store).enabled() && !self.pending(&store.target, false)?.is_empty())
+        Ok(self.state(store).enabled() && !self.pending(store, false)?.is_empty())
     }
 
-    pub fn pending(&self, target: &Path, enabled: bool) -> Result<Vec<PathBuf>> {
+    pub fn pending(&self, store: &Store, enabled: bool) -> Result<Vec<PathBuf>> {
+        let target = &store.target;
         #[cfg(not(windows))]
         let _ = enabled;
         let files = match self.feature.id {
-            id if id == icon::FEATURE.id => vec![icon::path(target)?],
+            id if id == icon::FEATURE.id => vec![icon::location(store)?],
             id if id == sound::FEATURE.id => sound::SOUNDS
                 .iter()
                 .map(|sound| sound.path(target))
@@ -740,7 +741,7 @@ impl<'a> Change<'a> {
                     );
                     let enabled =
                         patch.state(store).enabled() && (switching || !patch.outdated(store)?);
-                    targets.extend(patch.pending(&store.target, enabled)?);
+                    targets.extend(patch.pending(store, enabled)?);
                     initialize.push((patch, enabled));
                 }
             }
@@ -788,7 +789,7 @@ impl Plan<'_> {
         for feature in self.cleanup {
             changed |= match feature.id {
                 id if id == sound::FEATURE.id => sound::cleanup(&mut source, progress)?,
-                id if id == icon::FEATURE.id => icon::cleanup(&mut source, progress)?,
+                id if id == icon::FEATURE.id => icon::cleanup(store, &mut source, progress)?,
                 id if id == coexist::FEATURE.id => coexist::cleanup(&store.target, progress)?,
                 #[cfg(windows)]
                 id if id == crate::notify::FEATURE.id => {
@@ -815,7 +816,7 @@ pub fn updates(
         if patch.state(store).enabled() {
             details.extend(
                 patch
-                    .pending(&store.target, false)?
+                    .pending(store, false)?
                     .iter()
                     .map(|path| format!("{} 待更新", store::display(path))),
             );

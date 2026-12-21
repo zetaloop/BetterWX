@@ -17,6 +17,7 @@ const SEAL: &str = "Contents/_CodeSignature/CodeResources";
 pub struct Store {
     pub target: PathBuf,
     pub files: BTreeMap<PathBuf, File>,
+    pub icon: std::sync::OnceLock<Option<&'static str>>,
 }
 
 pub struct File {
@@ -353,6 +354,7 @@ impl Store {
         let mut store = Self {
             target: target.clone(),
             files: BTreeMap::new(),
+            icon: Default::default(),
         };
         store.load(&target, progress)?;
         #[cfg(target_os = "macos")]
