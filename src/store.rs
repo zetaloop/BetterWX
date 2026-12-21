@@ -256,10 +256,10 @@ fn signature(_path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn port_entitlements(entry: &File, enabled: bool) -> Result<tempfile::NamedTempFile> {
+fn entitlements(entry: &File, coexist: bool) -> Result<tempfile::NamedTempFile> {
     use objc2::runtime::AnyObject;
     use objc2_foundation::{
-        NSArray, NSDictionary, NSMutableDictionary, NSString, NSURL, ns_string,
+        NSArray, NSDictionary, NSMutableDictionary, NSNumber, NSString, NSURL, ns_string,
     };
     use std::process::Command;
 
@@ -294,8 +294,13 @@ fn port_entitlements(entry: &File, enabled: bool) -> Result<tempfile::NamedTempF
         }
         original = Some(values);
     }
-    if enabled {
-        let values = original.ok_or("应用缺少原始权限")?;
+    let values = original.ok_or("应用缺少原始权限")?;
+    let values = NSMutableDictionary::dictionaryWithDictionary(&values);
+    values.insert(
+        ns_string!("com.apple.security.cs.disable-library-validation"),
+        &NSNumber::numberWithBool(true),
+    );
+    if coexist {
         let key = ns_string!("com.apple.security.temporary-exception.mach-lookup.local-name");
         let name = ns_string!("com.tencent.xinWeChat");
         let names = match values.objectForKey(key) {
@@ -303,17 +308,15 @@ fn port_entitlements(entry: &File, enabled: bool) -> Result<tempfile::NamedTempF
                 let list = list
                     .downcast_ref::<NSArray>()
                     .ok_or("应用的端口权限不是数组")?;
-                if list.containsObject(name) {
-                    return Ok(file);
-                }
-                list.arrayByAddingObject(name)
+                (!list.containsObject(name)).then(|| list.arrayByAddingObject(name))
             }
-            None => NSArray::<AnyObject>::from_slice(&[name]),
+            None => Some(NSArray::<AnyObject>::from_slice(&[name])),
         };
-        let values = NSMutableDictionary::dictionaryWithDictionary(&values);
-        values.insert(key, &names);
-        unsafe { values.writeToURL_error(&url) }.map_err(|e| e.to_string())?;
+        if let Some(names) = names {
+            values.insert(key, &names);
+        }
     }
+    unsafe { values.writeToURL_error(&url) }.map_err(|e| e.to_string())?;
     Ok(file)
 }
 
@@ -505,14 +508,11 @@ impl Store {
                     .map(|(target, _)| target.clone())
                     .collect();
                 let primary = &self.files[&self.target];
-                let id = crate::coexist::FEATURE.id;
                 let active = contents
                     .get(&self.target)
                     .map_or(&primary.enabled, |c| &c.enabled)
-                    .contains_key(id);
-                let entitlements = (active || primary.enabled.contains_key(id))
-                    .then(|| port_entitlements(&self.files[&signatures[0]], active))
-                    .transpose()?;
+                    .contains_key(crate::coexist::FEATURE.id);
+                let entitlements = entitlements(&self.files[&signatures[0]], active)?;
                 Some((signatures, targets, entitlements))
             }
         };
@@ -541,7 +541,7 @@ impl Store {
                 refresh.extend(signatures);
                 sign(
                     install::bundle(&self.target)?,
-                    entitlements.as_ref().map(|f| f.path()),
+                    Some(entitlements.path()),
                     progress,
                 )?;
             }
