@@ -21,6 +21,7 @@ dependencies = [
  "exarmo-aarch64",
  "iced-x86",
  "memchr",
+ "niceasm",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -250,6 +251,12 @@ dependencies = [
  "wasi",
  "windows-sys",
 ]
+
+[[package]]
+name = "niceasm"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6411ca88bea2a4e8e1065b38f42dbd8d01ef096f5caa4fbf8274d8f17cfb027e"
 
 [[package]]
 name = "objc2"
