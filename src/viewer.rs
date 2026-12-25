@@ -1,13 +1,12 @@
 use std::ops::Range;
 
-use exarmo_aarch64::{Cond, Mnemonic as Arm, Operand, Reg};
-use iced_x86::{Code, Instruction, Mnemonic, OpKind};
+use niceasm::{aarch64, x86};
 use object::Architecture;
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, arm64, functions},
+    image::{Image, References, Symbols, functions},
     progress::Progress,
 };
 
@@ -74,12 +73,12 @@ impl Analysis for Scan {
                 Err("无法唯一定位媒体预览层选择".into())
             };
         }
+        let body = image.data(function.start, (function.end - function.start) as usize)?;
         let (address, bytes) = match image.architecture() {
-            Architecture::X86_64 => x64(&image.instructions(function)?),
-            Architecture::Aarch64 => arm(&arm64::instructions(image, function)?),
+            Architecture::X86_64 => x64(body, function.start)?,
+            Architecture::Aarch64 => arm64(body, function.start)?,
             _ => return Err("无法分析该架构的图片查看器".into()),
-        }
-        .ok_or("无法唯一定位图片预览层的类型判断")?;
+        };
         let offset = image.offset(address)?;
         progress.activity("准备图片查看器").finish(format!(
             "RVA 0x{:08X}；{} → {}",
@@ -105,77 +104,88 @@ impl Analysis for Scan {
     }
 }
 
-// The layer accepts both images (0) and stickers (3); a declined item opens in the native viewer.
-fn x64(body: &[Instruction]) -> Option<(u64, Vec<u8>)> {
-    let mut matches = body.windows(4).filter_map(|part| {
-        let [other, accept, image, reject] = part else {
-            return None;
-        };
-        let kind = other.op0_register();
-        (other.code() == Code::Cmp_rm32_imm8
-            && other.op0_kind() == OpKind::Register
-            && other.immediate8() == 3
-            && accept.mnemonic() == Mnemonic::Je
-            && accept.near_branch_target() == reject.next_ip()
-            && image.code() == Code::Test_rm32_r32
-            && image.op0_register() == kind
-            && image.op1_register() == kind
-            && reject.code() == Code::Jne_rel8_64
-            && reject.near_branch_target() > reject.next_ip())
-        .then(|| {
-            (
-                reject.ip(),
-                vec![
-                    0xeb,
-                    reject.near_branch_target().wrapping_sub(reject.next_ip()) as u8,
-                ],
-            )
-        })
-    });
-    let result = matches.next()?;
-    matches.next().is_none().then_some(result)
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Result<T> {
+    match (matches.next(), matches.next()) {
+        (Some(result), None) => Ok(result),
+        _ => Err("无法唯一定位图片预览层的类型判断".into()),
+    }
 }
 
-fn arm(body: &[arm64::Op]) -> Option<(u64, Vec<u8>)> {
-    let word_register = |op: &arm64::Op| match op.register(0)? {
-        reg @ (Reg::W(_) | Reg::WSp(_)) if reg.num() < 31 => Some(reg.num()),
-        _ => None,
-    };
-    let mut matches = body.windows(3).filter_map(|part| {
-        let [other, image, reject] = part else {
+// The layer accepts both images (0) and stickers (3); a declined item opens in the native viewer.
+fn x64(bytes: &[u8], start: u64) -> Result<(u64, Vec<u8>)> {
+    use x86::{Bitness::Bits64, Code, Decoder, Instruction, Mnemonic, Operand, encode};
+
+    let body: Vec<_> = Decoder::new(Bits64, bytes, start).records().collect();
+    let matches = body.array_windows().filter_map(|part| {
+        let [Ok(other), Ok(accept), Ok(image), Ok(reject)] = part else {
             return None;
         };
-        let kind = word_register(other)?;
-        if other.mnemonic() != Arm::Cmp
-            || !matches!(
-                other.instruction.operands().get(1),
-                Some(Operand::Imm { value: 3, .. })
-            )
+        let (other, accept, image) = (
+            other.instruction(),
+            accept.instruction(),
+            image.instruction(),
+        );
+        let kind = other.register(0)?;
+        let next = reject.ip() + reject.bytes().len() as u64;
+        let target = reject.instruction().near_branch_target()?;
+        (other.code() == Code::CMP_RM32_IMMB
+            && other.operand(1) == Some(Operand::Immediate(3))
+            && accept.mnemonic() == Mnemonic::JZ
+            && accept.near_branch_target() == Some(next)
+            && image.code() == Code::TEST_RM32_GPR32
+            && image.operands().eq([Operand::Register(kind); 2])
+            && reject.instruction().code() == Code::JNZ_RELBRB
+            && target > next)
+            .then_some((reject.ip(), target))
+    });
+    let (address, target) = unique(matches)?;
+    let jump = Instruction::new(Code::JMP_RELBRB, &[Operand::Branch(target)])?;
+    Ok((address, encode(Bits64, &jump, address)?.bytes().to_vec()))
+}
+
+fn arm64(bytes: &[u8], start: u64) -> Result<(u64, Vec<u8>)> {
+    use aarch64::{Condition, Decoder, Mnemonic, Operand, RegisterClass, assemble};
+
+    let body = Decoder::new(bytes, start)
+        .records()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let matches = body.array_windows().filter_map(|[other, image, reject]| {
+        let other = other.instruction().preferred();
+        let Operand::Register(kind) = other.operand(0)? else {
+            return None;
+        };
+        if other.mnemonic() != Mnemonic::CMP
+            || other.operand(1) != Some(Operand::Immediate(3))
+            || kind.register.class() != RegisterClass::W
+            || kind.register.number() == 31
         {
             return None;
         }
-        let target = reject.branch().target.filter(|&t| t > reject.address + 4)?;
-        if image.mnemonic() == Arm::B
-            && image.condition() == Some(Cond::Eq)
-            && image.branch().target == Some(reject.address + 4)
-            && reject.mnemonic() == Arm::Cbnz
-            && word_register(reject) == Some(kind)
+        let next = reject.ip() + 4;
+        let target = reject.instruction().branch_target().filter(|&t| t > next)?;
+        let test = image.instruction();
+        let branch = reject.instruction();
+        if test.mnemonic() == Mnemonic::B
+            && test.condition() == Some(Condition::Eq)
+            && test.branch_target() == Some(next)
+            && branch.mnemonic() == Mnemonic::CBNZ
+            && branch.operand(0) == Some(kind.into())
         {
-            let jump = 0x1400_0000 | ((target - reject.address) / 4) as u32;
-            return Some((reject.address, jump.to_le_bytes().to_vec()));
+            return Some((reject.ip(), Some(target)));
         }
-        (image.mnemonic() == Arm::Ccmp
-            && word_register(image) == Some(kind)
-            && matches!(
-                image.instruction.operands().get(1),
-                Some(Operand::Imm { value: 0, .. })
-            )
-            && image.word & 15 == 4
-            && image.condition() == Some(Cond::Ne)
-            && reject.mnemonic() == Arm::B
-            && reject.condition() == Some(Cond::Ne))
-        .then(|| (image.address, 0xd503201fu32.to_le_bytes().to_vec()))
+        (test.mnemonic() == Mnemonic::CCMP
+            && test.operand(0) == Some(kind.into())
+            && test.operand(1) == Some(Operand::Immediate(0))
+            && test.operand(2) == Some(Operand::Immediate(4))
+            && test.condition() == Some(Condition::Ne)
+            && branch.mnemonic() == Mnemonic::B
+            && branch.condition() == Some(Condition::Ne))
+        .then_some((image.ip(), None))
     });
-    let result = matches.next()?;
-    matches.next().is_none().then_some(result)
+    let (address, target) = unique(matches)?;
+    let word = match target {
+        Some(target) => assemble(Mnemonic::B, &[Operand::Address(target)], address)?,
+        None => assemble(Mnemonic::NOP, &[], address)?,
+    };
+    Ok((address, word.to_le_bytes().to_vec()))
 }
