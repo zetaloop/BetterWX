@@ -16,7 +16,7 @@ warnings = "deny"
 [dependencies]
 aho-corasick = "1.1.5"
 crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "fast_fmt", "code_asm", "instr_info"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "block_encoder", "instr_info"] }
 memchr = "2.8.3"
 niceasm = { version = "0.2.0", default-features = false, features = ["x86", "aarch64", "alloc"] }
 object = { version = "0.40.0", default-features = false, features = ["read_core", "pe", "std", "macho"] }

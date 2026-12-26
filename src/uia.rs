@@ -8,7 +8,7 @@ use niceasm::x86::{Bitness::Bits64, Code, Decoder, Mnemonic, Register};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, assembly, x64},
+    image::{Image, References, Symbols, x64},
     progress::Progress,
 };
 
@@ -174,13 +174,12 @@ impl Analysis for Scan {
             step.finish(format!("RVA 0x{:08X}；ret", address - image.base()));
             0xd65f03c0u32.to_le_bytes().to_vec()
         } else {
-            let instruction =
-                Decoder::new(Bits64, image.data(address, 16)?, address).decode_record()?;
+            let instruction = Decoder::new(Bits64, image.data(address, 16)?, address).decode()?;
             step.finish(format!(
                 "RVA 0x{:08X}；{:02X} → C3；{} → ret",
                 address - image.base(),
                 image.data(address, 1)?[0],
-                assembly(instruction.bytes(), address)
+                instruction
             ));
             vec![0xc3]
         };

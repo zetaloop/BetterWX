@@ -17,6 +17,33 @@ pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'
     Ok(Decoder::new(Bits64, bytes, function.start))
 }
 
+pub(super) fn assembly(bytes: &[u8], base: u64, range: Range<u64>) -> (u64, String) {
+    let mut decoder = Decoder::new(Bits64, bytes, base);
+    let mut first = range.start;
+    let mut lines = Vec::new();
+    while decoder.position() < bytes.len() && decoder.ip() < range.end {
+        let offset = decoder.position();
+        let instruction = decoder.decode();
+        if decoder.ip() <= range.start {
+            continue;
+        }
+        first = first.min(base + offset as u64);
+        lines.push(match instruction {
+            Ok(inst) => inst.to_string(),
+            Err(_) => format!("{:02X?}", &bytes[offset..decoder.position()]),
+        });
+    }
+    let text = lines
+        .chunk_by(|left, right| left == right)
+        .map(|run| match run {
+            [line] => line.clone(),
+            _ => format!("{} × {}", run[0], run.len()),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    (first, text)
+}
+
 pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
     let mut decoder = Decoder::new(Bits64, bytes, function.start);

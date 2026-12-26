@@ -9,7 +9,7 @@ use std::{
 };
 
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FastFormatter, Instruction,
+    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Instruction,
     InstructionBlock, Mnemonic, OpKind, Register,
 };
 use object::endian::LittleEndian as LE;
@@ -165,10 +165,6 @@ impl ExceptionSite {
     }
 }
 
-pub fn assembly(bytes: &[u8], address: u64) -> String {
-    format(Decoder::with_ip(64, bytes, address, DecoderOptions::NONE))
-}
-
 pub fn calls(body: &[Instruction]) -> impl DoubleEndedIterator<Item = (usize, u64)> + '_ {
     body.iter().enumerate().filter_map(|(index, instruction)| {
         (instruction.code() == Code::Call_rel32_64)
@@ -187,28 +183,6 @@ pub fn argument(body: &[Instruction], index: usize, register: Register) -> Resul
         })
         .copied()
         .ok_or_else(|| format!("找不到参数寄存器 {register:?}").into())
-}
-
-fn format(instructions: impl IntoIterator<Item = Instruction>) -> String {
-    let mut formatter = FastFormatter::new();
-    instructions
-        .into_iter()
-        .map(|instruction| {
-            let mut text = String::new();
-            formatter.format(&instruction, &mut text);
-            text
-        })
-        .collect::<Vec<_>>()
-        .chunk_by(|left, right| left == right)
-        .map(|run| {
-            if run.len() == 1 {
-                run[0].clone()
-            } else {
-                format!("{} × {}", run[0], run.len())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 pub struct References {
@@ -686,7 +660,7 @@ impl<'a> Image<'a> {
     pub fn assembly(&self, bytes: &[u8], address: u64) -> String {
         match self.architecture() {
             Architecture::Aarch64 => arm64::assembly(bytes, address),
-            _ => assembly(bytes, address),
+            _ => x64::assembly(bytes, address, address..address + bytes.len() as u64).1,
         }
     }
 
@@ -964,16 +938,13 @@ impl<'a> Image<'a> {
                     ));
                     continue;
                 }
-                let mut instructions =
-                    Decoder::with_ip(64, &bytes, function.start, DecoderOptions::NONE)
-                        .into_iter()
-                        .take_while(|instruction| instruction.ip() < address + range.len() as u64)
-                        .filter(|instruction| instruction.next_ip() > address)
-                        .peekable();
-                if let Some(instruction) = instructions.peek() {
-                    start = start.map(|address| address.min(instruction.ip()));
-                }
-                values.push(format(instructions));
+                let (first, text) = x64::assembly(
+                    &bytes,
+                    function.start,
+                    address..address + range.len() as u64,
+                );
+                start = start.map(|address| address.min(first));
+                values.push(text);
             } else {
                 values.push(format!(
                     "{:02X?}",

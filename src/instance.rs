@@ -5,7 +5,7 @@ use niceasm::x86::{Bitness::Bits64, Mnemonic, Register, assemble};
 use crate::{
     Result,
     feature::{Analysis, Edit, Mode, Target},
-    image::{Image, References, Symbols, assembly, functions, locate, x64},
+    image::{Image, References, Symbols, functions, locate, x64},
     progress::Progress,
     xlog,
 };
@@ -84,8 +84,8 @@ impl Analysis for Scan {
         step.finish(format!(
             "RVA 0x{:08X}；{} → {}",
             copy.ip() - image.base(),
-            assembly(copy.bytes(), copy.ip()),
-            assembly(&bytes, copy.ip()),
+            copy.instruction(),
+            image.assembly(&bytes, copy.ip()),
         ));
         Ok(vec![Edit {
             range: offset..offset + bytes.len(),
