@@ -53,14 +53,18 @@ fn callbacks(
             }
         }
     } else {
-        use iced_x86::{Mnemonic, OpKind, Register};
-        let body = image.instructions(function)?;
+        use crate::image::x64::{Op, instructions};
+        use niceasm::x86::{Mnemonic, Register};
+        let body = instructions(image, function)?;
         for (i, op) in body.iter().enumerate() {
-            if op.mnemonic() == Mnemonic::Mov
-                && op.op0_kind() == OpKind::Memory
-                && op.op1_kind() == OpKind::Register
-                && matches!(op.memory_base(), Register::RSP | Register::RBP)
-                && let Some(address) = blocks::x64_pointer(image, &body[..i], op.op1_register())
+            let inst = op.instruction();
+            if inst.mnemonic() == Mnemonic::MOV
+                && inst.memory_operand_index() == Some(0)
+                && op
+                    .memory()
+                    .is_some_and(|m| matches!(m.base, Register::RSP | Register::RBP))
+                && let Some(src) = inst.register(1)
+                && let Some(address) = blocks::x64_pointer(image, &body[..i], src)
             {
                 stored.insert(address);
             }
@@ -266,12 +270,13 @@ pub(super) fn prepare(
         .to_le_bytes()
         .to_vec()
     } else {
-        let mut code = iced_x86::code_asm::CodeAssembler::new(64)?;
+        use niceasm::x86;
+        let mut code = x86::Block::new(x86::Bitness::Bits64);
         for _ in 5..call.end - call.start {
-            code.nop()?;
+            x86!(code; nop;);
         }
-        code.call(target)?;
-        code.assemble(call.start)?
+        code.call(target);
+        code.encode(call.start)?.0
     };
     if bytes.len() as u64 != call.end - call.start {
         return Err("通知字典调用长度不匹配".into());

@@ -1,6 +1,6 @@
 use super::*;
 use crate::image::arm64::Op;
-use crate::image::{ExceptionSite, arm64};
+use crate::image::{ExceptionSite, arm64, x64};
 
 const MAKE: &str = "requestWithIdentifier:content:trigger:";
 const CENTER: &str = "currentNotificationCenter";
@@ -36,11 +36,9 @@ pub(super) fn prepare(
                 .filter_map(|i| objc::arm_selector(image, &b, i, origin.send))
                 .collect::<Vec<_>>()
         } else {
-            image
-                .instructions(&f)?
-                .iter()
-                .filter(|i| i.is_ip_rel_memory_operand())
-                .map(|i| i.ip_rel_memory_address())
+            x64::decoder(image, &f)?
+                .flatten()
+                .filter_map(|inst| inst.ip_relative_memory_address())
                 .collect()
         };
         if ids[..3]
@@ -79,134 +77,126 @@ fn x64_queue(
     ids: &[Vec<u64>],
     lookup: u64,
 ) -> Result<Vec<u8>> {
-    use iced_x86::{Code, Instruction, Mnemonic, Register, code_asm::*};
-    let b = image.instructions(f)?;
+    use niceasm::{
+        x86,
+        x86::{Bitness::Bits64, Block, Mnemonic, Record, Register as R},
+    };
+    use x64::Op;
+    let b = x64::instructions(image, f)?;
     let bad = "系统通知提交的对象来源不匹配";
     let at = |s: usize| {
         unique(
             b.iter().enumerate().filter_map(|(i, v)| {
-                (v.is_ip_rel_memory_operand() && ids[s].contains(&v.ip_rel_memory_address()))
+                ids[s]
+                    .contains(&v.instruction().ip_relative_memory_address()?)
                     .then_some(i)
             }),
             "提交方法",
         )
     };
     let [make, center, submit] = [at(0)?, at(1)?, at(2)?];
-    let class = |range: &[Instruction], r| -> Result<u64> {
-        Ok(range
+    let class = |range: &[Record], r| {
+        range
             .iter()
             .rev()
-            .find(|q| {
-                q.mnemonic() == Mnemonic::Mov
-                    && q.op0_register() == r
-                    && q.is_ip_rel_memory_operand()
+            .find_map(|op| {
+                let inst = op.instruction();
+                (inst.mnemonic() == Mnemonic::MOV && inst.register(0) == Some(r))
+                    .then_some(inst.ip_relative_memory_address()?)
             })
-            .ok_or(bad)?
-            .ip_rel_memory_address())
+            .ok_or(bad)
     };
-    let request = class(&b[..make], Register::RAX)?;
-    let un = class(&b[make..center], Register::RDI)?;
-    let captures = &b[..make];
-    let captured = |r| -> Result<i64> {
-        Ok(captures
+    let request = class(&b[..make], R::RAX)?;
+    let un = class(&b[make..center], R::RDI)?;
+    let captured = |r| {
+        b[..make]
             .iter()
-            .find(|q| {
-                q.mnemonic() == Mnemonic::Mov
-                    && q.op0_register() == r
-                    && q.memory_base() == Register::RDI
+            .find_map(|op| {
+                let inst = op.instruction();
+                let mem = op.memory()?;
+                (inst.mnemonic() == Mnemonic::MOV
+                    && inst.register(0) == Some(r)
+                    && mem.base == R::RDI)
+                    .then_some(mem.displacement)
             })
-            .ok_or(bad)?
-            .memory_displacement64() as i64)
+            .ok_or(bad)
     };
-    let (id, content) = (captured(Register::RDX)?, captured(Register::RCX)?);
+    let (id, content) = (captured(R::RDX)?, captured(R::RCX)?);
     let n = image.prologue(f)?;
     let head = image.data(f.start, n)?;
-    if ![Register::RBX, Register::R14, Register::R15]
-        .into_iter()
-        .all(|r| {
-            b.iter()
-                .take_while(|v| v.ip() < f.start + n as u64)
-                .any(|v| v.mnemonic() == Mnemonic::Push && v.op0_register() == r)
-        })
-    {
+    if ![R::RBX, R::R14, R::R15].into_iter().all(|r| {
+        b.iter()
+            .take_while(|op| op.ip() < f.start + n as u64)
+            .any(|op| {
+                op.instruction().mnemonic() == Mnemonic::PUSH
+                    && op.instruction().register(0) == Some(r)
+            })
+    }) {
         return Err(bad.into());
     }
-    let ep = b[submit..]
-        .iter()
-        .position(|v| v.mnemonic() == Mnemonic::Add && v.op0_register() == Register::RSP)
-        .map(|i| i + submit)
-        .ok_or(bad)?;
-    let last = b[ep..]
-        .iter()
-        .position(|v| v.mnemonic() != Mnemonic::Pop && v.mnemonic() != Mnemonic::Add)
-        .map(|i| i + ep)
-        .ok_or(bad)?;
-    if b[last].mnemonic() != Mnemonic::Jmp {
+    let ep = submit
+        + b[submit..]
+            .iter()
+            .position(|op| {
+                op.instruction().mnemonic() == Mnemonic::ADD
+                    && op.instruction().register(0) == Some(R::RSP)
+            })
+            .ok_or(bad)?;
+    let last = ep
+        + b[ep..]
+            .iter()
+            .position(|op| !matches!(op.instruction().mnemonic(), Mnemonic::POP | Mnemonic::ADD))
+            .ok_or(bad)?;
+    if b[last].instruction().mnemonic() != Mnemonic::JMP {
         return Err(bad.into());
     }
-    let mut c = CodeAssembler::new(64)?;
-    let mut tag = c.create_label();
-    let mut send = c.create_label();
-    let mut done = c.create_label();
-    let rip = super::super::relative;
-    let load = |c: &mut CodeAssembler, r, p| -> Result<()> {
-        c.add_instruction(Instruction::with2(Code::Mov_r64_rm64, r, rip(p))?)?;
-        Ok(())
-    };
-    let msg = |c: &mut CodeAssembler, id: usize| -> Result<()> {
-        load(c, Register::RSI, ids[id][0])?;
-        c.call(r15)?;
-        Ok(())
-    };
-    c.mov(rbx, rdi)?;
-    load(&mut c, Register::R15, o.send)?;
-    c.mov(rdi, qword_ptr(rbx + content))?;
-    msg(&mut c, 3)?;
-    c.test(rax, rax)?;
-    c.jz(tag)?;
-    c.mov(rdi, rax)?;
-    c.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::RSI,
-        rip(o.metadata),
-    )?)?;
-    c.call(lookup)?;
-    c.set_label(&mut tag)?;
-    c.xchg(r14, rax)?;
-    c.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::RSI,
-        rip(o.keys[0]),
-    )?)?;
-    c.mov(rdi, qword_ptr(rsi + 8))?;
-    c.call(o.get)?;
-    c.cmp(rax, r14)?;
-    c.je(send)?;
-    c.mov(rdi, rax)?;
-    c.mov(rdx, r14)?;
-    msg(&mut c, 4)?;
-    c.test(al, al)?;
-    c.je(done)?;
-    c.set_label(&mut send)?;
-    load(&mut c, Register::RDI, request)?;
-    c.mov(rdx, qword_ptr(rbx + id))?;
-    c.mov(rcx, qword_ptr(rbx + content))?;
-    c.xor(r8d, r8d)?;
-    msg(&mut c, 0)?;
-    c.xchg(rbx, rax)?;
-    load(&mut c, Register::RDI, un)?;
-    msg(&mut c, 1)?;
-    c.mov(rdi, rax)?;
-    c.mov(rdx, rbx)?;
-    c.xor(ecx, ecx)?;
-    msg(&mut c, 2)?;
-    c.set_label(&mut done)?;
+    let mut c = Block::new(Bits64);
+    x86!(c;
+        mov rbx, rdi;
+        mov r15, [rip + @{o.send}];
+        mov rdi, [rbx + {content}];
+        mov rsi, [rip + @{ids[3][0]}];
+        call r15;
+        test rax, rax;
+        jz @tag;
+        mov rdi, rax;
+        lea rsi, [rip + @{o.metadata}];
+        call @{lookup};
+        @tag: xchg r14, rax;
+        lea rsi, [rip + @{o.keys[0]}];
+        mov rdi, [rsi + 8];
+        call @{o.get};
+        cmp rax, r14;
+        jz @send;
+        mov rdi, rax;
+        mov rdx, r14;
+        mov rsi, [rip + @{ids[4][0]}];
+        call r15;
+        test al, al;
+        jz @done;
+        @send: mov rdi, [rip + @{request}];
+        mov rdx, [rbx + {id}];
+        mov rcx, [rbx + {content}];
+        xor r8d, r8d;
+        mov rsi, [rip + @{ids[0][0]}];
+        call r15;
+        xchg rbx, rax;
+        mov rdi, [rip + @{un}];
+        mov rsi, [rip + @{ids[1][0]}];
+        call r15;
+        mov rdi, rax;
+        mov rdx, rbx;
+        xor ecx, ecx;
+        mov rsi, [rip + @{ids[2][0]}];
+        call r15;
+        @done:;
+    );
     for op in &b[ep..last] {
-        c.add_instruction(*op)?;
+        c.push(op);
     }
-    c.ret()?;
+    x86!(c; ret;);
     let mut code = head.to_vec();
-    code.extend(c.assemble(f.start + n as u64)?);
+    c.encode_into(f.start + n as u64, &mut code)?;
     Ok(code)
 }
 

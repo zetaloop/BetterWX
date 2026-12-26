@@ -1,9 +1,10 @@
 use crate::image::arm64::Op;
 use crate::{
     Result,
-    image::{Image, arm64},
+    image::{Image, arm64, x64},
 };
 use niceasm::aarch64::{Mnemonic, Record, RegisterClass};
+use niceasm::x86;
 use std::{collections::BTreeMap, ops::Range};
 
 pub(super) struct Descriptor {
@@ -37,47 +38,41 @@ pub(super) fn arm_address(image: &Image<'_>, body: &[Record], register: u8) -> O
 
 pub(super) fn x64_pointer(
     image: &Image<'_>,
-    body: &[iced_x86::Instruction],
-    reg: iced_x86::Register,
+    body: &[x86::Record],
+    reg: x86::Register,
 ) -> Option<u64> {
-    use iced_x86::{
-        Mnemonic, OpAccess, OpKind,
-        Register::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI},
-    };
-    let mut usage = iced_x86::InstructionInfoFactory::new();
-    for (i, q) in body.iter().enumerate().rev() {
-        if q.mnemonic() == Mnemonic::Call
-            && matches!(reg, RAX | RDI | RSI | RDX | RCX | R8 | R9 | R10 | R11)
+    use x64::Op;
+    use x86::{Mnemonic, Register as R};
+    for (i, op) in body.iter().enumerate().rev() {
+        let inst = op.instruction();
+        if inst.flow().is_call()
+            && matches!(
+                reg,
+                R::RAX | R::RDI | R::RSI | R::RDX | R::RCX | R::R8 | R::R9 | R::R10 | R::R11
+            )
         {
             return None;
         }
-        if !usage.info(q).used_registers().iter().any(|r| {
-            r.register().full_register() == reg
-                && matches!(
-                    r.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-        }) {
+        if !op.writes(reg) {
             continue;
         }
-        if q.op0_register() != reg {
+        if inst.register(0) != Some(reg) {
             return None;
         }
-        return match q.mnemonic() {
-            Mnemonic::Lea if q.is_ip_rel_memory_operand() => Some(q.ip_rel_memory_address()),
-            Mnemonic::Mov if q.op1_kind() == OpKind::Register => {
-                x64_pointer(image, &body[..i], q.op1_register())
+        return match inst.mnemonic() {
+            Mnemonic::LEA if let Some(addr) = inst.ip_relative_memory_address() => Some(addr),
+            Mnemonic::MOV if let Some(src) = inst.register(1) => {
+                x64_pointer(image, &body[..i], src)
             }
-            Mnemonic::Mov if q.is_ip_rel_memory_operand() => image
+            Mnemonic::MOV => image
                 .pointers()
                 .ok()?
-                .get(&q.ip_rel_memory_address())
+                .get(&inst.ip_relative_memory_address()?)
                 .copied(),
-            Mnemonic::Lea => x64_pointer(image, &body[..i], q.memory_base())?
-                .checked_add_signed(q.memory_displacement64() as i64),
+            Mnemonic::LEA => {
+                let mem = op.memory()?;
+                x64_pointer(image, &body[..i], mem.base)?.checked_add_signed(mem.displacement)
+            }
             _ => None,
         };
     }
@@ -187,24 +182,24 @@ pub(super) fn find(image: &Image<'_>, function: &Range<u64>, size: u64) -> Resul
             }
         }
     } else {
-        use iced_x86::{Mnemonic, OpKind};
-        let body = image.instructions(function)?;
+        use x86::{Mnemonic, Operand};
+        let body = x64::instructions(image, function)?;
         let mut stores = BTreeMap::new();
-        for (i, q) in body.iter().enumerate() {
-            if q.mnemonic() != Mnemonic::Mov || q.op0_kind() != OpKind::Memory {
+        for (i, op) in body.iter().enumerate() {
+            let inst = op.instruction();
+            if inst.mnemonic() != Mnemonic::MOV {
                 continue;
             }
-            let address = if q.is_ip_rel_memory_operand() {
-                Some(q.ip_rel_memory_address())
-            } else {
-                x64_pointer(image, &body[..i], q.memory_base())
-                    .and_then(|v| v.checked_add_signed(q.memory_displacement64() as i64))
+            let Some(Operand::Memory(mem)) = inst.operand(0) else {
+                continue;
             };
+            let address = inst.ip_relative_memory_address().or_else(|| {
+                x64_pointer(image, &body[..i], mem.base)?.checked_add_signed(mem.displacement)
+            });
             let Some(address) = address else { continue };
-            let value = match q.op1_kind() {
-                OpKind::Immediate32to64 => Some(q.immediate32to64() as u64),
-                OpKind::Immediate64 => Some(q.immediate64()),
-                OpKind::Register => x64_pointer(image, &body[..i], q.op1_register()),
+            let value = match inst.operand(1) {
+                Some(Operand::Immediate(n)) if mem.size == 8 => Some(n),
+                Some(Operand::Register(src)) => x64_pointer(image, &body[..i], src),
                 _ => None,
             };
             if let Some(value) = value {
