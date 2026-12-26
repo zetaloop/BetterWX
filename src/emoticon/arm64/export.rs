@@ -1,10 +1,10 @@
 use super::*;
 use crate::image::{
     ExceptionSite,
-    arm64::{Assembler, Op, argument, instructions, patch, pointer, value},
+    arm64::{self, Op, argument, instructions, patch, pointer, value},
 };
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{FlowKind, Mnemonic};
+use niceasm::aarch64;
+use niceasm::aarch64::{Block, FlowKind, Mnemonic, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Api {
@@ -201,7 +201,6 @@ pub(super) fn api(
     })
 }
 
-#[allow(clippy::useless_conversion)]
 pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit>> {
     let b = instructions(image, range)?;
     let calls = image.calls(range)?;
@@ -219,7 +218,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
         b[..index(*path)]
             .iter()
             .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
-            .filter_map(|op| op.reg(0))
+            .filter_map(|op| op.register(0))
             .collect(),
         "复制任务保存对象",
     )?;
@@ -282,28 +281,30 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
         "复制结果原生析构",
     )?;
     let cleanup = b[begin].ip();
-    let test = cleanup + 12;
-    let mut c = Assembler::new(cleanup as usize);
-    dynasm!(c; .arch aarch64
-        ; add x0, sp, owner as u32
-        ; bl extern drop as usize
-        ; b extern end as usize
-        ; ldp w8, w9, [X(base), offset]
-        ; cmp w8, 47
-        ; b.eq extern success as usize
-        ; cmp w8, 49
-        ; ccmp w9, 8, 0, eq
-        ; b.eq extern success as usize
-        ; b extern failure as usize
+    let mut c = Block::new();
+    let test = c.label();
+    aarch64!(c;
+        add x0, sp, #{owner};
+        bl @{drop};
+        b @{end};
+        @{test}: ldp w8, w9, [{base}, #{offset}];
+        cmp w8, #47;
+        b.eq @{success};
+        cmp w8, #49;
+        ccmp w9, #8, #0, eq;
+        b.eq @{success};
+        b @{failure};
     );
-    let mut pred = Assembler::new(gate.ip() as usize);
-    dynasm!(pred; .arch aarch64; tbz w0, 0, extern test as usize);
+    let (bytes, layout) = c.encode(cleanup)?;
+    let test = layout.label_ip(test).ok_or("缺少复制类型判断")?;
+    let mut pred = Block::new();
+    aarch64!(pred; tbz w0, #0, @{test};);
     if b[result_end].instruction().flow().kind != FlowKind::DirectJump {
         return Err("缺少成功任务延续点".into());
     }
     Ok(vec![
         patch(image, gate.ip()..success, pred)?,
-        patch(image, cleanup..failure, c)?,
+        arm64::padded(image, cleanup..failure, bytes)?,
     ])
 }
 
@@ -349,26 +350,26 @@ pub(super) fn filename(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
     {
         return Err("附件消息分类不同".into());
     }
-    let mut c = Assembler::new(low as usize);
-    dynasm!(c; .arch aarch64
-        ; cmp w8, 49
-        ; b.eq extern high as usize
-        ; cmp w8, 47
-        ; b.eq extern pic as usize
-        ; cmp w8, 3
-        ; b.eq extern pic as usize
-        ; cmp w8, 43
-        ; b.ne extern other as usize
+    let mut c = Block::new();
+    aarch64!(c;
+        cmp w8, #49;
+        b.eq @{high};
+        cmp w8, #47;
+        b.eq @{pic};
+        cmp w8, #3;
+        b.eq @{pic};
+        cmp w8, #43;
+        b.ne @{other};
     );
-    let mut sub = Assembler::new(high as usize);
-    dynasm!(sub; .arch aarch64
-        ; lsr x8, x8, 32
-        ; cmp w8, 8
-        ; b.eq extern pic as usize
-        ; cmp w8, 6
-        ; b.eq extern file as usize
-        ; cmp w8, 130
-        ; b.ne extern other as usize
+    let mut sub = Block::new();
+    aarch64!(sub;
+        lsr x8, x8, #32;
+        cmp w8, #8;
+        b.eq @{pic};
+        cmp w8, #6;
+        b.eq @{file};
+        cmp w8, #130;
+        b.ne @{other};
     );
     Ok(vec![
         patch(image, low..low + 32, c)?,
@@ -376,7 +377,6 @@ pub(super) fn filename(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
     ])
 }
 
-#[allow(clippy::useless_conversion)]
 pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<Vec<Edit>> {
     let b = instructions(image, f)?;
     let first = b
@@ -391,14 +391,17 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
         b[..first]
             .iter()
             .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
-            .filter_map(|op| op.reg(0))
+            .filter_map(|op| op.register(0))
             .collect(),
         "剪贴板聊天项",
     )?;
-    let mark = b
+    let (mark, flag) = b
         .iter()
-        .position(|op| {
-            matches!(op.mnemonic(), Mnemonic::STRB | Mnemonic::STURB) && op.reg(0) == Some(flag)
+        .enumerate()
+        .find_map(|(i, op)| {
+            let source = op.register(0)?;
+            (matches!(op.mnemonic(), Mnemonic::STRB | Mnemonic::STURB) && source.number() == flag)
+                .then_some((i, source))
         })
         .ok_or("缺少图片标记存储")?;
     let i = unique(
@@ -437,18 +440,17 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
     }
     // The destination owns the same reference; the temporary was immediately destroyed.
     let from = b[i].ip();
-    let mut c = Assembler::new(from as usize);
-    dynasm!(c; .arch aarch64
-        ; ldr w8, [X(this), kind as u32]
-        ; cmp w8, 22
-        ; cset w8, eq
-        ; orr W(flag), W(flag), w8
-        ; b extern end as usize
+    let mut c = Block::new();
+    aarch64!(c;
+        ldr w8, [{this}, #{kind}];
+        cmp w8, #22;
+        cset w8, eq;
+        orr {flag}, {flag}, w8;
+        b @{end};
     );
     Ok(vec![patch(image, from..from + 20, c)?])
 }
 
-#[allow(clippy::useless_conversion)]
 pub(super) fn worker(
     image: &Image<'_>,
     f: &Range<u64>,
@@ -487,13 +489,13 @@ pub(super) fn worker(
         "复制源文件",
     )?;
     let buf = pointer(&b, native, 5)?;
-    let wrap = |i: usize, r| -> Result<(u8, u32)> {
+    let wrap = |i: usize, r| -> Result<(Register, u32)> {
         let arg = b[argument(&b, i, r)?];
         let slot = arg
             .adjustment()
             .filter(|_| arg.mnemonic() == Mnemonic::ADD)
             .ok_or("缺少复制对象字段")?;
-        Ok((slot.base, u32::try_from(slot.offset)?))
+        Ok((slot.base()?, u32::try_from(slot.offset)?))
     };
     let (capture, source) = wrap(native, 0)?;
     let (_, message) = wrap(name, 0)?;
@@ -506,7 +508,16 @@ pub(super) fn worker(
         })
         .ok_or("复制结果未交接")?;
     let owner = b[hold - 1].memory().ok_or("缺少结果所有权暂存")?;
-    let pair = (b[hold - 1].mnemonic() == Mnemonic::STP).then(|| b[hold - 1].word());
+    let pair = if b[hold - 1].mnemonic() == Mnemonic::STP {
+        let mut ops = b[hold - 1].instruction().operands();
+        Some([
+            ops.next().ok_or("缺少复制结果")?,
+            ops.next().ok_or("缺少结果所有权")?,
+            ops.next().ok_or("缺少结果暂存位置")?,
+        ])
+    } else {
+        None
+    };
     let pre = argument(&b, check, 0)?;
     let ok = b[native + 1..]
         .iter()
@@ -529,251 +540,230 @@ pub(super) fn worker(
         + 4;
     let no_name = existing(suffix_pc)?;
     let ordinary = existing(b[name + 1].ip())?;
-    let mut c = Assembler::new(f.start as usize);
+    let mut c = Block::new();
+    let [
+        sticker,
+        naming,
+        input,
+        decrypt,
+        table,
+        release,
+        invalid,
+        empty,
+        copy,
+        temp,
+        cleanup,
+        done,
+    ] = std::array::from_fn(|_| c.label());
+    let [
+        prepare,
+        extension_call,
+        read,
+        format,
+        write,
+        written,
+        unwind,
+    ] = std::array::from_fn(|_| c.label());
     for op in &b[..pre] {
-        c.push_u32(op.word());
+        c.push(op);
     }
-    dynasm!(c; .arch aarch64
-        ; mov x19, x0
-        ; movn w20, 0
+    aarch64!(c; mov x19, x0; movn w20, #0;);
+    buf.address(&mut c, Register::X8)?;
+    aarch64!(c;
+        stp xzr, xzr, [x8];
+        ldp w8, w9, [x19, #{message + 8}];
+        cmp w8, #47;
+        b.eq @{sticker};
+        cmp w8, #49;
+        ccmp w9, #8, #0, eq;
+        b.eq @{sticker};
+        add x0, x19, #{message};
+        @{prepare}: bl @{calls[0].1};
+        cbz w0, @{naming};
     );
-    buf.address(&mut c, 8);
-    dynasm!(c; .arch aarch64
-        ; stp xzr, xzr, [x8]
-        ; ldp w8, w9, [x19, (message+8)as i32]
-        ; cmp w8, 47
-        ; b.eq >sticker
-        ; cmp w8, 49
-        ; ccmp w9, 8, 0, eq
-        ; b.eq >sticker
-        ; add x0, x19, message
-        ; bl extern calls[0].1 as usize
-        ; cbz w0, >name
+    dest.address(&mut c, Register::X8)?;
+    aarch64!(c;
+        add x0, x19, #{source};
+        bl @{utf};
+        b @{input};
     );
-    dest.address(&mut c, 8);
-    dynasm!(c; .arch aarch64
-        ; add x0, x19, source
-        ; bl extern utf as usize
-        ; b >input
+    aarch64!(c; @{sticker}: mov w20, #0;);
+    dest.address(&mut c, Register::X8)?;
+    aarch64!(c;
+        add x0, x19, #{message};
+        bl @{api.md5};
     );
-    dynasm!(c; .arch aarch64
-        ; sticker:
-        ; mov w20, 0
+    aarch64!(c; @{input}: tbz w20, #31, @{decrypt};);
+    key.address(&mut c, Register::X1)?;
+    aarch64!(c;
+        adr x9, @{table};
+        ldr x8, [x9, #8];
+        str x8, [x1];
+        mov w8, #4;
+        strb w8, [x1, #23];
     );
-    dest.address(&mut c, 8);
-    dynasm!(c; .arch aarch64
-        ; add x0, x19, message
-        ; bl extern api.md5 as usize
+    suffix.address(&mut c, Register::X8)?;
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        @{extension_call}: bl @{extension};
+        b @{release};
     );
-    dynasm!(c; .arch aarch64
-        ; input:
-        ; tbz w20, 31, >decrypt
+    c.place(decrypt);
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        ldrsb x8, [x0, #23];
+        tbz x8, #63, @size;
+        ldr x8, [x0, #8];
+        @size: cbz x8, @{release};
     );
-    key.address(&mut c, 1);
-    dynasm!(c; .arch aarch64
-        ; adr x9, >table
-        ; ldr x8, [x9, 8]
-        ; str x8, [x1]
-        ; mov w8, 4
-        ; strb w8, [x1, 23]
+    key.address(&mut c, Register::X8)?;
+    aarch64!(c; bl @{api.key};);
+    let keyed = c.here();
+    buf.address(&mut c, Register::X8)?;
+    dest.address(&mut c, Register::X0)?;
+    key.address(&mut c, Register::X1)?;
+    aarch64!(c;
+        mov x2, #0;
+        @{read}: bl @{api.read};
     );
-    suffix.address(&mut c, 8);
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern extension as usize
-        ; b >release
+    let loaded = c.here();
+    key.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop}; @{release}:;);
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop}; tbnz w20, #31, @{naming};);
+    buf.load(&mut c, Register::X21)?;
+    aarch64!(c;
+        cbz x21, @{invalid};
+        ldrsb x22, [x21, #23];
+        mov x0, x21;
+        tbz x22, #63, @length;
+        ldp x0, x22, [x21];
+        @length: cmp x22, #12;
+        b.lo @{invalid};
+        @{format}: bl @{api.format};
+        sub w8, w0, #1;
+        cmp w8, #7;
+        b.ls @known;
+        ldrsb x8, [x21, #23];
+        ldr x9, [x21];
+        cmp x8, #0;
+        csel x9, x9, x21, mi;
+        ldr w8, [x9];
+        mov w10, #0x4947;
+        movk w10, #0x3846, lsl #16;
+        cmp w8, w10;
+        b.ne @{invalid};
+        ldrh w8, [x9, #4];
+        mov w10, #0x6137;
+        cmp w8, w10;
+        add w10, w10, #2;
+        ccmp w8, w10, #4, ne;
+        b.ne @{invalid};
+        mov w0, #0;
+        @known: cmp w0, #7;
+        cset w20, eq;
+        adr x9, @{table};
+        ldr x9, [x9, w0, uxtw #3];
     );
-    dynasm!(c; .arch aarch64; decrypt:);
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; ldrsb x8, [x0, 23]
-        ; tbz x8, 63, >size
-        ; ldr x8, [x0, 8]
-        ; size:
-        ; cbz x8, >release
+    suffix.address(&mut c, Register::X8)?;
+    aarch64!(c;
+        str x9, [x8];
+        lsr x9, x9, #56;
+        strb w9, [x8, #23];
+        b @{naming};
+        @{invalid}:;
     );
-    key.address(&mut c, 8);
-    dynasm!(c; .arch aarch64; bl extern api.key as usize);
-    buf.address(&mut c, 8);
-    dest.address(&mut c, 0);
-    key.address(&mut c, 1);
-    dynasm!(c; .arch aarch64
-        ; mov x2, 0
-        ; bl extern api.read as usize
+    buf.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        bl @{api.shared_drop};
+        b @{empty};
+        @{naming}:;
     );
-    key.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.string_drop as usize
-        ; release:
+    dest.address(&mut c, Register::X8)?;
+    aarch64!(c; add x0, x19, #{message};);
+    suffix.address(&mut c, Register::X1)?;
+    aarch64!(c;
+        bl @{filename};
     );
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.string_drop as usize
-        ; tbnz w20, 31, >name
+    let named_end = c.here();
+    aarch64!(c; tbnz w20, #31, @{copy};);
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        mov x1, x21;
+        mov w2, #1;
+        @{write}: bl @{api.write};
+        cmp x22, w0, sxtw #0;
+        cset w22, eq;
+        b.ne @{done};
+        cbz w20, @{done};
     );
-    buf.load(&mut c, 21);
-    dynasm!(c; .arch aarch64
-        ; cbz x21, >invalid
-        ; ldrsb x22, [x21, 23]
-        ; mov x0, x21
-        ; tbz x22, 63, >length
-        ; ldp x0, x22, [x21]
-        ; length:
-        ; cmp x22, 12
-        ; b.lo >invalid
-        ; bl extern api.format as usize
-        ; sub w8, w0, 1
-        ; cmp w8, 7
-        ; b.ls >known
-        ; ldrsb x8, [x21, 23]
-        ; ldr x9, [x21]
-        ; cmp x8, 0
-        ; csel x9, x9, x21, mi
-        ; ldr w8, [x9]
-        ; mov w10, 0x4947
-        ; movk w10, 0x3846, LSL 16
-        ; cmp w8, w10
-        ; b.ne >invalid
-        ; ldrh w8, [x9, 4]
-        ; mov w10, 0x6137
-        ; cmp w8, w10
-        ; add w10, w10, 2
-        ; ccmp w8, w10, 4, ne
-        ; b.ne >invalid
-        ; mov w0, 0
-        ; known:
-        ; cmp w0, 7
-        ; cset w20, eq
-        ; adr x9, >table
-        ; ldr x9, [x9, w0, UXTW 3]
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        mov x1, x0;
+        mov w2, #92;
+        mov w3, #1;
+        bl @{image_copy};
+        @{written}: mov w22, w0;
+        @{done}:;
     );
-    suffix.address(&mut c, 8);
-    dynasm!(c; .arch aarch64
-        ; str x9, [x8]
-        ; lsr x9, x9, 56
-        ; strb w9, [x8, 23]
-        ; b >name
-        ; invalid:
-    );
-    buf.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.shared_drop as usize
-        ; b >empty
-        ; name:
-    );
-    dest.address(&mut c, 8);
-    dynasm!(c; .arch aarch64; add x0, x19, message);
-    suffix.address(&mut c, 1);
-    dynasm!(c; .arch aarch64
-        ; bl extern filename as usize
-        ; tbnz w20, 31, >ordinary
-    );
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; mov x1, x21
-        ; mov w2, 1
-        ; bl extern api.write as usize
-        ; cmp x22, w0, SXTW
-        ; cset w22, eq
-        ; b.ne >done
-        ; cbz w20, >done
-    );
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; mov x1, x0
-        ; mov w2, 92
-        ; mov w3, 1
-        ; bl extern image_copy as usize
-        ; mov w22, w0
-        ; done:
-    );
-    buf.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.shared_drop as usize
-        ; cmp w22, 0
-    );
-    let reload = |c: &mut Assembler| {
-        if let Some(w) = pair {
-            c.push_u32(w | 0x00400000);
+    buf.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.shared_drop}; cmp w22, #0;);
+    let reload = |c: &mut Block| {
+        if let Some(pair) = pair {
+            c.emit(Mnemonic::LDP, &pair);
         }
     };
     reload(&mut c);
-    dynasm!(c; .arch aarch64
-        ; b.ne extern success as usize
-        ; b extern failed as usize
-        ; empty:
+    aarch64!(c;
+        b.ne @{success};
+        b @{failed};
+        @{empty}:;
     );
     reload(&mut c);
-    dynasm!(c; .arch aarch64
-        ; b extern no_name as usize
-        ; ordinary:
-    );
-    if capture != 19 {
-        dynasm!(c; .arch aarch64; mov X(capture), x19);
+    aarch64!(c; b @{no_name}; @{copy}:;);
+    if capture != Register::X19 {
+        aarch64!(c; mov {capture}, x19;);
     }
     reload(&mut c);
-    dynasm!(c; .arch aarch64; b extern ordinary as usize);
-    let here = |c: &Assembler| f.start + c.offset().0 as u64;
-    let hk = here(&c);
-    dynasm!(c; .arch aarch64; mov x19, x0);
-    key.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.string_drop as usize
-        ; b >tmp
-    );
-    let ht = here(&c);
-    dynasm!(c; .arch aarch64
-        ; mov x19, x0
-        ; tmp:
-    );
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.string_drop as usize
-        ; b >suffix
-    );
-    let hn = here(&c);
-    dynasm!(c; .arch aarch64; mov x19, x0);
-    buf.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.shared_drop as usize
-        ; b >suffix
-    );
-    let hp = here(&c);
-    dynasm!(c; .arch aarch64; mov x19, x0);
-    buf.address(&mut c, 0);
-    dynasm!(c; .arch aarch64; bl extern api.shared_drop as usize);
-    dest.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.string_drop as usize
-        ; b >suffix
-    );
-    let hs = here(&c);
-    dynasm!(c; .arch aarch64
-        ; mov x19, x0
-        ; suffix:
-    );
-    suffix.address(&mut c, 0);
-    dynasm!(c; .arch aarch64; bl extern api.string_drop as usize);
-    owner.address(&mut c, 0);
-    dynasm!(c; .arch aarch64
-        ; bl extern api.shared_drop as usize
-        ; mov x0, x19
-    );
+    aarch64!(c; b @{ordinary};);
+    let drop_key = c.here();
+    aarch64!(c; mov x19, x0;);
+    key.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop}; b @{temp};);
+    let drop_temp = c.here();
+    aarch64!(c; mov x19, x0; @{temp}:;);
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop}; b @{cleanup};);
+    let drop_buffer = c.here();
+    aarch64!(c; mov x19, x0;);
+    buf.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.shared_drop}; b @{cleanup};);
+    let drop_file = c.here();
+    aarch64!(c; mov x19, x0;);
+    buf.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.shared_drop};);
+    dest.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop}; b @{cleanup};);
+    let drop_suffix = c.here();
+    aarch64!(c; mov x19, x0; @{cleanup}:;);
+    suffix.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.string_drop};);
+    owner.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{api.shared_drop}; mov x0, x19;);
     let resume = calls.last().ok_or("复制异常恢复缺失")?.1;
-    dynasm!(c; .arch aarch64
-        ; bl extern resume as usize
-        ; table:
+    aarch64!(c;
+        @{unwind}: bl @{resume};
+        @{table}:;
     );
-    let end = c.offset().0;
     for ext in [
         ".gif", ".jpg", ".png", ".tiff", ".bmp", ".heic", ".heif", ".gif", ".webp",
     ] {
         let mut data = [0; 8];
         data[..ext.len()].copy_from_slice(ext.as_bytes());
         data[7] = ext.len() as u8;
-        c.extend(data);
+        c.bytes(&data);
     }
-    let bytes = c.finalize()?;
+    let (bytes, layout) = c.encode(f.start)?;
     if bytes.len() as u64 > f.end - f.start {
         return Err(format!(
             "复制任务需要 {} 字节，可用 {}",
@@ -782,38 +772,23 @@ pub(super) fn worker(
         )
         .into());
     }
-    let mut groups: Vec<(Range<u64>, u64)> = vec![];
-    let labels = [
-        (calls[0].1, hs),
-        (utf, hs),
-        (api.md5, hs),
-        (extension, ht),
-        (api.key, ht),
-        (api.read, hk),
-        (api.format, hn),
-        (filename, hn),
-        (api.write, hp),
-        (image_copy, hp),
-        (resume, 0),
+    let address = |label| layout.label_ip(label).ok_or("缺少资源复制的异常处理位置");
+    let groups = [
+        (address(prepare)?..address(input)?, address(drop_suffix)?, 0),
+        (
+            address(extension_call)?..address(keyed)?,
+            address(drop_temp)?,
+            0,
+        ),
+        (address(read)?..address(loaded)?, address(drop_key)?, 0),
+        (
+            address(format)?..address(named_end)?,
+            address(drop_buffer)?,
+            0,
+        ),
+        (address(write)?..address(written)?, address(drop_file)?, 0),
+        (address(unwind)?..address(table)?, 0, 0),
     ];
-    for (i, word) in bytes[..end].as_chunks::<4>().0.iter().enumerate() {
-        let pc = f.start + i as u64 * 4;
-        let w = u32::from_le_bytes(*word);
-        if w >> 26 != 37 {
-            continue;
-        }
-        let t = pc.wrapping_add_signed(i64::from(((w << 6) as i32) >> 4));
-        let Some((_, l)) = labels.iter().find(|(a, _)| *a == t) else {
-            continue;
-        };
-        if let Some((r, prev)) = groups.last_mut()
-            && prev == l
-        {
-            r.end = pc + 4;
-        } else {
-            groups.push((pc..pc + 4, *l));
-        }
-    }
     let off = image.offset(f.start)?;
     let mut edits = vec![Edit {
         range: off..off + bytes.len(),
@@ -822,10 +797,6 @@ pub(super) fn worker(
     let sites = image.exception_sites(f.start)?;
     let start = sites.first().ok_or("复制任务缺少异常记录")?.record.start;
     let end = sites.last().unwrap().record.end;
-    edits.push(ExceptionSite::table(
-        f.start,
-        start..end,
-        groups.into_iter().map(|(r, pad)| (r, pad, 0)),
-    )?);
+    edits.push(ExceptionSite::table(f.start, start..end, groups)?);
     Ok(edits)
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{Code, Mnemonic, Operand, Register, RegisterClass};
+use niceasm::aarch64;
+use niceasm::aarch64::{Block, Code, Mnemonic, Operand, Register, RegisterClass};
 
 use super::{Functions, SERVER_BUSY};
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     feature::Edit,
     image::{
         Image,
-        arm64::{Assembler, Op, instructions},
+        arm64::{self, Op, instructions},
     },
 };
 
@@ -151,63 +151,77 @@ pub fn prepare(image: &Image<'_>, found: &Functions) -> Result<Vec<Edit>> {
     let start = comparison.ip();
     let saved = u32::try_from(present + 1)?.next_multiple_of(16);
     let frame = saved + 16;
-    let mut code = Assembler::new(usize::try_from(found.callback.start)?);
-    dynasm!(code; .arch aarch64
-        ; stp x29, x30, [sp, -16]!; mov x29, sp; sub sp, sp, frame
-        ; ldr x9, [x0, capture as u32]; str x9, [sp, saved]
-        ; ldrb w8, [x1]; tbnz w8, 0, >success
-        ; ldrb w8, [x9, cached as u32]; cmp w8, 1; b.ne >back
-        ; bl extern root as usize
-        ; mov x8, sp; mov w1, 0; bl extern found.get as usize
-        ; ldrb w8, [sp, present as u32]; cmp w8, 1; b.ne >back
-        ; mov x0, sp; bl extern drop as usize
-        ; ldr x0, [sp, saved]
+    let mut code = Block::new();
+    let success = code.label();
+    let back = code.label();
+    aarch64!(code;
+        stp x29, x30, [sp, -16]!;
+        mov x29, sp;
+        sub sp, sp, #{frame};
+        ldr x9, [x0, #{capture}];
+        str x9, [sp, #{saved}];
+        ldrb w8, [x1];
+        tbnz w8, #0, @{success};
+        ldrb w8, [x9, #{cached}];
+        cmp w8, #1;
+        b.ne @{back};
+        bl @{root};
+        mov x8, sp;
+        mov w1, #0;
+        bl @{found.get};
+        ldrb w8, [sp, #{present}];
+        cmp w8, #1;
+        b.ne @{back};
+        mov x0, sp;
+        bl @{drop};
+        ldr x0, [sp, #{saved}];
     );
     match initial {
-        Initial::Address(pointer) => dynasm!(code; .arch aarch64
-            ; adrp x9, extern (pointer & !0xfff) as usize
-            ; ldr x9, [x9, (pointer & 0xfff) as u32]
-        ),
-        Initial::Value(value) => dynasm!(code; .arch aarch64; mov w9, value),
+        Initial::Address(pointer) => {
+            aarch64!(code; adrp x9, @{pointer}; ldr x9, [x9, :lo12:@{pointer}];)
+        }
+        Initial::Value(value) => aarch64!(code; mov w9, #{value};),
     }
-    dynasm!(code; .arch aarch64
-        ; stur x9, [x0, state as i32]
-        ; mov w9, value; str w9, [x0, last as u32]
-        ; mov sp, x29; ldp x29, x30, [sp], 16; b extern found.notify as usize
-        ; back:
-        ; ldr x0, [sp, saved]; mov sp, x29; ldp x29, x30, [sp], 16; b extern found.back.start as usize
-        ; success:
-        ; ldr x0, [sp, saved]; mov sp, x29; ldp x29, x30, [sp], 16; b extern found.delay as usize
+    aarch64!(code;
+        stur x9, [x0, #{state}];
+        mov w9, #{value};
+        str w9, [x0, #{last}];
+        mov sp, x29;
+        ldp x29, x30, [sp], #16;
+        b @{found.notify};
+        @{back}: ldr x0, [sp, #{saved}];
+        mov sp, x29;
+        ldp x29, x30, [sp], #16;
+        b @{found.back.start};
+        @{success}: ldr x0, [sp, #{saved}];
+        mov sp, x29;
+        ldp x29, x30, [sp], #16;
+        b @{found.delay};
     );
-    let helper = found.callback.start + code.offset().0 as u64;
-    dynasm!(code; .arch aarch64
-        ; stp x29, x30, [sp, -16]!; mov x29, sp
-        ; ldr w8, [x0]; cbnz w8, >finish
-        ; ldr w8, [x0, 4]; cmn w8, -SERVER_BUSY as u32; b.eq >finish
-        ; bl extern root as usize; bl extern found.clear as usize
-        ; finish:
-        ; ldp x29, x30, [sp], 16; ret
+    let helper = code.here();
+    aarch64!(code;
+        stp x29, x30, [sp, -16]!;
+        mov x29, sp;
+        ldr w8, [x0];
+        cbnz w8, @finish;
+        ldr w8, [x0, #4];
+        cmn w8, #{-SERVER_BUSY};
+        b.eq @finish;
+        bl @{root};
+        bl @{found.clear};
+        @finish: ldp x29, x30, [sp], #16;
+        ret;
     );
-    let mut edits = image.replace_function(
-        &found.callback,
-        code.finalize()?,
-        &0x0400_0000_u32.to_le_bytes(),
-    )?;
-    let mut code = Assembler::new(usize::try_from(start)?);
-    source.address(&mut code, 0);
-    let size = usize::try_from(clear - start)?;
-    if code.offset().0 > size {
-        return Err("登录结果判定的指令空间不足".into());
-    }
-    while code.offset().0 < size {
-        dynasm!(code; .arch aarch64; nop);
-    }
-    dynasm!(code; .arch aarch64; bl extern helper as usize);
-    let bytes = code.finalize()?;
-    let offset = image.offset(start)?;
-    edits.push(Edit {
-        range: offset..offset + bytes.len(),
-        bytes,
-    });
+    let (bytes, layout) = code.encode(found.callback.start)?;
+    let helper = layout.label_ip(helper).ok_or("找不到登录结果判定入口")?;
+    let mut edits =
+        image.replace_function(&found.callback, bytes, &0x0400_0000_u32.to_le_bytes())?;
+    let mut code = Block::new();
+    source.address(&mut code, Register::X0)?;
+    let mut edit = arm64::patch(image, start..clear, code)?;
+    let call = arm64::call_patch(image, clear, helper)?;
+    edit.range.end = call.range.end;
+    edit.bytes.extend(call.bytes);
+    edits.push(edit);
     Ok(edits)
 }

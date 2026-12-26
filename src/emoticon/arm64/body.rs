@@ -1,30 +1,6 @@
 use super::*;
-use crate::image::{
-    ExceptionSite,
-    arm64::{self, Slot},
-};
-use niceasm::{
-    aarch64,
-    aarch64::{Block, EntryMap, Record, Register, RegisterClass},
-};
-
-pub(super) fn base(slot: Slot) -> Result<Register> {
-    if slot.base == 31 {
-        Ok(Register::SP)
-    } else {
-        Register::new(RegisterClass::X, slot.base).ok_or_else(|| "无效的基址寄存器".into())
-    }
-}
-
-pub(super) fn address(code: &mut Block<'_>, slot: Slot, dest: Register) -> Result<()> {
-    let base = base(slot)?;
-    if slot.offset < 0 {
-        aarch64!(code; sub {dest}, {base}, #{-slot.offset};);
-    } else {
-        aarch64!(code; add {dest}, {base}, #{slot.offset};);
-    }
-    Ok(())
-}
+use crate::image::{ExceptionSite, arm64};
+use niceasm::aarch64::{Block, EntryMap, Record};
 
 pub(super) fn rewrite(
     image: &Image<'_>,

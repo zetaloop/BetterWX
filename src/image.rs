@@ -1084,14 +1084,13 @@ impl<'a> Image<'a> {
                 code.assemble(function.start)?
             }
             Architecture::Aarch64 => {
-                use dynasmrt::{DynasmApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
-                let mut code =
-                    VecAssembler::<Aarch64Relocation>::new(usize::try_from(function.start)?);
+                use niceasm::aarch64;
+                let mut code = aarch64::Block::new();
                 if let Some(value) = value {
-                    dynasm!(code; .arch aarch64; mov w0, value);
+                    aarch64!(code; mov w0, #{value};);
                 }
-                dynasm!(code; .arch aarch64; ret);
-                code.finalize()?
+                aarch64!(code; ret;);
+                code.encode(function.start)?.0
             }
             _ => unreachable!(),
         };

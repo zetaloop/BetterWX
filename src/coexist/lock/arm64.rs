@@ -3,7 +3,7 @@ use crate::{
     feature::Edit,
     image::{
         Image,
-        arm64::{Op, argument, instructions, padded, value},
+        arm64::{Op, argument, instructions, patch, value},
     },
 };
 use niceasm::{
@@ -85,26 +85,18 @@ pub(super) fn acquire(
     let pc = b[k - 1].ip();
     let mut code = Block::new();
     aarch64!(code; adrp {spare}, @{file}; add x0, {spare}, :lo12:@{file};);
-    let mut edits = vec![padded(image, pc..pc + 8, code.encode(pc)?.0)?];
+    let mut edits = vec![patch(image, pc..pc + 8, code)?];
     let mut code = Block::new();
     // IsValid reads the descriptor and only writes W0, its scratch register and flags.
     aarch64!(code; adrp x1, @{marker}; add x0, {spare}, :lo12:@{file};);
-    edits.push(padded(
-        image,
-        pre[0].ip()..pre[2].ip(),
-        code.encode(pre[0].ip())?.0,
-    )?);
+    edits.push(patch(image, pre[0].ip()..pre[2].ip(), code)?);
     let mut code = Block::new();
     aarch64!(code;
         add x0, {spare}, :lo12:@{file};
         ldr x1, [x1, :lo12:@{marker}];
         ldrb w1, [x1];
     );
-    edits.push(padded(
-        image,
-        pre[4].ip()..site,
-        code.encode(pre[4].ip())?.0,
-    )?);
+    edits.push(patch(image, pre[4].ip()..site, code)?);
 
     let b = instructions(image, worker)?;
     let call = ((syscall - worker.start) / 4) as usize;
@@ -157,6 +149,6 @@ pub(super) fn acquire(
         orr w9, wzr, #0xaaaaaaaa;
         stp w9, w8, [sp, #{slot.offset + 16}];
     );
-    edits.push(padded(image, a..b[local].ip(), code.encode(a)?.0)?);
+    edits.push(patch(image, a..b[local].ip(), code)?);
     Ok((fd.offset, edits))
 }

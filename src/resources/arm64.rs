@@ -3,10 +3,9 @@ use std::{
     ops::Range,
 };
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
 use niceasm::aarch64;
 use niceasm::aarch64::{
-    Block, Code, Condition, FlowKind, Mnemonic, Operand, Record, Register, RegisterClass,
+    Block, Code, Condition, FlowKind, Label, Mnemonic, Operand, Record, Register, RegisterClass,
 };
 
 use super::{ALL, DOWNLOAD, IMAGE, LOAD, NOTIFY, RESUME, SAVE, TRANSFERS, VIDEO, unique};
@@ -15,9 +14,7 @@ use crate::{
     feature::Edit,
     image::{
         ExceptionSite, Image,
-        arm64::{
-            self, Assembler, Op, Slot, argument, call_patch, instructions, patch, pointer, value,
-        },
+        arm64::{self, Op, Slot, argument, call_patch, instructions, patch, pointer, value},
     },
 };
 
@@ -47,18 +44,18 @@ fn getters(image: &Image<'_>, body: &[Record]) -> Result<Vec<usize>> {
 }
 
 fn branch(image: &Image<'_>, address: u64, target: u64) -> Result<Edit> {
-    let mut code = Assembler::new(address as usize);
-    dynasm!(code; .arch aarch64; b extern target as usize);
+    let mut code = Block::new();
+    aarch64!(code; b @{target};);
     patch(image, address..address + 4, code)
 }
 
 fn immediate(image: &Image<'_>, op: Record, number: u32) -> Result<Edit> {
-    let register = op.reg(0).ok_or("找不到赋值寄存器")?;
-    let mut code = Assembler::new(op.ip() as usize);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; mov W(register), number);
-    }
+    let register = op
+        .reg(0)
+        .and_then(|n| Register::new(RegisterClass::W, n))
+        .ok_or("找不到赋值寄存器")?;
+    let mut code = Block::new();
+    aarch64!(code; mov {register}, #{number};);
     patch(image, op.ip()..op.ip() + 4, code)
 }
 
@@ -120,12 +117,12 @@ fn receive(image: &Image<'_>, body: &[Record], download: u64, all: u64) -> Resul
 
 struct Constructor {
     range: Range<u64>,
-    output: u8,
-    member: u8,
-    payload: u8,
-    owner: u8,
+    output: Register,
+    member: Register,
+    payload: Register,
+    owner: Register,
     allocation: u64,
-    extras: Vec<u32>,
+    extras: Vec<Record>,
 }
 
 impl Constructor {
@@ -180,7 +177,7 @@ impl Constructor {
                             .register(1)
                             .is_some_and(|register| register.number() == slot.base)
                 })
-                .filter_map(|op| op.reg(0))
+                .filter_map(|op| op.register(0))
                 .collect(),
             "下载结果成员地址",
         )?;
@@ -206,20 +203,20 @@ impl Constructor {
                         .is_some_and(|r| r.class() == RegisterClass::X)
                     && op.memory().is_some_and(|slot| matches!(slot.base, 29 | 31))
             })
-            .map(|op| op.word())
+            .copied()
             .collect();
         Ok(Self {
             range: body[start].ip()..body[end].ip() + 4,
-            output: slot.base,
+            output: slot.base()?,
             member,
-            payload: body[end].reg(0).ok_or("找不到下载结果数据")?,
-            owner: body[end].reg(1).ok_or("找不到下载结果引用")?,
+            payload: body[end].register(0).ok_or("找不到下载结果数据")?,
+            owner: body[end].register(1).ok_or("找不到下载结果引用")?,
             allocation: body[call].ip(),
             extras,
         })
     }
 
-    fn emit(&self, code: &mut Assembler, origin: u64, result: u64) -> Range<u64> {
+    fn emit(&self, code: &mut Block, result: u64) -> Label {
         let Self {
             output,
             member,
@@ -227,26 +224,18 @@ impl Constructor {
             owner,
             ..
         } = *self;
-        for &word in &self.extras {
-            code.push_u32(word);
+        for op in &self.extras {
+            code.push(op);
         }
-        #[allow(clippy::useless_conversion)]
-        {
-            dynasm!(code; .arch aarch64
-                ; add XSP(member), XSP(output), 32
-                ; mov x0, X(output)
-                ; mov w1, 0
-                ; mov w2, 0
-            );
-        }
-        let start = origin + code.offset().0 as u64;
-        dynasm!(code; .arch aarch64; bl extern result as usize);
-        let end = origin + code.offset().0 as u64;
-        #[allow(clippy::useless_conversion)]
-        {
-            dynasm!(code; .arch aarch64; ldp X(payload), X(owner), [XSP(output), 32]);
-        }
-        start..end
+        aarch64!(code;
+            add {member}, {output}, #32;
+            mov x0, {output};
+            mov w1, #0;
+            mov w2, #0;
+        );
+        let start = code.here();
+        aarch64!(code; bl @{result}; ldp {payload}, {owner}, [{output}, #32];);
+        start
     }
 }
 
@@ -335,16 +324,16 @@ fn download_all(
         "完整资源下载的完成条件",
     )?;
     let constructor = Constructor::find(image, &body, call, result)?;
-    let mut code = Assembler::new(constructor.range.start as usize);
-    let created = constructor.emit(&mut code, constructor.range.start, result);
-    dynasm!(code; .arch aarch64; b extern constructor.range.end as usize);
-    let queued = constructor.range.start + code.offset().0 as u64;
-    let first = body[check - 1].reg(0).ok_or("找不到下载结果类型")?;
-    let second = body[check - 1].reg(1).ok_or("找不到下载结果代码")?;
-    let combined = body[check].reg(0).ok_or("找不到下载结果判断")?;
+    let mut code = Block::new();
+    let created = constructor.emit(&mut code, result);
+    aarch64!(code; b @{constructor.range.end};);
+    let queued = code.here();
+    let first = body[check - 1].register(0).ok_or("找不到下载结果类型")?;
+    let second = body[check - 1].register(1).ok_or("找不到下载结果代码")?;
+    let combined = body[check].register(0).ok_or("找不到下载结果判断")?;
     if body[check + 1..decision]
         .iter()
-        .any(|op| op.writes(first) || op.writes(second))
+        .any(|op| op.writes(first.number()) || op.writes(second.number()))
     {
         return Err("下载结果寄存器在分支前发生变化".into());
     }
@@ -353,40 +342,41 @@ fn download_all(
         .instruction()
         .branch_target()
         .ok_or("找不到下载失败分支")?;
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64
-            ; orr w16, W(first), W(second)
-            ; cbz w16, >include
-            ; mov w17, 5500
-            ; cmp W(first), w17
-            ; b.ne >exclude
-            ; cmp WSP(second), 9
-            ; b.ne >exclude
-            ; include:
-            ; mov W(combined), w16
-            ; b extern next as usize
-            ; exclude:
-            ; mov W(combined), w16
-            ; b extern failure as usize
-        );
-    }
+    aarch64!(code;
+        orr w16, {first}, {second};
+        cbz w16, @include;
+        mov w17, #5500;
+        cmp {first}, w17;
+        b.ne @exclude;
+        cmp {second}, #9;
+        b.ne @exclude;
+        @include: mov {combined}, w16;
+        b @{next};
+        @exclude: mov {combined}, w16;
+        b @{failure};
+    );
+    let (bytes, layout) = code.encode(constructor.range.start)?;
+    let created = layout.label_ip(created).ok_or("缺少下载结果构造位置")?;
+    let queued = layout.label_ip(queued).ok_or("缺少下载结果判断位置")?;
     let exceptions = image.exception_sites(function.start)?;
     let mut edits = sites(
         image,
         function,
         &constructor.range,
-        &[(created, landing(&exceptions, constructor.allocation)?)],
+        &[(
+            created..created + 4,
+            landing(&exceptions, constructor.allocation)?,
+        )],
     )?;
-    edits.push(patch(image, constructor.range.clone(), code)?);
+    edits.push(arm64::padded(image, constructor.range.clone(), bytes)?);
     edits.push(patch(
         image,
         body[check].ip()..body[check].ip() + 4,
-        Assembler::new(body[check].ip() as usize),
+        Block::new(),
     )?);
     edits.push(branch(image, body[decision].ip(), queued)?);
-    let mut code = Assembler::new(body[output].ip() as usize);
-    code.push_u32(destination.word());
+    let mut code = Block::new();
+    code.push(destination);
     edits.push(patch(
         image,
         body[output].ip()..body[output].ip() + 4,
@@ -394,9 +384,9 @@ fn download_all(
     )?);
     edits.push(call_patch(image, body[call].ip(), coroutine)?);
     let start = body[call + 1].ip();
-    let mut code = Assembler::new(start as usize);
-    future.address(&mut code, 8);
-    dynasm!(code; .arch aarch64; stp xzr, xzr, [x8]);
+    let mut code = Block::new();
+    future.address(&mut code, Register::X8)?;
+    aarch64!(code; stp xzr, xzr, [x8];);
     edits.push(patch(image, start..body[awaited].ip() + 4, code)?);
     Ok(edits)
 }
@@ -415,7 +405,7 @@ fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             .collect(),
         "后台下载的本地文件检查",
     )?;
-    let priority = body[check].reg(0).ok_or("找不到后台下载优先级")?;
+    let priority = body[check].register(0).ok_or("找不到后台下载优先级")?;
     let target = body[check + 1]
         .instruction()
         .branch_target()
@@ -427,26 +417,19 @@ fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
                 (op.ip() > body[check].ip()
                     && op.ip() < target
                     && op.mnemonic() == Mnemonic::MOV
-                    && op.reg(0) == Some(priority)
-                    && value(&body, index + 1, priority) == Some(400))
+                    && op.register(0) == Some(priority)
+                    && value(&body, index + 1, priority.number()) == Some(400))
                 .then_some(*op)
             })
             .collect(),
         "后台下载优先级赋值",
     )?;
     let start = body[check].ip();
-    let mut code = Assembler::new(start as usize);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; cmp WSP(priority), 300; b.lo extern target as usize);
-    }
+    let mut code = Block::new();
+    aarch64!(code; cmp {priority}, #300; b.lo @{target};);
     Ok(vec![
         patch(image, start..body[check + 1].ip() + 4, code)?,
-        patch(
-            image,
-            assigned.ip()..assigned.ip() + 4,
-            Assembler::new(assigned.ip() as usize),
-        )?,
+        patch(image, assigned.ip()..assigned.ip() + 4, Block::new())?,
     ])
 }
 
@@ -580,11 +563,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             .collect(),
         "待下载任务大小条件",
     )?;
-    edits.push(patch(
-        image,
-        size.ip()..size.ip() + 4,
-        Assembler::new(size.ip() as usize),
-    )?);
+    edits.push(patch(image, size.ip()..size.ip() + 4, Block::new())?);
     let getter = unique(getters(image, &body)?, "消息预下载优先级读取")?;
     let check = body[getter + 1..]
         .iter()
@@ -593,11 +572,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     if check.condition() != Some(Condition::Lt) {
         return Err("无法识别消息预下载优先级条件".into());
     }
-    edits.push(patch(
-        image,
-        check.ip()..check.ip() + 4,
-        Assembler::new(check.ip() as usize),
-    )?);
+    edits.push(patch(image, check.ip()..check.ip() + 4, Block::new())?);
     let target = body[query]
         .instruction()
         .branch_target()
@@ -663,8 +638,10 @@ fn restore(
     let base = unique(defaults.into_iter().collect(), "下载任务默认检查")?;
     let resume = instructions(image, &found[RESUME])?;
     let check = virtual_call(&resume, 0x70)?;
-    let method = resume[check].reg(0).ok_or("找不到下载检查方法寄存器")?;
-    let lookup = argument(&resume, check, method)?;
+    let method = resume[check]
+        .register(0)
+        .ok_or("找不到下载检查方法寄存器")?;
+    let lookup = argument(&resume, check, method.number())?;
     let table = argument(
         &resume,
         lookup,
@@ -688,13 +665,14 @@ fn restore(
     {
         return Err("无法识别下载任务检查参数".into());
     }
-    let mut code = Assembler::new(resume[start].ip() as usize);
-    code.push_u32(resume[table].word());
-    code.push_u32(resume[lookup].word());
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; adr x0, extern base as usize; cmp X(method), x0; cset w0, ne);
-    }
+    let mut code = Block::new();
+    code.push(resume[table]);
+    code.push(resume[lookup]);
+    aarch64!(code;
+        adr x0, @{base};
+        cmp {method}, x0;
+        cset w0, ne;
+    );
     let mut edits = vec![patch(
         image,
         resume[start].ip()..resume[check].ip() + 4,
@@ -705,7 +683,7 @@ fn restore(
         let body = instructions(image, function)?;
         let link = virtual_call(&body, 0x80)?;
         let task = body[argument(&body, link, 0)?]
-            .reg(1)
+            .register(1)
             .ok_or("找不到下载任务对象")?;
         let constructor = Constructor::find(image, &body, link, result)?;
         let started = unique(
@@ -737,57 +715,56 @@ fn restore(
         let allocation_landing = landing(&exceptions, constructor.allocation)?;
         let link_landing = landing(&exceptions, body[link].ip())?;
         let origin = constructor.range.start;
-        let mut code = Assembler::new(origin as usize);
-        let network_result = constructor.emit(&mut code, origin, result);
-        dynasm!(code; .arch aarch64; b extern network as usize);
-        let early = origin + code.offset().0 as u64;
+        let mut code = Block::new();
+        let network_result = constructor.emit(&mut code, result);
+        aarch64!(code; b @{network};);
+        let early = code.here();
         let output = constructor.output;
-        #[allow(clippy::useless_conversion)]
-        {
-            dynasm!(code; .arch aarch64
-                ; movi v0.d2, 0
-                ; stp q0, q0, [XSP(output)]
-                ; str q0, [XSP(output), 32]
-                ; ldr x8, [XSP(task)]
-                ; ldr x8, [x8, 128]
-                ; mov x0, X(task)
-            );
-        }
-        let checking = origin + code.offset().0 as u64;
-        #[allow(clippy::useless_conversion)]
-        {
-            dynasm!(code; .arch aarch64
-                ; blr x8
-                ; cbnz w0, >local
-                ; ldr x8, [XSP(task)]
-                ; ldr x8, [x8, 112]
-                ; mov x0, X(task)
-                ; mov x1, X(output)
-                ; blr x8
-            );
-        }
-        let checked = origin + code.offset().0 as u64;
-        dynasm!(code; .arch aarch64
-            ; tbz w0, 0, extern end as usize
-            ; movi v0.d2, 0
-            ; b extern (body[begin].ip() + 4) as usize
-            ; local:
+        aarch64!(code;
+            movi v0.2d, #0;
+            stp q0, q0, [{output}];
+            str q0, [{output}, #32];
+            ldr x8, [{task}];
+            ldr x8, [x8, #128];
+            mov x0, {task};
         );
-        let local_result = constructor.emit(&mut code, origin, result);
-        dynasm!(code; .arch aarch64; b extern success as usize);
+        let local = code.label();
+        let checking = code.here();
+        aarch64!(code;
+            blr x8;
+            cbnz w0, @{local};
+            ldr x8, [{task}];
+            ldr x8, [x8, #112];
+            mov x0, {task};
+            mov x1, {output};
+            blr x8;
+        );
+        let checked = code.here();
+        aarch64!(code;
+            tbz w0, #0, @{end};
+            movi v0.2d, #0;
+            b @{body[begin].ip() + 4};
+            @{local}:;
+        );
+        let local_result = constructor.emit(&mut code, result);
+        aarch64!(code; b @{success};);
+        let (bytes, layout) = code.encode(origin)?;
+        let address = |label| layout.label_ip(label).ok_or("缺少下载任务的异常处理位置");
+        let network_result = address(network_result)?;
+        let local_result = address(local_result)?;
         let range = origin..condition.ip() + 4;
         edits.extend(sites(
             image,
             function,
             &range,
             &[
-                (network_result, allocation_landing),
-                (checking..checked, link_landing),
-                (local_result, allocation_landing),
+                (network_result..network_result + 4, allocation_landing),
+                (address(checking)?..address(checked)?, link_landing),
+                (local_result..local_result + 4, allocation_landing),
             ],
         )?);
-        edits.push(patch(image, range, code)?);
-        edits.push(branch(image, body[begin].ip(), early)?);
+        edits.push(arm64::padded(image, range, bytes)?);
+        edits.push(branch(image, body[begin].ip(), address(early)?)?);
     }
     Ok(edits)
 }

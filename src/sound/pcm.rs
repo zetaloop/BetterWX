@@ -1,10 +1,10 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, Register,
     code_asm::{CodeAssembler, dword_ptr, eax, ptr, r14, r15, r15d, rax, rbp, rbx, rcx, rdi, rsi},
 };
+use niceasm::aarch64;
 use niceasm::aarch64::{Mnemonic as Arm, Record};
 use object::Architecture;
 
@@ -443,7 +443,8 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
 }
 
 fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<Vec<Edit>> {
-    use arm64::{Assembler, Slot};
+    use arm64::Slot;
+    use niceasm::aarch64::{Block, Register};
     let b = arm64::instructions(image, &player.function)?;
     let ix = single(
         b.iter()
@@ -531,40 +532,62 @@ fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     {
         return Err("无法识别 WAV 文件和输出的共同清理流程".into());
     }
-    let mut c = Assembler::new(tail.start as usize);
-    dynasm!(c; .arch aarch64; mov x0,x19; bl extern api.destructor as usize);
-    data.address(&mut c, 0);
-    dynasm!(c; .arch aarch64; bl extern api.destructor as usize; mov x0,x20; bl extern api.resume as usize);
-    let (cleanup, table) = player.names(image, tail, c.finalize()?, names)?;
-    let mut c = Assembler::new(start as usize);
-    dynasm!(c; .arch aarch64
-        ; adr x23, extern table as usize
-        ; ->entry:
-        ; ldrsw x24,[x23],4
-        ; cbz x24, extern raw as usize
-        ; add x24,x23,x24
-        ; mov x0,x20
-        ; mov x1,x24
-        ; bl extern api.compare as usize
-        ; cbnz w0, ->entry
-        ; mov x8,x21
-        ; bl extern api.home as usize
+    let mut c = Block::new();
+    aarch64!(c; mov x0, x19; bl @{api.destructor};);
+    data.address(&mut c, Register::X0)?;
+    aarch64!(c;
+        bl @{api.destructor};
+        mov x0, x20;
+        bl @{api.resume};
     );
-    let owned = start + c.offset().0 as u64;
-    dynasm!(c; .arch aarch64; mov x0,x21; add x1,x24,1; bl extern api.append as usize);
-    let load = start + c.offset().0 as u64;
-    data.address(&mut c, 1);
-    dynasm!(c; .arch aarch64; bl extern player.reader as usize);
-    let end = start + c.offset().0 as u64;
-    let mut cold = Assembler::new(raw as usize);
-    dynasm!(cold; .arch aarch64; stp xzr,xzr,[x21]; str xzr,[x21,16]; mov x0,x20; b extern load as usize);
-    let drop = raw + cold.offset().0 as u64;
-    dynasm!(cold; .arch aarch64; mov w22,w0; mov x0,x21; bl extern api.destructor as usize; tbnz w22,0,extern success as usize);
-    dynasm!(c; .arch aarch64; b extern drop as usize);
-    let [pre, owner] = player.ownership(start, owned, end)?;
+    let (bytes, _) = c.encode(tail.start)?;
+    let (cleanup, table) = player.names(image, tail, bytes, names)?;
+    let mut c = Block::new();
+    aarch64!(c;
+        adr x23, @{table};
+        @entry: ldrsw x24, [x23], #4;
+        cbz x24, @{raw};
+        add x24, x23, x24;
+        mov x0, x20;
+        mov x1, x24;
+        bl @{api.compare};
+        cbnz w0, @entry;
+        mov x8, x21;
+        bl @{api.home};
+    );
+    let owned = c.here();
+    aarch64!(c;
+        mov x0, x21;
+        add x1, x24, #1;
+        bl @{api.append};
+    );
+    let load = c.here();
+    data.address(&mut c, Register::X1)?;
+    aarch64!(c; bl @{player.reader};);
+    let end = c.here();
+    let mut cold = Block::new();
+    aarch64!(cold;
+        stp xzr, xzr, [x21];
+        str xzr, [x21, #16];
+        mov x0, x20;
+        b @{(0, load)};
+    );
+    let drop = cold.here();
+    aarch64!(cold;
+        mov w22, w0;
+        mov x0, x21;
+        bl @{api.destructor};
+        tbnz w22, #0, @{success};
+    );
+    aarch64!(c; b @{(1, drop)};);
+    let [(bytes, layout), (tail, _)] = aarch64::encode_blocks(&[(&c, start), (&cold, raw)])?
+        .try_into()
+        .expect("two audio blocks");
+    let address = |label| layout.label_ip(label).ok_or("找不到声音读取位置");
+    let [pre, owner] = player.ownership(start, address(owned)?, address(end)?)?;
     Ok(vec![
-        arm64::patch(image, start..success, c)?,
-        arm64::patch(image, raw..failure, cold)?,
+        arm64::padded(image, start..success, bytes)?,
+        arm64::padded(image, raw..failure, tail)?,
         cleanup,
         pre,
         owner,

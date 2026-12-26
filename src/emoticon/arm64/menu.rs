@@ -1,4 +1,4 @@
-use super::body::{address, base, rewrite};
+use super::body::rewrite;
 use super::*;
 use crate::image::arm64::{Op, argument, instructions, pointer, value};
 use niceasm::{
@@ -278,15 +278,10 @@ pub(super) fn menu(
             let favorite = code.label();
             code.push(add);
             aarch64!(code; bl @{blocked}; tbnz w0,#0,@{favorite};);
-            address(code, callback, Register::X8)?;
-            let src = base(info)?;
-            if info.offset < 0 {
-                aarch64!(code; ldur x0,[{src}, #{info.offset}];);
-            } else {
-                aarch64!(code; ldr x0,[{src}, #{info.offset}];);
-            }
+            callback.address(code, Register::X8)?;
+            info.load(code, Register::X0)?;
             aarch64!(code; bl @{path};);
-            address(code, callback, Register::X0)?;
+            callback.address(code, Register::X0)?;
             aarch64!(code;
                 ldrsb x8, [x0, #23];
                 tbz x8, #63, @size;
@@ -338,7 +333,7 @@ pub(super) fn menu(
             if length == 9 {
                 code.push(b[i + 5]);
             }
-            address(code, slot, Register::X0)?;
+            slot.address(code, Register::X0)?;
             aarch64!(code;bl @{drop};);
             if length == 9 {
                 code.push(b[i + 8]);

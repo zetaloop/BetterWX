@@ -1,11 +1,11 @@
 use std::ops::Range;
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
 use iced_x86::{
     Code, Instruction, MemoryOperand, Mnemonic, Register,
     code_asm::{CodeAssembler, rax, rbx, rdi, rdx},
 };
-use niceasm::aarch64::Mnemonic as ArmMnemonic;
+use niceasm::aarch64;
+use niceasm::aarch64::{Block, Mnemonic as ArmMnemonic};
 use object::Architecture;
 
 use crate::{
@@ -233,7 +233,7 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
 }
 
 fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
-    use arm64::{Assembler, Op};
+    use arm64::Op;
     let b = arm64::instructions(image, f)?;
     let send = |sel: &[u64]| {
         b.iter()
@@ -271,14 +271,22 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
         })
         .ok_or("找不到图标路径字节串读取")?
         .ip();
-    let mut code = Assembler::new(start as usize);
-    let selector = |code: &mut Assembler, addr: u64| {
-        dynasm!(code; .arch aarch64; adrp x8, extern (addr & !4095) as usize; ldr x1,[x8,(addr & 4095) as u32]);
+    let mut code = Block::new();
+    let selector = |code: &mut Block, addr: u64| {
+        aarch64!(code; adrp x8, @{addr}; ldr x1, [x8, :lo12:@{addr}];);
     };
-    dynasm!(code; .arch aarch64; mov x19,x2; bl extern api.home as usize; mov x2,x19);
+    aarch64!(code;
+        mov x19, x2;
+        bl @{api.home};
+        mov x2, x19;
+    );
     selector(&mut code, api.append);
-    dynasm!(code; .arch aarch64; bl extern api.send as usize; bl extern api.retain as usize; mov x19,x0);
-    let owned = start + code.offset().0 as u64;
+    aarch64!(code;
+        bl @{api.send};
+        bl @{api.retain};
+        mov x19, x0;
+    );
+    let owned = code.here();
     let utf_target = b[utf]
         .instruction()
         .branch_target()
@@ -289,20 +297,21 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
             objc::arm_selector(image, &b, utf, api.send).ok_or("找不到 UTF8String 的选择器")?,
         );
     }
-    dynasm!(code; .arch aarch64; bl extern utf_target as usize);
+    aarch64!(code; bl @{utf_target};);
     for op in &b[utf + 1..ctor] {
-        code.push_u32(op.word());
+        code.push(op);
     }
     let ctor = b[ctor]
         .instruction()
         .branch_target()
         .ok_or("找不到图标路径字节串构造")?;
-    dynasm!(code; .arch aarch64; bl extern ctor as usize);
+    aarch64!(code; bl @{ctor};);
+    let (bytes, layout) = code.encode(start)?;
     Ok(PathCode {
         start,
         limit,
-        owned,
-        bytes: code.finalize()?,
+        owned: layout.label_ip(owned).ok_or("找不到图标路径持有位置")?,
+        bytes,
         template: b[arg].ip(),
         mono: 0x22,
         color: 0x02,

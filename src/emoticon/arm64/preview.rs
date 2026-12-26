@@ -1,14 +1,13 @@
 use super::*;
-use crate::image::arm64::{Assembler, Op, instructions, patch, value};
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{FlowKind, Mnemonic, Record};
+use crate::image::arm64::{Op, instructions, patch, value};
+use niceasm::aarch64;
+use niceasm::aarch64::{Block, FlowKind, Mnemonic, Record, Register};
 use std::collections::BTreeSet;
 
 fn position(body: &[Record], address: u64) -> Result<usize> {
     body.binary_search_by_key(&address, |i| i.ip())
         .map_err(|_| "找不到预览指令".into())
 }
-#[allow(clippy::useless_conversion)]
 pub(super) fn preview(
     image: &Image<'_>,
     refs: &References,
@@ -126,9 +125,10 @@ pub(super) fn preview(
                 && op.reg(0) == Some(8)
                 && s.offset == 8
                 && b[i + 1].word() == 0x71000d1f)
-                .then_some((i, s.base))
+                .then_some((i, s))
         })
         .ok_or("找不到预览分类的消息字段")?;
+    let msg = msg.base()?;
     let finish = b[begin..type_idx]
         .iter()
         .find_map(|op| {
@@ -147,21 +147,21 @@ pub(super) fn preview(
     {
         return Err("预览类型计算不符".into());
     }
-    let mut c = Assembler::new(b[begin].ip() as usize);
-    dynasm!(c; .arch aarch64
-        ; ldp w8, w9, [X(msg), 8]
-        ; sub w10, w8, 43
-        ; cmp w10, 2
-        ; cset w1, lo
-        ; cmp w8, 49
-        ; ccmp w9, 4, 0, eq
-        ; cinc w1, w1, eq
-        ; cmp w8, 49
-        ; ccmp w9, 8, 0, eq
-        ; mov w10, 47
-        ; ccmp w8, w10, 4, ne
-        ; mov w10, 3
-        ; csel w1, w10, w1, eq
+    let mut c = Block::new();
+    aarch64!(c;
+        ldp w8, w9, [{msg}, #8];
+        sub w10, w8, #43;
+        cmp w10, #2;
+        cset w1, lo;
+        cmp w8, #49;
+        ccmp w9, #4, #0, eq;
+        cinc w1, w1, eq;
+        cmp w8, #49;
+        ccmp w9, #8, #0, eq;
+        mov w10, #47;
+        ccmp w8, w10, #4, ne;
+        mov w10, #3;
+        csel w1, w10, w1, eq;
     );
     let mut out = vec![patch(image, b[begin].ip()..b[finish].ip(), c)?];
     let (from, to) = (
@@ -183,15 +183,11 @@ pub(super) fn preview(
         return Err("预览结果移动不符".into());
     }
     let outarg = crate::image::arm64::argument(&b, at, 8)?;
-    let mut c = Assembler::new(b[outarg].ip() as usize);
-    to.address(&mut c, 8);
+    let mut c = Block::new();
+    to.address(&mut c, Register::X8)?;
     out.push(patch(image, b[outarg].ip()..b[outarg].ip() + 4, c)?);
-    out.push(patch(
-        image,
-        b[at + 1].ip()..b[at + 3].ip(),
-        Assembler::new(b[at + 1].ip() as usize),
-    )?);
-    let item = b[bind - 1].reg(1).ok_or("缺少预览条目寄存器")?;
+    out.push(patch(image, b[at + 1].ip()..b[at + 3].ip(), Block::new())?);
+    let item = b[bind - 1].register(1).ok_or("缺少预览条目寄存器")?;
     let cleanup = unique(
         b.windows(2)
             .enumerate()
@@ -213,24 +209,30 @@ pub(super) fn preview(
         .instruction()
         .branch_target()
         .ok_or("找不到预览清理结束")?;
-    let build = start + 4;
-    let bind_entry = start + 24;
-    let mut c = Assembler::new(start as usize);
-    dynasm!(c; .arch aarch64
-        ; b extern end as usize
-        ; ldr w9, [X(item), kind as u32]
-        ; cmp w9, 3
-        ; b.ne extern loader as usize
-        ; mov x0, X(msg
-    );b extern info as usize;ldr w9,[x0,kind as u32];cmp w9,3;b.ne extern binding as usize;b extern setter as usize);
-    out.push(patch(image, start..end, c)?);
-    for (pc, to) in [(b[at].ip(), build), (b[bind].ip(), bind_entry)] {
+    let mut c = Block::new();
+    let build = c.label();
+    let bind_entry = c.label();
+    aarch64!(c;
+        b @{end};
+        @{build}: ldr w9, [{item}, #{kind}];
+        cmp w9, #3;
+        b.ne @{loader};
+        mov x0, {msg};
+        b @{info};
+        @{bind_entry}: ldr w9, [x0, #{kind}];
+        cmp w9, #3;
+        b.ne @{binding};
+        b @{setter};
+    );
+    let (bytes, layout) = c.encode(start)?;
+    out.push(crate::image::arm64::padded(image, start..end, bytes)?);
+    for (pc, label) in [(b[at].ip(), build), (b[bind].ip(), bind_entry)] {
+        let to = layout.label_ip(label).ok_or("缺少预览分派入口")?;
         out.push(crate::image::arm64::call_patch(image, pc, to)?);
     }
     Ok(out)
 }
 
-#[allow(clippy::useless_conversion)]
 pub(super) fn click(
     image: &Image<'_>,
     refs: &References,
@@ -295,11 +297,8 @@ pub(super) fn click(
     {
         return Err("预览类型没有沿用上一判断结果".into());
     }
-    let mut c = Assembler::new(start as usize);
-    dynasm!(c; .arch aarch64
-        ; cmp w0, 22
-        ; b.eq extern accepted as usize
-    );
+    let mut c = Block::new();
+    aarch64!(c; cmp w0, #22; b.eq @{accepted};);
     out.push(patch(image, start..db[ref_button].ip(), c)?);
     let range = image.function(handler)?.ok_or("找不到图片点击函数")?;
     let b = instructions(image, &range)?;
@@ -327,7 +326,7 @@ pub(super) fn click(
             .collect(),
         "点击预览分派",
     )?;
-    let this = b[i - 2].reg(1).ok_or("聊天项接收者")?;
+    let this = b[i - 2].register(1).ok_or("聊天项接收者")?;
     let report = b[i + 1..]
         .iter()
         .position(|op| op.call_target().is_some())
@@ -397,22 +396,22 @@ pub(super) fn click(
         })
         .ok_or("找不到点击返回检查")?;
     let start = b[i + 1].ip();
-    let mut c = Assembler::new(start as usize);
-    dynasm!(c; .arch aarch64
-        ; ldr w8, [X(this), kind as u32]
-        ; cmp w8, 22
-        ; b.eq extern ep as usize
+    let mut c = Block::new();
+    aarch64!(c;
+        ldr w8, [{this}, #{kind}];
+        cmp w8, #22;
+        b.eq @{ep};
     );
     for op in ctor {
-        c.push_u32(op.word());
+        c.push(op);
     }
     let target = b[report]
         .instruction()
         .branch_target()
         .ok_or("找不到图片查看记录")?;
-    dynasm!(c; .arch aarch64; bl extern target as usize);
-    string.address(&mut c, 0);
-    dynasm!(c; .arch aarch64; bl extern drop as usize);
+    aarch64!(c; bl @{target};);
+    string.address(&mut c, Register::X0)?;
+    aarch64!(c; bl @{drop};);
     out.push(patch(image, start..after, c)?);
     let sites = image.exception_sites(range.start)?;
     let s = sites

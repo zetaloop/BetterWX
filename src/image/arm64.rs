@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
+use niceasm::aarch64;
 use niceasm::aarch64::{
     Block, Code, Condition, Decoder, EntryMap, FlowKind, Mnemonic, Offset, Operand, Record,
     Register, RegisterClass, Storage, Writeback,
@@ -11,8 +11,6 @@ use crate::{Result, feature::Edit};
 
 mod analysis;
 pub(super) use analysis::{Analysis, analyze, literal};
-
-pub type Assembler = VecAssembler<Aarch64Relocation>;
 
 pub trait Op {
     fn mnemonic(&self) -> Mnemonic;
@@ -236,31 +234,42 @@ impl Slot {
         }
     }
 
-    #[allow(clippy::useless_conversion)]
-    pub fn address(self, code: &mut Assembler, destination: u8) {
-        if self.offset < 0 {
-            dynasm!(code; .arch aarch64; sub XSP(destination), XSP(self.base), -self.offset as u32);
+    pub fn base(self) -> Result<Register> {
+        if self.base == 31 {
+            Ok(Register::SP)
         } else {
-            dynasm!(code; .arch aarch64; add XSP(destination), XSP(self.base), self.offset as u32);
+            Register::new(RegisterClass::X, self.base).ok_or_else(|| "无效的基址寄存器".into())
         }
     }
 
-    #[allow(clippy::useless_conversion)]
-    pub fn load(self, code: &mut Assembler, destination: u8) {
+    pub fn address(self, code: &mut Block<'_>, dest: Register) -> Result<()> {
+        let base = self.base()?;
         if self.offset < 0 {
-            dynasm!(code; .arch aarch64; ldur X(destination), [XSP(self.base), self.offset as i32]);
+            aarch64!(code; sub {dest}, {base}, #{-self.offset};);
         } else {
-            dynasm!(code; .arch aarch64; ldr X(destination), [XSP(self.base), self.offset as u32]);
+            aarch64!(code; add {dest}, {base}, #{self.offset};);
         }
+        Ok(())
     }
 
-    #[allow(clippy::useless_conversion)]
-    pub fn store(self, code: &mut Assembler, source: u8) {
+    pub fn load(self, code: &mut Block<'_>, dest: Register) -> Result<()> {
+        let base = self.base()?;
         if self.offset < 0 {
-            dynasm!(code; .arch aarch64; stur X(source), [XSP(self.base), self.offset as i32]);
+            aarch64!(code; ldur {dest}, [{base}, #{self.offset}];);
         } else {
-            dynasm!(code; .arch aarch64; str X(source), [XSP(self.base), self.offset as u32]);
+            aarch64!(code; ldr {dest}, [{base}, #{self.offset}];);
         }
+        Ok(())
+    }
+
+    pub fn store(self, code: &mut Block<'_>, source: Register) -> Result<()> {
+        let base = self.base()?;
+        if self.offset < 0 {
+            aarch64!(code; stur {source}, [{base}, #{self.offset}];);
+        } else {
+            aarch64!(code; str {source}, [{base}, #{self.offset}];);
+        }
+        Ok(())
     }
 }
 
@@ -300,7 +309,7 @@ pub fn reencode(
         labels
             .targets(address)
             .find_map(|target| match target {
-                niceasm::aarch64::Target::Label(label, 0) => layout.label_ip(label),
+                aarch64::Target::Label(label, 0) => layout.label_ip(label),
                 _ => None,
             })
             .ok_or_else(|| format!("找不到异常位置对应的指令 {address:x}").into())
@@ -315,8 +324,9 @@ pub fn reencode(
     Ok((bytes, sites))
 }
 
-pub fn patch(image: &Image<'_>, range: Range<u64>, code: Assembler) -> Result<Edit> {
-    padded(image, range, code.finalize()?)
+pub fn patch(image: &Image<'_>, range: Range<u64>, code: Block<'_>) -> Result<Edit> {
+    let (bytes, _) = code.encode(range.start)?;
+    padded(image, range, bytes)
 }
 
 pub fn padded(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
@@ -330,7 +340,7 @@ pub fn padded(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Resul
         .into());
     }
     if bytes.len() < size {
-        let nop = niceasm::aarch64::assemble(Mnemonic::NOP, &[], 0)?.to_le_bytes();
+        let nop = aarch64::assemble(Mnemonic::NOP, &[], 0)?.to_le_bytes();
         while bytes.len() < size {
             bytes.extend_from_slice(&nop);
         }
@@ -343,8 +353,8 @@ pub fn padded(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Resul
 }
 
 pub fn call_patch(image: &Image<'_>, address: u64, target: u64) -> Result<Edit> {
-    let mut code = Assembler::new(address as usize);
-    dynasm!(code; .arch aarch64; bl extern target as usize);
+    let mut code = Block::new();
+    code.branch(Mnemonic::BL, target);
     patch(image, address..address + 4, code)
 }
 

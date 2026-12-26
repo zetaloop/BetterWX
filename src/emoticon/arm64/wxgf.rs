@@ -1,4 +1,4 @@
-use super::body::{address, rewrite};
+use super::body::rewrite;
 use super::*;
 use crate::image::arm64::{Op, argument, instructions, pointer};
 use niceasm::{
@@ -130,7 +130,7 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
             return Ok(Some(init + 3));
         }
         if i == start {
-            address(code, slot, Register::X0)?;
+            slot.address(code, Register::X0)?;
             let skip = labels.targets(skip).next().ok_or("缺少编码返回")?;
             aarch64!(code; bl @{drop}; b @{skip};);
             return Ok(Some(idx + 6));
@@ -212,7 +212,7 @@ pub(super) fn convert(image: &Image<'_>, f: &Range<u64>, encoder: u64) -> Result
             return Ok(Some(addref + 2));
         }
         if i == arg {
-            address(code, src, Register::X0)?;
+            src.address(code, Register::X0)?;
             return Ok(Some(i + 1));
         }
         if i == mode {
