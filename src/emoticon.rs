@@ -136,13 +136,9 @@ fn preview_route(
         progress.check()?;
         for r in callers(references, target) {
             let edge = match image.architecture() {
-                object::Architecture::X86_64 => image.instructions(&r)?.iter().any(|op| {
-                    matches!(
-                        op.mnemonic(),
-                        iced_x86::Mnemonic::Call | iced_x86::Mnemonic::Jmp
-                    ) && op.op0_kind() == iced_x86::OpKind::NearBranch64
-                        && op.near_branch_target() == target
-                }),
+                object::Architecture::X86_64 => crate::image::x64::decoder(image, &r)?
+                    .flatten()
+                    .any(|i| !i.flow().conditional && i.near_branch_target() == Some(target)),
                 object::Architecture::Aarch64 => crate::image::arm64::instructions(image, &r)?
                     .iter()
                     .any(|op| {

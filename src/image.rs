@@ -189,14 +189,6 @@ pub fn argument(body: &[Instruction], index: usize, register: Register) -> Resul
         .ok_or_else(|| format!("找不到参数寄存器 {register:?}").into())
 }
 
-pub fn literal(body: &[Instruction], index: usize, register: Register) -> Result<u64> {
-    let argument = argument(body, index, register)?;
-    if argument.mnemonic() != Mnemonic::Lea || !argument.is_ip_rel_memory_operand() {
-        return Err("参数不是静态地址".into());
-    }
-    Ok(argument.ip_rel_memory_address())
-}
-
 fn format(instructions: impl IntoIterator<Item = Instruction>) -> String {
     let mut formatter = FastFormatter::new();
     instructions

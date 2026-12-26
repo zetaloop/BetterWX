@@ -6,91 +6,64 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
-    code_asm::{
-        AsmMemoryOperand, CodeAssembler, al, bl, byte_ptr, dword_ptr, eax, ebx, ecx, edx, esi, ptr,
-        qword_ptr, r8, r8d, r9, r9b, r9d, r12, r14, rax, rbp, rbx, rcx, rdi, rdx, rsi, word_ptr,
-        xmm0, xmm6,
+use niceasm::{
+    x86,
+    x86::{
+        Bitness::Bits64, Block, Code, Decoder, EntryMap, FlowKind, Instruction, Mnemonic, Record,
+        Register as R, RegisterClass,
     },
 };
 
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, References, argument, calls, literal},
+    image::{
+        Image, References,
+        x64::{self, Op, argument, calls, instructions, literal},
+    },
     progress::Progress,
 };
 
 use super::{
     BUFFER, CLICK, CONSTRUCT, CONVERT, COPY, DOWNLOAD, EXPORT, EXTENSION, EXTRA, FORMAT, Functions,
-    IMAGE_COPY, INFO, MENU, Native, PREVIEW, READ, RECORD, SYNC_READ, TEMP, WRITE, pointed, rtti,
-    slots, table, tables, unique,
+    IMAGE_COPY, INFO, MENU, Native, PREVIEW, READ, RECORD, SYNC_READ, TEMP, WRITE, callers,
+    pointed, rtti, slots, table, tables, unique,
 };
 
-struct Body<'a, 'b> {
-    image: &'a Image<'b>,
-    function: Range<u64>,
-    original: Vec<Instruction>,
-    instructions: Vec<Instruction>,
-    cursor: u64,
+fn rewrite(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    body: &[Record],
+    mut change: impl FnMut(usize, &mut Block, &EntryMap) -> Result<Option<usize>>,
+) -> Result<Vec<Edit>> {
+    let mut code = Block::new(Bits64);
+    let labels = code.map_entries(body);
+    let prologue = function.start + image.prologue(function)? as u64;
+    let mut next = 0;
+    for (i, op) in body.iter().enumerate() {
+        code.place(labels.label(i));
+        if i < next {
+            continue;
+        }
+        if let Some(end) = change(i, &mut code, &labels)? {
+            next = end;
+        } else if op.ip() < prologue || op.instruction().mnemonic() != Mnemonic::NOP {
+            x64::emit(&mut code, &labels, op);
+        }
+    }
+    x64::reencode(image, function, &labels, code.encode(function.start)?)
 }
 
-impl<'a, 'b> Body<'a, 'b> {
-    fn new(image: &'a Image<'b>, function: &Range<u64>) -> Result<Self> {
-        let original = image.instructions(function)?;
-        Ok(Self {
-            image,
-            function: function.clone(),
-            instructions: original.clone(),
-            original,
-            cursor: image.end(),
-        })
-    }
+fn branch_target(op: &Record) -> Result<u64> {
+    op.instruction()
+        .near_branch_target()
+        .ok_or_else(|| "找不到分支目标".into())
+}
 
-    fn replace(&mut self, range: Range<usize>, code: &mut CodeAssembler) -> Result<()> {
-        let address = self.original[range.start].ip();
-        let end = if range.end == self.original.len() {
-            self.function.end
-        } else {
-            self.original[range.end].ip()
-        };
-        code.add_instruction(Instruction::with(Code::Zero_bytes))?;
-        let bytes = code.assemble(self.cursor)?;
-        let mut added = Decoder::with_ip(64, &bytes, self.cursor, DecoderOptions::NONE)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut end_label = Instruction::with(Code::Zero_bytes);
-        end_label.set_ip(self.cursor + bytes.len() as u64);
-        added.push(end_label);
-        self.cursor += bytes.len() as u64 + 1;
-        for instruction in &mut self.instructions {
-            if address <= instruction.ip() && instruction.ip() < end {
-                let ip = instruction.ip();
-                *instruction = Instruction::with(Code::Zero_bytes);
-                instruction.set_ip(ip);
-            }
-        }
-        let index = self
-            .instructions
-            .iter()
-            .position(|instruction| instruction.ip() == address)
-            .ok_or("找不到待替换指令")?;
-        self.instructions.splice(index + 1..index + 1, added);
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<Vec<Edit>> {
-        let prologue = self.function.start + self.image.prologue(&self.function)? as u64;
-        for instruction in &mut self.instructions {
-            if instruction.ip() >= prologue && instruction.mnemonic() == Mnemonic::Nop {
-                let ip = instruction.ip();
-                *instruction = Instruction::with(Code::Zero_bytes);
-                instruction.set_ip(ip);
-            }
-        }
-        self.image.reencode(&self.function, &self.instructions)
-    }
+fn stack(op: &Record) -> Option<i64> {
+    op.memory()
+        .filter(|m| m.base == R::RBP && m.index == R::INVALID)
+        .map(|m| m.displacement)
 }
 
 fn function(image: &Image<'_>, address: u64) -> Result<Range<u64>> {
@@ -100,7 +73,7 @@ fn function(image: &Image<'_>, address: u64) -> Result<Range<u64>> {
         .ok_or_else(|| format!("找不到函数：{address:#x}").into())
 }
 
-fn call(body: &[Instruction], target: u64) -> Result<usize> {
+fn call(body: &[Record], target: u64) -> Result<usize> {
     unique(
         calls(body)
             .filter_map(|(index, address)| (address == target).then_some(index))
@@ -109,47 +82,39 @@ fn call(body: &[Instruction], target: u64) -> Result<usize> {
     )
 }
 
-fn stack_argument(body: &[Instruction], index: usize, register: Register) -> Result<i64> {
-    let argument = argument(body, index, register)?;
-    if argument.mnemonic() != Mnemonic::Lea
-        || argument.memory_base() != Register::RBP
-        || argument.memory_index() != Register::None
-    {
-        return Err("无法识别参数的栈位置".into());
-    }
-    Ok(argument.memory_displacement64() as i64)
+fn stack_argument(body: &[Record], index: usize, register: R) -> Result<i64> {
+    let op = argument(body, index, register)?;
+    stack(op)
+        .filter(|_| op.instruction().mnemonic() == Mnemonic::LEA)
+        .ok_or_else(|| "无法识别参数的栈位置".into())
 }
 
-fn saved(body: &[Instruction], register: Register) -> Result<Register> {
+fn saved(body: &[Record], register: R) -> Result<R> {
     unique(
         body.iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-            .filter_map(|instruction| {
-                (instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_register() == register)
-                    .then_some(instruction.op0_register())
+            .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
+            .filter_map(|op| {
+                (op.instruction().mnemonic() == Mnemonic::MOV
+                    && op.instruction().register(1) == Some(register))
+                .then_some(op.instruction().register(0)?)
             })
             .collect(),
         "对象参数保存",
     )
 }
 
-fn referenced(body: &[Instruction]) -> BTreeSet<u64> {
+fn referenced(body: &[Record]) -> BTreeSet<u64> {
     body.iter()
-        .filter(|instruction| instruction.is_ip_rel_memory_operand())
-        .map(Instruction::ip_rel_memory_address)
+        .filter_map(|op| op.instruction().ip_relative_memory_address())
         .collect()
 }
 
-use super::callers;
-
-fn cleanup(image: &Image<'_>, range: &Range<u64>, state: i32) -> Result<Vec<Instruction>> {
+fn cleanup(image: &Image<'_>, range: &Range<u64>, state: i32) -> Result<Vec<Record>> {
     let (_, target) = image
         .exception_actions(range.start)?
         .nth(usize::try_from(state)?)
         .ok_or("无法识别对象清理记录")?;
-    image.instructions(&function(image, image.base() + u64::from(target))?)
+    x64::instructions(image, &function(image, image.base() + u64::from(target))?)
 }
 
 fn containing_callback(
@@ -174,9 +139,9 @@ pub fn find(
 ) -> Result<Native> {
     let named = |name: &str| unique(found[name].values().cloned().collect(), name);
     let parameters = if image.format() == object::BinaryFormat::MachO {
-        [Register::RDI, Register::RSI, Register::RDX]
+        [R::RDI, R::RSI, R::RDX]
     } else {
-        [Register::RCX, Register::RDX, Register::R8]
+        [R::RCX, R::RDX, R::R8]
     };
     let receiver = parameters[0];
     let returned = if image.format() == object::BinaryFormat::MachO {
@@ -205,7 +170,7 @@ pub fn find(
             "回调所属函数",
         )?
     };
-    let copy_body = image.instructions(&copy)?;
+    let copy_body = x64::instructions(image, &copy)?;
     let copied: BTreeSet<_> = calls(&copy_body).map(|(_, target)| target).collect();
     let mut schedules = Vec::new();
     for function in found[EXPORT].values() {
@@ -220,44 +185,44 @@ pub fn find(
     let message_field = unique(
         copy_body
             .iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-            .filter_map(|instruction| {
-                if instruction.code() == Code::Lea_r64_m && instruction.memory_base() == receiver {
-                    Some(instruction.memory_displacement64() as i64)
-                } else if instruction.mnemonic() == Mnemonic::Add
-                    && instruction.op0_register() == receiver
-                    && instruction.op1_kind() == OpKind::Immediate32to64
-                {
-                    Some(instruction.immediate32to64())
-                } else {
-                    None
+            .take_while(|op| !op.instruction().flow().is_call())
+            .filter_map(|op| {
+                let inst = op.instruction();
+                match inst.mnemonic() {
+                    Mnemonic::LEA if op.memory()?.base == receiver => {
+                        Some(op.memory()?.displacement)
+                    }
+                    Mnemonic::ADD if inst.register(0) == Some(receiver) => {
+                        Some(inst.immediate(1)? as i64)
+                    }
+                    _ => None,
                 }
             })
             .collect(),
         "消息对象位置",
     )?;
-    let menu_body = image.instructions(&menu)?;
+    let menu_body = x64::instructions(image, &menu)?;
     let this = saved(&menu_body, receiver)?;
     let (size, check) = if image.format() == object::BinaryFormat::MachO {
-        (16, Mnemonic::Movzx)
+        (16, Mnemonic::MOVZX)
     } else {
-        (32, Mnemonic::Cmp)
+        (32, Mnemonic::CMP)
     };
     let info_field = unique(
         menu_body
             .windows(2)
             .filter_map(|window| {
-                (window[0].code() == Code::Mov_r64_rm64
-                    && window[0].memory_base() == this
-                    && window[1].mnemonic() == check
-                    && window[1].memory_base() == window[0].op0_register()
-                    && window[1].memory_displacement64() == size)
-                    .then_some(window[0].memory_displacement64() as i64)
+                (window[0].instruction().code() == Code::MOV_GPR64_RM64
+                    && window[0].memory().map(|m| m.base) == Some(this)
+                    && window[1].instruction().mnemonic() == check
+                    && window[1].memory().map(|m| m.base) == window[0].instruction().register(0)
+                    && window[1].memory().map(|m| m.displacement) == Some(size))
+                .then_some(window[0].memory()?.displacement)
             })
             .collect(),
         "表情信息位置",
     )?;
-    let constructor = image.instructions(&construct)?;
+    let constructor = x64::instructions(image, &construct)?;
     let this = saved(&constructor, receiver)?;
     let info = unique(
         calls(&constructor)
@@ -265,12 +230,11 @@ pub fn find(
                 argument(&constructor, index, receiver)
                     .ok()
                     .filter(|argument| {
-                        (argument.mnemonic() == Mnemonic::Lea
-                            && argument.memory_base() == this
-                            && argument.memory_displacement64() as i64 == info_field)
-                            || (argument.mnemonic() == Mnemonic::Add
-                                && argument.op1_kind() == OpKind::Immediate32to64
-                                && argument.immediate32to64() == info_field)
+                        (argument.instruction().mnemonic() == Mnemonic::LEA
+                            && argument.memory().map(|m| m.base) == Some(this)
+                            && argument.memory().map(|m| m.displacement) == Some(info_field))
+                            || (argument.instruction().mnemonic() == Mnemonic::ADD
+                                && argument.instruction().immediate(1) == Some(info_field as u64))
                     })
                     .map(|_| target)
             })
@@ -289,15 +253,15 @@ pub fn find(
         "消息表情信息构造",
     )?;
     let mut workers = BTreeMap::new();
-    for address in referenced(&image.instructions(&schedule)?) {
+    for address in referenced(&x64::instructions(image, &schedule)?) {
         if let Ok(function) = function(image, address)
-            && calls(&image.instructions(&function)?).any(|(_, target)| target == extension)
+            && calls(&x64::instructions(image, &function)?).any(|(_, target)| target == extension)
         {
             workers.insert(function.start, function);
         }
     }
     let worker = unique(workers.into_values().collect(), "资源复制工作函数")?;
-    let worker_body = image.instructions(&worker)?;
+    let worker_body = x64::instructions(image, &worker)?;
     let temporary = &found[TEMP];
     let filename = unique(
         calls(&worker_body)
@@ -318,13 +282,14 @@ pub fn find(
         "资源路径文字转换",
     )?;
     let convert = named(CONVERT)?;
-    let convert_body = image.instructions(&convert)?;
+    let convert_body = x64::instructions(image, &convert)?;
     let encoder = unique(
         calls(&convert_body)
             .filter_map(|(index, target)| {
                 argument(&convert_body, index, parameters[2])
                     .is_ok_and(|argument| {
-                        argument.code() == Code::Mov_r32_imm32 && argument.immediate32() == 3
+                        argument.instruction().code() == Code::MOV_GPR32_IMM32
+                            && argument.instruction().immediate(1) == Some(3)
                     })
                     .then_some(target)
             })
@@ -334,31 +299,31 @@ pub fn find(
     let encoder = function(image, encoder)?;
     let data_destroy = if image.format() == object::BinaryFormat::MachO {
         let mut destructors = BTreeSet::new();
-        for (_, target) in calls(&image.instructions(&encoder)?) {
+        for (_, target) in calls(&x64::instructions(image, &encoder)?) {
             let Ok(function) = function(image, target) else {
                 continue;
             };
-            let body = image.instructions(&function)?;
+            let body = x64::instructions(image, &function)?;
             let Some(owner) = body
                 .iter()
-                .take_while(|op| op.mnemonic() != Mnemonic::Call)
+                .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
                 .find(|op| {
-                    op.code() == Code::Mov_r64_rm64
-                        && op.memory_base() == receiver
-                        && op.memory_displacement64() == 0
+                    op.instruction().code() == Code::MOV_GPR64_RM64
+                        && op.memory().map(|m| m.base) == Some(receiver)
+                        && op.memory().map(|m| m.displacement) == Some(0)
                 })
             else {
                 continue;
             };
             if body.iter().any(|op| {
-                op.has_lock_prefix()
-                    && matches!(op.mnemonic(), Mnemonic::Dec | Mnemonic::Sub)
-                    && op.memory_base() == owner.op0_register()
-                    && op.memory_displacement64() == 0
+                op.instruction().modifiers().lock
+                    && matches!(op.instruction().mnemonic(), Mnemonic::DEC | Mnemonic::SUB)
+                    && op.memory().map(|m| m.base) == owner.instruction().register(0)
+                    && op.memory().map(|m| m.displacement) == Some(0)
             }) && !body.iter().any(|op| {
-                op.mnemonic() == Mnemonic::Mov
-                    && op.op0_kind() == OpKind::Memory
-                    && !matches!(op.memory_base(), Register::RBP | Register::RSP)
+                op.instruction().mnemonic() == Mnemonic::MOV
+                    && op.instruction().memory_operand_index() == Some(0)
+                    && !matches!(op.memory().map(|m| m.base), Some(R::RBP | R::RSP))
             }) {
                 destructors.insert(target);
             }
@@ -378,12 +343,16 @@ pub fn find(
             .windows(2)
             .enumerate()
             .filter_map(|(index, window)| {
-                (window[0].mnemonic() == Mnemonic::Test
-                    && window[0].op0_register() == Register::AL
-                    && window[0].op1_register() == Register::AL
-                    && window[1].mnemonic() == Mnemonic::Je
-                    && window[1].near_branch_target() > worker_body[format_call].ip()
-                    && window[1].near_branch_target() < worker_body[filename_call].ip())
+                (window[0].instruction().mnemonic() == Mnemonic::TEST
+                    && window[0].instruction().register(0) == Some(R::AL)
+                    && window[0].instruction().register(1) == Some(R::AL)
+                    && window[1].instruction().mnemonic() == Mnemonic::JZ
+                    && window[1]
+                        .instruction()
+                        .near_branch_target()
+                        .is_some_and(|t| {
+                            worker_body[format_call].ip() < t && t < worker_body[filename_call].ip()
+                        }))
                 .then_some(index)
             })
             .collect(),
@@ -395,7 +364,7 @@ pub fn find(
     let (delegate, preview, loader) =
         super::preview_route(image, references, named(RECORD)?.start, loader, progress)?;
     let file_menu = unique(callers(references, named(DOWNLOAD)?.start), "文件消息菜单")?;
-    let file_body = image.instructions(&file_menu)?;
+    let file_body = x64::instructions(image, &file_menu)?;
     let mut copy_tables = Vec::new();
     for table in tables(image, referenced(&file_body))? {
         let offset = if image.format() == object::BinaryFormat::MachO {
@@ -405,7 +374,7 @@ pub fn find(
         };
         let method = pointed(image, table + offset)?;
         if let Ok(function) = function(image, method)
-            && calls(&image.instructions(&function)?).any(|(_, target)| target == copy.start)
+            && calls(&x64::instructions(image, &function)?).any(|(_, target)| target == copy.start)
         {
             copy_tables.push(table);
         }
@@ -415,10 +384,8 @@ pub fn find(
         file_body
             .iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.is_ip_rel_memory_operand()
-                    && instruction.ip_rel_memory_address() == copy_table)
-                    .then_some(index)
+            .filter_map(|(index, op)| {
+                (op.instruction().ip_relative_memory_address() == Some(copy_table)).then_some(index)
             })
             .collect(),
         "复制菜单回调构造",
@@ -428,16 +395,16 @@ pub fn find(
             calls(&file_body[..table_index])
                 .filter_map(|(index, _)| {
                     let next = file_body[index + 1..table_index].iter().find(|op| {
-                        op.mnemonic() != Mnemonic::Nop
-                            && !(op.mnemonic() == Mnemonic::Mov
-                                && op.op0_kind() == OpKind::Register
-                                && op.op0_register() != Register::RAX
-                                && op.op1_register() == Register::RAX)
+                        op.instruction().mnemonic() != Mnemonic::NOP
+                            && !(op.instruction().mnemonic() == Mnemonic::MOV
+                                && op.instruction().register(0).is_some()
+                                && op.instruction().register(0) != Some(R::RAX)
+                                && op.instruction().register(1) == Some(R::RAX))
                     })?;
-                    (next.mnemonic() == Mnemonic::Test
-                        && next.op0_register() == Register::RAX
-                        && next.op1_register() == Register::RAX)
-                        .then_some(index)
+                    (next.instruction().mnemonic() == Mnemonic::TEST
+                        && next.instruction().register(0) == Some(R::RAX)
+                        && next.instruction().register(1) == Some(R::RAX))
+                    .then_some(index)
                 })
                 .collect(),
             "复制菜单文字",
@@ -446,7 +413,7 @@ pub fn find(
             .next_back()
             .ok_or("找不到复制菜单条件")?
             .1;
-        (file_body[text].near_branch_target(), blocked)
+        (branch_target(&file_body[text])?, blocked)
     } else {
         (
             calls(&file_body[table_index..])
@@ -459,7 +426,7 @@ pub fn find(
                 .1,
         )
     };
-    let wrapper = image.instructions(&named(BUFFER)?)?;
+    let wrapper = x64::instructions(image, &named(BUFFER)?)?;
     let readers = &found[READ];
     let (read_call, read) = unique(
         calls(&wrapper)
@@ -478,24 +445,17 @@ pub fn find(
             .collect(),
         "表情密钥获取",
     )?;
-    let read_body = image.instructions(&readers[&read])?;
+    let read_body = x64::instructions(image, &readers[&read])?;
     let mut caches: BTreeMap<u64, BTreeSet<bool>> = BTreeMap::new();
     for (index, target) in calls(&read_body) {
         let Ok(value) = argument(&read_body, index, parameters[2]) else {
             continue;
         };
-        let value = if value.mnemonic() == Mnemonic::Xor
-            && value.op0_register() == value.op1_register()
-        {
-            Some(false)
-        } else if value.mnemonic() == Mnemonic::Mov {
-            match value.op1_kind() {
-                OpKind::Immediate8 if value.immediate8() <= 1 => Some(value.immediate8() != 0),
-                OpKind::Immediate32 if value.immediate32() <= 1 => Some(value.immediate32() != 0),
-                _ => None,
-            }
-        } else {
-            None
+        let inst = value.instruction();
+        let value = match inst.mnemonic() {
+            Mnemonic::XOR if inst.register(0) == inst.register(1) => Some(false),
+            Mnemonic::MOV => inst.immediate(1).filter(|&n| n <= 1).map(|n| n != 0),
+            _ => None,
         };
         if let Some(value) = value {
             caches.entry(target).or_default().insert(value);
@@ -509,7 +469,7 @@ pub fn find(
         "表情缓存路径",
     )?;
     let metadata = named(INFO)?;
-    let info_body = image.instructions(&metadata)?;
+    let info_body = x64::instructions(image, &metadata)?;
     let text = image
         .sections()?
         .into_iter()
@@ -527,12 +487,15 @@ pub fn find(
             let Ok(method) = function(image, method) else {
                 continue;
             };
-            let body = image.instructions(&method)?;
+            let body = x64::decoder(image, &method)?
+                .records()
+                .map_while(std::result::Result::ok)
+                .collect::<Vec<_>>();
             if calls(&body).filter(|(_, target)| *target == cache).count() == 1
-                && body.iter().any(|instruction| {
-                    instruction.code() == Code::Call_rm64
-                        && instruction.op0_kind() == OpKind::Memory
-                        && !instruction.is_ip_rel_memory_operand()
+                && body.iter().any(|op| {
+                    op.instruction().code() == Code::CALL_NEAR_RM64
+                        && op.instruction().memory_operand_index() == Some(0)
+                        && op.instruction().ip_relative_memory_address().is_none()
                 })
             {
                 paths.insert(method.start);
@@ -540,17 +503,17 @@ pub fn find(
         }
     }
     let path = unique(paths.into_iter().collect(), "可用表情缓存路径")?;
-    let path_body = image.instructions(&function(image, path)?)?;
+    let path_body = x64::instructions(image, &function(image, path)?)?;
     let exists = unique(
         calls(&path_body)
             .filter_map(|(index, target)| {
                 path_body[index + 1..]
                     .iter()
-                    .find(|instruction| instruction.mnemonic() != Mnemonic::Nop)
-                    .filter(|instruction| {
-                        instruction.mnemonic() == Mnemonic::Test
-                            && instruction.op0_register() == Register::AL
-                            && instruction.op1_register() == Register::AL
+                    .find(|op| op.instruction().mnemonic() != Mnemonic::NOP)
+                    .filter(|op| {
+                        op.instruction().mnemonic() == Mnemonic::TEST
+                            && op.instruction().register(0) == Some(R::AL)
+                            && op.instruction().register(1) == Some(R::AL)
                     })
                     .map(|_| target)
             })
@@ -566,7 +529,8 @@ pub fn find(
                 calls(&worker_body)
                     .filter_map(|(index, _)| {
                         (argument(&worker_body, index, parameters[2]).is_ok_and(|op| {
-                            op.code() == Code::Mov_r32_imm32 && op.immediate32() == 7
+                            op.instruction().code() == Code::MOV_GPR32_IMM32
+                                && op.instruction().immediate(1) == Some(7)
                         }) && stack_argument(&worker_body, index, parameters[1])
                             .is_ok_and(|slot| slot == destination))
                         .then_some(index)
@@ -574,7 +538,7 @@ pub fn find(
                     .collect(),
                 "原生资源复制调用",
             )?;
-            let formats = stack_argument(&worker_body, copied, Register::R9)?;
+            let formats = stack_argument(&worker_body, copied, R::R9)?;
             let landing = image
                 .exception_sites(worker.start)?
                 .into_iter()
@@ -596,29 +560,24 @@ pub fn find(
                 if !seen.insert(index) {
                     continue;
                 }
-                let op = worker_body[index];
-                if op.code() == Code::Call_rel32_64 {
-                    if resume.contains(&op.near_branch_target()) {
+                let op = &worker_body[index];
+                if let Some(target) = op.call_target() {
+                    if resume.contains(&target) {
                         continue;
                     }
                     if let Ok(slot) = stack_argument(&worker_body, index, receiver) {
-                        destructors.insert((slot, op.near_branch_target()));
+                        destructors.insert((slot, target));
                     }
                 }
-                if matches!(
-                    op.flow_control(),
-                    FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
-                ) && worker.contains(&op.near_branch_target())
+                let inst = op.instruction();
+                let flow = inst.flow();
+                if flow.is_jump()
+                    && let Some(target) = inst.near_branch_target().filter(|t| worker.contains(t))
                 {
-                    pending.push(position(&worker_body, op.near_branch_target())?);
+                    pending.push(position(&worker_body, target)?);
                 }
-                if matches!(
-                    op.flow_control(),
-                    FlowControl::Next
-                        | FlowControl::Call
-                        | FlowControl::IndirectCall
-                        | FlowControl::ConditionalBranch
-                ) && index + 1 < worker_body.len()
+                if (flow.kind == FlowKind::Next || flow.is_call() || flow.conditional)
+                    && index + 1 < worker_body.len()
                 {
                     pending.push(index + 1);
                 }
@@ -663,11 +622,11 @@ pub fn find(
                     .filter_map(|(index, _)| {
                         worker_body[index + 1..]
                             .iter()
-                            .find(|instruction| instruction.mnemonic() != Mnemonic::Nop)
-                            .filter(|instruction| {
-                                instruction.mnemonic() == Mnemonic::Mov
-                                    && instruction.op0_register() == Register::EBX
-                                    && instruction.op1_register() == Register::EAX
+                            .find(|op| op.instruction().mnemonic() != Mnemonic::NOP)
+                            .filter(|op| {
+                                op.instruction().mnemonic() == Mnemonic::MOV
+                                    && op.instruction().register(0) == Some(R::EBX)
+                                    && op.instruction().register(1) == Some(R::EAX)
                             })
                             .map(|_| worker_body[index].ip())
                     })
@@ -699,21 +658,26 @@ pub fn find(
             (string_destroy, shared_destroy, path_destroy, set_destroy)
         };
     let mut formats = BTreeSet::new();
-    for (_, target) in calls(&image.instructions(&named(FORMAT)?)?) {
+    for (_, target) in calls(&x64::instructions(image, &named(FORMAT)?)?) {
         let Ok(function) = function(image, target) else {
             continue;
         };
-        let header = image.instructions(&function)?;
-        if header.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && instruction.op1_kind() == OpKind::Immediate32
-                && instruction.immediate32() == 0xff
-        }) && header.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_displacement64() == 1
-                && instruction.op1_kind() == OpKind::Immediate8
-                && instruction.immediate8() == 0xd8
+        let header = x64::decoder(image, &function)?
+            .records()
+            .map_while(std::result::Result::ok)
+            .collect::<Vec<_>>();
+        if header.iter().any(|op| {
+            op.instruction().mnemonic() == Mnemonic::CMP
+                && op.instruction().immediate(1) == Some(0xff)
+        }) && header.iter().any(|op| {
+            op.instruction().mnemonic() == Mnemonic::CMP
+                && op
+                    .memory()
+                    .is_some_and(|m| m.size == 1 && m.displacement == 1)
+                && op
+                    .instruction()
+                    .immediate(1)
+                    .is_some_and(|n| n as u8 == 0xd8)
         }) {
             formats.insert(target);
         }
@@ -726,23 +690,27 @@ pub fn find(
         16
     };
     for function in found[WRITE].values().cloned() {
-        let body = image.instructions(&function)?;
+        let body = x64::instructions(image, &function)?;
         let Ok(buffer) = saved(&body, parameters[1]) else {
             continue;
         };
         if body
             .iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-            .any(|instruction| {
-                instruction.code() == Code::Mov_rm32_r32
-                    && instruction.memory_base() == Register::RBP
-                    && instruction.op1_register().full_register() == parameters[2]
+            .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
+            .any(|op| {
+                op.instruction().code() == Code::MOV_RM32_GPR32
+                    && op.memory().map(|m| m.base) == Some(R::RBP)
+                    && op.instruction().register(1).map(|r| r.enclosing(Bits64))
+                        == Some(parameters[2])
             })
-            && body.iter().any(|instruction| {
-                matches!(instruction.code(), Code::Mov_r32_rm32 | Code::Mov_r64_rm64)
-                    && instruction.op0_register().full_register() == parameters[2]
-                    && instruction.memory_base() == buffer
-                    && instruction.memory_displacement64() == length
+            && body.iter().any(|op| {
+                matches!(
+                    op.instruction().code(),
+                    Code::MOV_GPR32_RM32 | Code::MOV_GPR64_RM64
+                ) && op.instruction().register(0).map(|r| r.enclosing(Bits64))
+                    == Some(parameters[2])
+                    && op.memory().map(|m| m.base) == Some(buffer)
+                    && op.memory().map(|m| m.displacement) == Some(length)
             })
         {
             writes.push(function.start);
@@ -758,9 +726,9 @@ pub fn find(
         }
     }
     let (from, to, adjustment) = if image.format() == object::BinaryFormat::MachO {
-        (Register::RSI, Register::RDX, Register::ECX)
+        (R::RSI, R::RDX, R::ECX)
     } else {
-        (Register::R8, Register::R9, Register::EDX)
+        (R::R8, R::R9, R::EDX)
     };
     let casts = calls(&info_body)
         .filter_map(|(index, target)| {
@@ -768,8 +736,9 @@ pub fn find(
             let destination = literal(&info_body, index, to).ok()?;
             let zero = argument(&info_body, index, adjustment).ok()?;
             (extra_types.contains(&destination)
-                && zero.mnemonic() == Mnemonic::Xor
-                && zero.op1_register().full_register() == adjustment.full_register())
+                && zero.instruction().mnemonic() == Mnemonic::XOR
+                && zero.instruction().register(1).map(|r| r.enclosing(Bits64))
+                    == Some(adjustment.enclosing(Bits64)))
             .then_some((target, source))
         })
         .collect::<BTreeSet<_>>();
@@ -789,7 +758,10 @@ pub fn find(
         .collect();
     let mut getters = Vec::new();
     for candidate in candidates.into_values() {
-        let body = image.instructions(&candidate)?;
+        let body = x64::decoder(image, &candidate)?
+            .records()
+            .map_while(std::result::Result::ok)
+            .collect::<Vec<_>>();
         if calls(&body).next().map(|(_, target)| target) != Some(cast) {
             continue;
         }
@@ -847,28 +819,31 @@ pub fn find(
     })
 }
 
-fn position(body: &[Instruction], address: u64) -> Result<usize> {
-    body.iter()
-        .position(|instruction| instruction.ip() == address)
-        .ok_or_else(|| format!("找不到指令位置：{address:#x}").into())
+fn position(body: &[Record], address: u64) -> Result<usize> {
+    body.binary_search_by_key(&address, Record::ip)
+        .map_err(|_| format!("找不到指令位置：{address:#x}").into())
 }
 
-fn epilogue(body: &[Instruction]) -> Result<usize> {
+fn epilogue(body: &[Record]) -> Result<usize> {
     let index = body
         .iter()
-        .rposition(|instruction| {
-            instruction.mnemonic() == Mnemonic::Add && instruction.op0_register() == Register::RSP
+        .rposition(|op| {
+            op.instruction().mnemonic() == Mnemonic::ADD
+                && op.instruction().register(0) == Some(R::RSP)
         })
         .ok_or("找不到函数返回位置")?;
     if index >= 4 {
         let check = &body[index - 4..index];
-        if check[0].mnemonic() == Mnemonic::Mov
-            && check[0].is_ip_rel_memory_operand()
-            && check[1].code() == Code::Mov_r64_rm64
-            && check[1].memory_base() == check[0].op0_register()
-            && check[2].mnemonic() == Mnemonic::Cmp
-            && check[2].memory_base() == Register::RBP
-            && check[3].mnemonic() == Mnemonic::Jne
+        if check[0].instruction().mnemonic() == Mnemonic::MOV
+            && check[0]
+                .instruction()
+                .ip_relative_memory_address()
+                .is_some()
+            && check[1].instruction().code() == Code::MOV_GPR64_RM64
+            && check[1].memory().map(|m| m.base) == check[0].instruction().register(0)
+            && check[2].instruction().mnemonic() == Mnemonic::CMP
+            && check[2].memory().map(|m| m.base) == Some(R::RBP)
+            && check[3].instruction().mnemonic() == Mnemonic::JNZ
         {
             return Ok(index - 4);
         }
@@ -876,42 +851,37 @@ fn epilogue(body: &[Instruction]) -> Result<usize> {
     Ok(index)
 }
 
-fn string_cleanups(
-    image: &Image<'_>,
-    body: &[Instruction],
-    slot: i64,
-) -> Result<Vec<Range<usize>>> {
+fn string_cleanups(image: &Image<'_>, body: &[Record], slot: i64) -> Result<Vec<Range<usize>>> {
     let mut result = Vec::new();
     for (index, window) in body.windows(3).enumerate() {
         let branch = if image.format() == object::BinaryFormat::Pe
-            && window[0].code() == Code::Mov_r64_rm64
-            && window[0].op0_register() == Register::RAX
-            && window[0].memory_base() == Register::RBP
-            && window[0].memory_displacement64() as i64 == slot + 24
-            && window[1].mnemonic() == Mnemonic::Cmp
-            && window[1].op0_register() == Register::RAX
-            && window[1].op1_kind() == OpKind::Immediate8to64
-            && window[1].immediate8to64() == 16
-            && window[2].mnemonic() == Mnemonic::Jb
+            && window[0].instruction().code() == Code::MOV_GPR64_RM64
+            && window[0].instruction().register(0) == Some(R::RAX)
+            && window[0].memory().map(|m| m.base) == Some(R::RBP)
+            && window[0].memory().map(|m| m.displacement) == Some(slot + 24)
+            && window[1].instruction().mnemonic() == Mnemonic::CMP
+            && window[1].instruction().register(0) == Some(R::RAX)
+            && window[1].instruction().immediate(1) == Some(16)
+            && window[2].instruction().mnemonic() == Mnemonic::JB
         {
             index + 2
         } else if image.format() == object::BinaryFormat::MachO
-            && window[0].code() == Code::Test_rm8_imm8
-            && window[0].memory_base() == Register::RBP
-            && window[0].memory_displacement64() as i64 == slot
-            && window[0].immediate8() == 1
-            && window[1].mnemonic() == Mnemonic::Je
+            && window[0].instruction().code() == Code::TEST_RM8_IMMB_F6R0
+            && window[0].memory().map(|m| m.base) == Some(R::RBP)
+            && window[0].memory().map(|m| m.displacement) == Some(slot)
+            && window[0].instruction().immediate(1) == Some(1)
+            && window[1].instruction().mnemonic() == Mnemonic::JZ
         {
             index + 1
         } else {
             continue;
         };
-        let target = body[branch].near_branch_target();
+        let target = branch_target(&body[branch])?;
         let mut end = position(body, target)?;
         if end <= index {
-            let Some(jump) = body[branch + 1..].iter().position(|instruction| {
-                instruction.mnemonic() == Mnemonic::Jmp
-                    && instruction.near_branch_target() == target
+            let Some(jump) = body[branch + 1..].iter().position(|op| {
+                op.instruction().mnemonic() == Mnemonic::JMP
+                    && op.instruction().near_branch_target() == Some(target)
             }) else {
                 continue;
             };
@@ -922,66 +892,54 @@ fn string_cleanups(
     Ok(result)
 }
 
-fn destroy(body: &mut Body<'_, '_>, range: Range<usize>, slot: i64, target: u64) -> Result<()> {
-    let mut code = CodeAssembler::new(64)?;
-    if body.image.format() == object::BinaryFormat::MachO {
-        code.lea(rdi, ptr(rbp + slot))?;
-    } else {
-        code.lea(rcx, ptr(rbp + slot))?;
-    }
-    code.call(target)?;
-    body.replace(range, &mut code)
-}
-
-fn compare(code: &mut CodeAssembler, message: AsmMemoryOperand) -> Result<()> {
-    let mut ready = code.create_label();
-    code.cmp(message + 8, 47)?;
-    code.je(ready)?;
-    code.cmp(message + 8, 49)?;
-    code.jne(ready)?;
-    code.cmp(message + 12, 8)?;
-    code.set_label(&mut ready)?;
-    Ok(())
+fn compare(code: &mut Block, message: R, offset: i64) {
+    x86!(code;
+        cmp dword [{message} + {offset + 8}], 47;
+        jz @ready;
+        cmp dword [{message} + {offset + 8}], 49;
+        jnz @ready;
+        cmp dword [{message} + {offset + 12}], 8;
+        @ready:;
+    );
 }
 
 fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.worker)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.worker)?;
     let image_check = call(&body, native.image_check)?;
     let format = call(&body, native.extension)?;
     let filename = call(&body, native.filename.start)?;
-    let suffix = stack_argument(&body, filename, Register::R8)?;
-    let destination = stack_argument(&body, filename, Register::RCX)?;
-    let temporary = stack_argument(&body, format, Register::RDX)?;
-    let formats = stack_argument(&body, format, Register::RCX)?;
+    let suffix = stack_argument(&body, filename, R::R8)?;
+    let destination = stack_argument(&body, filename, R::RCX)?;
+    let temporary = stack_argument(&body, format, R::RDX)?;
+    let formats = stack_argument(&body, format, R::RCX)?;
     let utf8 = call(&body, native.utf8)?;
-    let utf8_start = argument(&body, utf8, Register::RCX)?
+    let utf8_start = argument(&body, utf8, R::RCX)?
         .ip()
-        .min(argument(&body, utf8, Register::RDX)?.ip());
+        .min(argument(&body, utf8, R::RDX)?.ip());
     let utf8_start = position(&body, utf8_start)?;
-    let format_start = argument(&body, format, Register::RCX)?
+    let format_start = argument(&body, format, R::RCX)?
         .ip()
-        .min(argument(&body, format, Register::RDX)?.ip())
-        .min(argument(&body, format, Register::R8)?.ip());
+        .min(argument(&body, format, R::RDX)?.ip())
+        .min(argument(&body, format, R::R8)?.ip());
     let format_start = position(&body, format_start)?;
     let check = body[image_check + 1..]
         .iter()
-        .position(|instruction| {
-            instruction.mnemonic() == Mnemonic::Test
-                && instruction.op0_register() == Register::AL
-                && instruction.op1_register() == Register::AL
+        .position(|op| {
+            op.instruction().mnemonic() == Mnemonic::TEST
+                && op.instruction().register(0) == Some(R::AL)
+                && op.instruction().register(1) == Some(R::AL)
         })
         .map(|index| image_check + 1 + index)
         .ok_or("找不到图片类型检查结果")?;
-    if body[check + 1].mnemonic() != Mnemonic::Je || check + 2 >= utf8_start {
+    if body[check + 1].instruction().mnemonic() != Mnemonic::JZ || check + 2 >= utf8_start {
         return Err("无法识别图片格式处理分支".into());
     }
     for (slot, before) in [(suffix, image_check), (destination, format)] {
-        if !body[..before].iter().any(|instruction| {
-            instruction.code() == Code::Mov_rm64_imm32
-                && instruction.memory_base() == Register::RBP
-                && instruction.memory_displacement64() as i64 == slot + 24
-                && instruction.immediate32to64() == 15
+        if !body[..before].iter().any(|op| {
+            op.instruction().code() == Code::MOV_RM64_IMM32
+                && op.memory().map(|m| m.base) == Some(R::RBP)
+                && op.memory().map(|m| m.displacement) == Some(slot + 24)
+                && op.instruction().immediate(1) == Some(15)
         }) {
             return Err("无法识别图片后缀的内联存储".into());
         }
@@ -989,12 +947,12 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
     let owner = unique(
         body[..image_check]
             .iter()
-            .filter_map(|instruction| {
-                (instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_base() == Register::RBP
-                    && instruction.op1_register() == Register::RDI)
-                    .then_some(instruction.memory_displacement64() as i64)
+            .filter_map(|op| {
+                (op.instruction().mnemonic() == Mnemonic::MOV
+                    && op.instruction().memory_operand_index() == Some(0)
+                    && op.memory().map(|m| m.base) == Some(R::RBP)
+                    && op.instruction().register(1) == Some(R::RDI))
+                .then_some(op.memory()?.displacement)
             })
             .collect(),
         "资源结果对象存储",
@@ -1003,19 +961,19 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
         body[..image_check]
             .iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.mnemonic() == Mnemonic::Movups
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_base() == Register::RCX
-                    && instruction.op1_register() == Register::XMM0)
-                    .then_some(index)
+            .filter_map(|(index, op)| {
+                (op.instruction().mnemonic() == Mnemonic::MOVUPS
+                    && op.instruction().memory_operand_index() == Some(0)
+                    && op.memory().map(|m| m.base) == Some(R::RCX)
+                    && op.instruction().register(1) == Some(R::XMM0))
+                .then_some(index)
             })
             .collect(),
         "资源结果所有权转移",
     )?;
-    if body[image_check - 1].mnemonic() != Mnemonic::Mov
-        || body[image_check - 1].op0_register() != Register::RCX
-        || body[image_check - 1].op1_register() != Register::R14
+    if body[image_check - 1].instruction().mnemonic() != Mnemonic::MOV
+        || body[image_check - 1].instruction().register(0) != Some(R::RCX)
+        || body[image_check - 1].instruction().register(1) != Some(R::R14)
     {
         return Err("无法识别复制消息参数".into());
     }
@@ -1023,208 +981,31 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
     let [initial, final_cleanup] = &suffix_cleanup[..] else {
         return Err("无法识别资源后缀清理".into());
     };
-    let failed = body[final_cleanup.start].ip();
+
     let temporary_cleanup = unique(
         string_cleanups(image, &body, temporary)?,
         "资源路径文字清理",
     )?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut transfer = code.create_label();
-    let mut ready = code.create_label();
-    code.mov(esi, -1)?;
-    compare(&mut code, dword_ptr(r14))?;
-    code.jne(transfer)?;
-    code.xor(esi, esi)?;
-    code.movups(ptr(rbp + owner), xmm0)?;
-    code.jmp(ready)?;
-    code.set_label(&mut transfer)?;
-    code.add_instruction(body[zero])?;
-    code.set_label(&mut ready)?;
-    output.replace(zero..zero + 1, &mut code)?;
-
-    let mut code = CodeAssembler::new(64)?;
-    let mut prepare = code.create_label();
-    code.add_instruction(body[check])?;
-    code.jne(prepare)?;
-    code.test(esi, esi)?;
-    code.js(body[check + 1].near_branch_target())?;
-    code.set_label(&mut prepare)?;
-    output.replace(check..check + 2, &mut code)?;
-
-    let mut code = CodeAssembler::new(64)?;
-    let mut key = code.create_label();
-    let mut ready = code.create_label();
-    code.test(esi, esi)?;
-    code.jns(key)?;
-    for instruction in &body[check + 2..utf8_start] {
-        code.add_instruction(*instruction)?;
-    }
-    code.jmp(ready)?;
-    code.set_label(&mut key)?;
-    code.lea(rcx, ptr(rbp + destination))?;
-    code.call(native.key)?;
-    code.set_label(&mut ready)?;
-    output.replace(check + 2..utf8_start, &mut code)?;
-
-    let mut code = CodeAssembler::new(64)?;
-    let mut md5 = code.create_label();
-    let mut ready = code.create_label();
-    code.test(esi, esi)?;
-    code.jns(md5)?;
-    for instruction in &body[utf8_start..format_start] {
-        code.add_instruction(*instruction)?;
-    }
-    code.jmp(ready)?;
-    code.set_label(&mut md5)?;
-    code.lea(rcx, ptr(rbp + temporary))?;
-    code.mov(rdx, r14)?;
-    code.call(native.md5)?;
-    code.set_label(&mut ready)?;
-    output.replace(utf8_start..format_start, &mut code)?;
-
-    let mut code = CodeAssembler::new(64)?;
-    let mut data = code.create_label();
-    let mut data_failed = code.create_label();
-    let mut gif = code.create_label();
-    let mut assigned = code.create_label();
-    code.test(esi, esi)?;
-    code.jns(data)?;
-    for instruction in &body[format_start..initial.start] {
-        code.add_instruction(*instruction)?;
-    }
-    code.jmp(body[initial.end].ip())?;
-    code.set_label(&mut data)?;
-    code.cmp(qword_ptr(rbp + temporary + 16), 0)?;
-    code.je(data_failed)?;
-    code.lea(rcx, ptr(rbp + owner))?;
-    code.lea(rdx, ptr(rbp + temporary))?;
-    code.lea(r8, ptr(rbp + destination))?;
-    code.xor(r9d, r9d)?;
-    code.call(native.read)?;
-    code.mov(rbx, qword_ptr(rax))?;
-    code.test(rbx, rbx)?;
-    code.jz(data_failed)?;
-    code.cmp(qword_ptr(rbx + 16), 12)?;
-    code.jb(data_failed)?;
-    code.mov(rcx, rbx)?;
-    code.cmp(qword_ptr(rbx + 24), 16)?;
-    code.cmovae(rcx, qword_ptr(rbx))?;
-    code.call(native.format)?;
-    code.mov(edx, 4)?;
-    code.xor(r9d, r9d)?;
-    let mut original = code.create_label();
-    code.add_instruction(Instruction::with2(Code::Cmp_rm32_imm8, Register::EAX, 7)?)?;
-    code.jne(original)?;
-    code.inc(esi)?;
-    code.jmp(gif)?;
-    code.set_label(&mut original)?;
-    let mut previous = "";
-    for (kind, extension) in [
-        (1, ".jpg"),
-        (2, ".png"),
-        (4, ".bmp"),
-        (3, ".tiff"),
-        (5, ".heic"),
-        (6, ".heif"),
-        (8, ".webp"),
-    ] {
-        let bytes = extension.as_bytes();
-        if extension.len() == 5 && previous.len() == 4 {
-            code.inc(edx)?;
-        }
-        if previous.as_bytes().get(..4) != Some(&bytes[..4]) {
-            code.mov(ecx, u32::from_le_bytes(bytes[..4].try_into()?))?;
-        }
-        if let Some(&last) = bytes.get(4)
-            && previous.as_bytes().get(4) != Some(&last)
-        {
-            code.mov(r9b, i32::from(last))?;
-        }
-        code.add_instruction(Instruction::with2(
-            Code::Cmp_rm32_imm8,
-            Register::EAX,
-            kind,
-        )?)?;
-        code.je(assigned)?;
-        previous = extension;
-    }
-    code.mov(rcx, rbx)?;
-    code.cmp(qword_ptr(rbx + 24), 16)?;
-    code.cmovae(rcx, qword_ptr(rbx))?;
-    code.cmp(dword_ptr(rcx), 0x3846_4947)?;
-    code.jne(data_failed)?;
-    code.cmp(word_ptr(rcx + 4), 0x6137)?;
-    code.je(gif)?;
-    code.cmp(word_ptr(rcx + 4), 0x6139)?;
-    code.jne(data_failed)?;
-    code.set_label(&mut gif)?;
-    code.mov(ecx, 0x6669_672e)?;
-    code.mov(edx, 4)?;
-    code.xor(r9d, r9d)?;
-    code.set_label(&mut assigned)?;
-    code.mov(dword_ptr(rbp + formats), ecx)?;
-    code.mov(byte_ptr(rbp + formats + 4), r9b)?;
-    code.mov(byte_ptr(rbp + formats + 5), 0)?;
-    code.mov(qword_ptr(rbp + formats + 16), rdx)?;
-    code.mov(qword_ptr(rbp + formats + 24), 15)?;
-    code.jmp(body[initial.end].ip())?;
-    code.set_label(&mut data_failed)?;
-    code.xor(ebx, ebx)?;
-    code.jmp(body[temporary_cleanup.start].ip())?;
-    output.replace(format_start..initial.start, &mut code)?;
-
-    output.replace(initial.clone(), &mut CodeAssembler::new(64)?)?;
     let reset = unique(
         body.windows(3)
             .enumerate()
             .filter_map(|(index, window)| {
-                (window[0].code() == Code::Mov_rm64_imm32
-                    && window[0].memory_base() == Register::RBP
-                    && window[0].memory_displacement64() as i64 == formats + 16
-                    && window[0].immediate32to64() == 0
-                    && window[1].code() == Code::Mov_rm64_imm32
-                    && window[1].memory_base() == Register::RBP
-                    && window[1].memory_displacement64() as i64 == formats + 24
-                    && window[1].immediate32to64() == 15
-                    && window[2].code() == Code::Mov_rm8_imm8
-                    && window[2].memory_base() == Register::RBP
-                    && window[2].memory_displacement64() as i64 == formats
-                    && window[2].immediate8() == 0)
-                    .then_some(index)
+                (window[0].instruction().code() == Code::MOV_RM64_IMM32
+                    && window[0].memory().map(|m| m.base) == Some(R::RBP)
+                    && window[0].memory().map(|m| m.displacement) == Some(formats + 16)
+                    && window[0].instruction().immediate(1) == Some(0)
+                    && window[1].instruction().code() == Code::MOV_RM64_IMM32
+                    && window[1].memory().map(|m| m.base) == Some(R::RBP)
+                    && window[1].memory().map(|m| m.displacement) == Some(formats + 24)
+                    && window[1].instruction().immediate(1) == Some(15)
+                    && window[2].instruction().code() == Code::MOV_RM8_IMMB
+                    && window[2].memory().map(|m| m.base) == Some(R::RBP)
+                    && window[2].memory().map(|m| m.displacement) == Some(formats)
+                    && window[2].instruction().immediate(1) == Some(0))
+                .then_some(index)
             })
             .collect(),
         "已转移的图片格式临时值",
-    )?;
-    output.replace(reset..reset + 3, &mut CodeAssembler::new(64)?)?;
-    destroy(
-        &mut output,
-        temporary_cleanup,
-        temporary,
-        native.string_destroy,
-    )?;
-    let mut code = CodeAssembler::new(64)?;
-    code.lea(rcx, ptr(rbp + destination))?;
-    code.call(native.string_destroy)?;
-    code.test(rbx, rbx)?;
-    code.je(failed)?;
-    output.replace(
-        unique(
-            string_cleanups(image, &body, destination)?,
-            "默认图片后缀清理",
-        )?,
-        &mut code,
-    )?;
-    destroy(
-        &mut output,
-        final_cleanup.clone(),
-        suffix,
-        native.string_destroy,
-    )?;
-    destroy(
-        &mut output,
-        final_cleanup.end..epilogue(&body)?,
-        owner,
-        native.shared_destroy,
     )?;
     let states = image.exception_states(native.worker.start)?;
     let construction = states
@@ -1237,680 +1018,897 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
         body.windows(2)
             .enumerate()
             .filter_map(|(index, window)| {
-                (window[0].mnemonic() == Mnemonic::Test
-                    && window[0].op0_register() == Register::BL
-                    && window[0].op1_register() == Register::BL
-                    && window[1].mnemonic() == Mnemonic::Je)
+                (window[0].instruction().mnemonic() == Mnemonic::TEST
+                    && window[0].instruction().register(0) == Some(R::BL)
+                    && window[0].instruction().register(1) == Some(R::BL)
+                    && window[1].instruction().mnemonic() == Mnemonic::JZ)
                     .then_some(index)
             })
             .collect(),
         "资源复制完成检查",
     )?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut original = code.create_label();
-    code.test(esi, esi)?;
-    code.js(original)?;
-    code.lea(rcx, ptr(rbp + destination))?;
-    code.mov(rdx, rbx)?;
-    code.mov(r8d, 1)?;
-    code.call(native.write)?;
-    code.cdqe()?;
-    code.cmp(rax, qword_ptr(rbx + 16))?;
-    code.sete(bl)?;
-    code.jne(body[copied].ip())?;
-    code.test(esi, esi)?;
-    code.je(body[copied].ip())?;
-    code.lea(rcx, ptr(rbp + destination))?;
-    code.mov(rdx, rcx)?;
-    code.mov(r8d, 92)?;
-    code.mov(r9d, esi)?;
-    code.call(native.image_copy)?;
-    code.mov(bl, al)?;
-    code.jmp(body[copied].ip())?;
-    code.set_label(&mut original)?;
-    code.add_instruction(body[construction])?;
-    output.replace(construction..construction + 1, &mut code)?;
     let status = body[..copied]
         .iter()
-        .rposition(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_register() == Register::EBX
-                && instruction.op1_register() == Register::EAX
+        .rposition(|op| {
+            op.instruction().mnemonic() == Mnemonic::MOV
+                && op.instruction().register(0) == Some(R::EBX)
+                && op.instruction().register(1) == Some(R::EAX)
         })
         .ok_or("找不到复制结果存储")?;
-    destroy(&mut output, status + 1..copied, formats, native.set_destroy)?;
     let tail = body
         .iter()
-        .rposition(|instruction| instruction.mnemonic() == Mnemonic::Ret)
+        .rposition(|op| op.instruction().mnemonic() == Mnemonic::RET)
         .ok_or("找不到复制工作函数返回")?
         + 1;
-    if tail < body.len() {
-        let removed = body[tail].ip()..native.worker.end;
-        if output.instructions.iter().any(|instruction| {
-            instruction.op0_kind() == OpKind::NearBranch64
-                && removed.contains(&instruction.near_branch_target())
-        }) || body[tail..].iter().any(|instruction| {
-            callers(references, instruction.ip())
+
+    let suffix_drop = unique(
+        string_cleanups(image, &body, destination)?,
+        "默认图片后缀清理",
+    )?;
+    let ep = epilogue(&body)?;
+    if body[tail..].iter().any(|op| {
+        callers(references, op.ip())
+            .iter()
+            .any(|f| f.start != native.worker.start)
+    }) {
+        return Err("复制工作函数尾部仍有引用".into());
+    }
+    let targets = body[tail..].first().map(|op| op.ip()..native.worker.end);
+    rewrite(image, &native.worker, &body, |i, code, labels| {
+        if i == zero {
+            let transfer = code.label();
+            let ready = code.label();
+            x86!(code; mov esi, -1;);
+            compare(code, R::R14, 0);
+            x86!(code;
+                jnz @{transfer};
+                xor esi, esi;
+                movups [rbp + {owner}], xmm0;
+                jmp @{ready};
+                @{transfer}:;
+            );
+            code.push(&body[zero]).place(ready);
+            return Ok(Some(i + 1));
+        }
+        if i == check {
+            code.push(&body[check]);
+            let skip = x64::target(labels, branch_target(&body[check + 1])?);
+            x86!(code; jnz @prepare; test esi, esi; js @{skip}; @prepare:;);
+            return Ok(Some(check + 2));
+        }
+        if i == check + 2 || i == utf8_start || i == format_start {
+            let end = if i == check + 2 {
+                utf8_start
+            } else if i == utf8_start {
+                format_start
+            } else {
+                initial.start
+            };
+            let sticker = code.label();
+            x86!(code; test esi, esi; jns @{sticker};);
+            for op in body[i..end]
                 .iter()
-                .any(|function| function.start != native.worker.start)
-        }) {
+                .filter(|op| op.instruction().mnemonic() != Mnemonic::NOP)
+            {
+                x64::emit(code, labels, op);
+            }
+            code.jmp(labels.label(if i == format_start { initial.end } else { end }))
+                .place(sticker);
+            if i == check + 2 {
+                x86!(code; lea rcx, [rbp + {destination}]; call @{native.key};);
+            } else if i == utf8_start {
+                x86!(code; lea rcx, [rbp + {temporary}]; mov rdx, r14; call @{native.md5};);
+            } else {
+                let data_failed = code.label();
+                let gif = code.label();
+                let assigned = code.label();
+                x86!(code;
+                    cmp qword [rbp + {temporary + 16}], 0;
+                    jz @{data_failed};
+                    lea rcx, [rbp + {owner}];
+                    lea rdx, [rbp + {temporary}];
+                    lea r8, [rbp + {destination}];
+                    xor r9d, r9d;
+                    call @{native.read};
+                    mov rbx, [rax];
+                    test rbx, rbx;
+                    jz @{data_failed};
+                    cmp qword [rbx + 16], 12;
+                    jb @{data_failed};
+                    mov rcx, rbx;
+                    cmp qword [rbx + 24], 16;
+                    cmovnb rcx, qword [rbx];
+                    call @{native.format};
+                    mov edx, 4;
+                    xor r9d, r9d;
+                    cmp eax, 7;
+                    jnz @original;
+                    inc esi;
+                    jmp @{gif};
+                    @original:;
+                );
+                let mut previous = "";
+                for (kind, extension) in [
+                    (1, ".jpg"),
+                    (2, ".png"),
+                    (4, ".bmp"),
+                    (3, ".tiff"),
+                    (5, ".heic"),
+                    (6, ".heif"),
+                    (8, ".webp"),
+                ] {
+                    let bytes = extension.as_bytes();
+                    if extension.len() == 5 && previous.len() == 4 {
+                        x86!(code; inc edx;);
+                    }
+                    if previous.as_bytes().get(..4) != Some(&bytes[..4]) {
+                        x86!(code; mov ecx, {u32::from_le_bytes(bytes[..4].try_into()?)};);
+                    }
+                    if let Some(&last) = bytes.get(4)
+                        && previous.as_bytes().get(4) != Some(&last)
+                    {
+                        x86!(code; mov r9b, {last};);
+                    }
+                    x86!(code; cmp eax, {kind}; jz @{assigned};);
+                    previous = extension;
+                }
+                x86!(code;
+                    mov rcx, rbx;
+                    cmp qword [rbx + 24], 16;
+                    cmovnb rcx, qword [rbx];
+                    cmp dword [rcx], 0x3846_4947;
+                    jnz @{data_failed};
+                    cmp word [rcx + 4], 0x6137;
+                    jz @{gif};
+                    cmp word [rcx + 4], 0x6139;
+                    jnz @{data_failed};
+                    @{gif}: mov ecx, 0x6669_672e;
+                    mov edx, 4;
+                    xor r9d, r9d;
+                    @{assigned}: mov [rbp + {formats}], ecx;
+                    mov [rbp + {formats + 4}], r9b;
+                    mov byte [rbp + {formats + 5}], 0;
+                    mov [rbp + {formats + 16}], rdx;
+                    mov qword [rbp + {formats + 24}], 15;
+                    jmp @{labels.label(initial.end)};
+                    @{data_failed}: xor ebx, ebx;
+                    jmp @{labels.label(temporary_cleanup.start)};
+                );
+            }
+            return Ok(Some(end));
+        }
+        if i == initial.start {
+            return Ok(Some(initial.end));
+        }
+        if i == reset {
+            return Ok(Some(i + 3));
+        }
+        if i == suffix_drop.start {
+            x86!(code;
+                lea rcx, [rbp + {destination}];
+                call @{native.string_destroy};
+                test rbx, rbx;
+                jz @{labels.label(final_cleanup.start)};
+            );
+            return Ok(Some(suffix_drop.end));
+        }
+        for (start, end, slot, target) in [
+            (
+                temporary_cleanup.start,
+                temporary_cleanup.end,
+                temporary,
+                native.string_destroy,
+            ),
+            (
+                final_cleanup.start,
+                final_cleanup.end,
+                suffix,
+                native.string_destroy,
+            ),
+            (final_cleanup.end, ep, owner, native.shared_destroy),
+            (status + 1, copied, formats, native.set_destroy),
+        ] {
+            if i == start {
+                x86!(code; lea rcx, [rbp + {slot}]; call @{target};);
+                return Ok(Some(end));
+            }
+        }
+        if i == construction {
+            x86!(code;
+                test esi, esi;
+                js @original;
+                lea rcx, [rbp + {destination}];
+                mov rdx, rbx;
+                mov r8d, 1;
+                call @{native.write};
+                cdqe;
+                cmp rax, qword [rbx + 16];
+                setz bl;
+                jnz @{labels.label(copied)};
+                test esi, esi;
+                jz @{labels.label(copied)};
+                lea rcx, [rbp + {destination}];
+                mov rdx, rcx;
+                mov r8d, 92;
+                mov r9d, esi;
+                call @{native.image_copy};
+                mov bl, al;
+                jmp @{labels.label(copied)};
+                @original:;
+            );
+
+            x64::emit(code, labels, &body[i]);
+            return Ok(Some(i + 1));
+        }
+        if i == tail {
+            return Ok(Some(body.len()));
+        }
+        if let Some(range) = &targets
+            && body[i]
+                .instruction()
+                .near_branch_target()
+                .is_some_and(|a| range.contains(&a))
+        {
             return Err("复制工作函数尾部仍有引用".into());
         }
-        output.replace(tail..body.len(), &mut CodeAssembler::new(64)?)?;
-    }
-    output.finish()
+        Ok(None)
+    })
 }
 
-fn compact_data(body: &mut Body<'_, '_>, destroy: u64) -> Result<()> {
-    let function = function(body.image, destroy)?;
-    let targets: Vec<_> = body
-        .image
-        .instructions(&function)?
-        .iter()
-        .filter(|instruction| {
-            matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
-                && instruction.op0_kind() == OpKind::NearBranch64
-                && !function.contains(&instruction.near_branch_target())
+fn external(image: &Image<'_>, address: u64) -> Result<Vec<u64>> {
+    let range = function(image, address)?;
+    let targets = x64::decoder(image, &range)?
+        .flatten()
+        .filter_map(|i| {
+            let target = i.near_branch_target()?;
+            (matches!(i.mnemonic(), Mnemonic::CALL | Mnemonic::JMP) && !range.contains(&target))
+                .then_some(target)
         })
-        .map(Instruction::near_branch_target)
-        .collect();
+        .collect::<Vec<_>>();
     if targets.is_empty() {
-        return Err("找不到图像数据清理调用".into());
+        return Err("找不到内存释放调用".into());
     }
-    let original = body.original.clone();
-    for (index, window) in original.windows(3).enumerate() {
-        let register = window[0].op0_register();
-        if window[0].code() != Code::Mov_r64_rm64
-            || window[0].op1_kind() != OpKind::Memory
-            || window[1].mnemonic() != Mnemonic::Test
-            || window[1].op0_register() != register
-            || window[1].op1_register() != register
-            || window[2].mnemonic() != Mnemonic::Je
-        {
-            continue;
+    Ok(targets)
+}
+
+fn compact_data(
+    image: &Image<'_>,
+    range: &Range<u64>,
+    body: &[Record],
+    destroy: u64,
+    mut change: impl FnMut(usize, &mut Block, &EntryMap) -> Result<Option<usize>>,
+) -> Result<Vec<Edit>> {
+    let targets = external(image, destroy)?;
+    let receiver = if image.format() == object::BinaryFormat::MachO {
+        R::RDI
+    } else {
+        R::RCX
+    };
+    rewrite(image, range, body, |index, code, labels| {
+        if let Some(end) = change(index, code, labels)? {
+            return Ok(Some(end));
         }
-        let target = window[2].near_branch_target();
-        let mut end = position(&original, target)?;
+        let Some([load, test, branch, ..]) = body.get(index..) else {
+            return Ok(None);
+        };
+        let Some(reg) = load.instruction().register(0) else {
+            return Ok(None);
+        };
+        if load.instruction().code() != Code::MOV_GPR64_RM64
+            || load.instruction().memory_operand_index() != Some(1)
+            || test.instruction().mnemonic() != Mnemonic::TEST
+            || !test.instruction().operands().eq([reg.into(); 2])
+            || branch.instruction().mnemonic() != Mnemonic::JZ
+        {
+            return Ok(None);
+        }
+        let target = branch_target(branch)?;
+        let mut end = position(body, target)?;
         if end <= index {
-            let Some(jump) = original[index + 3..].iter().position(|instruction| {
-                instruction.mnemonic() == Mnemonic::Jmp
-                    && instruction.near_branch_target() == target
+            let Some(jump) = body[index + 3..].iter().position(|op| {
+                op.instruction().mnemonic() == Mnemonic::JMP
+                    && op.instruction().near_branch_target() == Some(target)
             }) else {
-                continue;
+                return Ok(None);
             };
             end = index + 4 + jump;
         }
-        let cleanup = &original[index..end];
-        if calls(cleanup).map(|(_, target)| target).collect::<Vec<_>>() != targets {
-            continue;
+        let cleanup = &body[index..end];
+        if cleanup
+            .iter()
+            .filter_map(Op::call_target)
+            .ne(targets.iter().copied())
+        {
+            return Ok(None);
         }
-        let saved = cleanup.iter().find(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op1_register() == Register::EAX
+        let saved = cleanup.iter().find_map(|op| {
+            let inst = op.instruction();
+            (inst.mnemonic() == Mnemonic::MOV && inst.register(1) == Some(R::EAX))
+                .then_some((op, inst.register(0)?))
         });
-        let mut code = CodeAssembler::new(64)?;
-        if let Some(saved) = saved {
-            code.add_instruction(*saved)?;
+        if let Some((save, _)) = saved {
+            code.push(save);
         }
-        let mut address = window[0];
-        address.set_code(Code::Lea_r64_m);
-        address.set_op0_register(if body.image.format() == object::BinaryFormat::MachO {
-            Register::RDI
-        } else {
-            Register::RCX
-        });
-        code.add_instruction(address)?;
-        code.call(destroy)?;
-        if let Some(saved) = saved {
-            code.add_instruction(Instruction::with2(
-                Code::Mov_r32_rm32,
-                Register::EAX,
-                saved.op0_register(),
-            )?)?;
+        let field = load.memory().ok_or("找不到图像数据地址")?.with_size(0);
+        x86!(code; lea {receiver}, {field}; call @{destroy};);
+        if let Some((_, reg)) = saved {
+            code.push(Instruction::new(
+                Code::MOV_GPR32_RM32,
+                &[R::EAX.into(), reg.into()],
+            )?);
         }
-        if original[end - 1].mnemonic() == Mnemonic::Jmp {
-            code.add_instruction(original[end - 1])?;
+        if body[end - 1].instruction().mnemonic() == Mnemonic::JMP {
+            x64::emit(code, labels, &body[end - 1]);
         }
-        body.replace(index..end, &mut code)?;
-    }
-    Ok(())
+        Ok(Some(end))
+    })
 }
 
 fn encoder(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.encoder)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.encoder)?;
     let macos = image.format() == object::BinaryFormat::MachO;
-    let parameter = if macos { Register::EDX } else { Register::R8D };
+    let (parameter, register) = if macos {
+        (R::EDX, R::XMM0)
+    } else {
+        (R::R8D, R::XMM6)
+    };
     let guard = unique(
-        body.windows(2)
+        body.array_windows()
             .enumerate()
-            .filter_map(|(index, window)| {
-                (window[0].mnemonic() == Mnemonic::Cmp
-                    && window[0].op0_register() == parameter
-                    && window[0].op1_kind() == OpKind::Immediate8to32
-                    && window[0].immediate8to32() == 3
-                    && window[1].mnemonic() == Mnemonic::Jne)
-                    .then_some(index)
+            .filter_map(|(i, [test, branch])| {
+                let t = test.instruction();
+                (t.code() == Code::CMP_RM32_IMMB
+                    && t.register(0) == Some(parameter)
+                    && t.immediate(1) == Some(3)
+                    && branch.instruction().mnemonic() == Mnemonic::JNZ)
+                    .then_some(i)
             })
             .collect(),
         "WXGF 输出格式条件",
     )?;
-    let register = if macos {
-        Register::XMM0
-    } else {
-        Register::XMM6
-    };
-    let options: Vec<_> = body
+    let options = body
         .iter()
         .enumerate()
-        .filter_map(|(index, instruction)| {
-            (instruction.mnemonic() == Mnemonic::Movaps
-                && instruction.op0_register() == register
-                && instruction.is_ip_rel_memory_operand())
-            .then_some(index)
+        .filter_map(|(i, op)| {
+            let v = op.instruction();
+            (v.mnemonic() == Mnemonic::MOVAPS
+                && v.register(0) == Some(register)
+                && v.ip_relative_memory_address().is_some())
+            .then_some(i)
         })
-        .collect();
-    if macos {
-        let &first = options.first().ok_or("找不到 WXGF 编码选项")?;
-        let store = body[first + 1];
-        if store.mnemonic() != Mnemonic::Movaps
-            || store.memory_base() != Register::RBP
-            || store.op1_register() != Register::XMM0
-        {
-            return Err("无法识别 WXGF 编码选项存储".into());
+        .collect::<Vec<_>>();
+    let &first = options.first().ok_or("找不到 WXGF 编码选项")?;
+    let saved = if macos {
+        let store = &body[first + 1];
+        let slot = stack(store)
+            .filter(|_| {
+                store.instruction().mnemonic() == Mnemonic::MOVAPS
+                    && store.instruction().register(1) == Some(R::XMM0)
+            })
+            .ok_or("无法识别 WXGF 编码选项存储")?;
+        if options.iter().any(|&i| {
+            body[i].instruction().ip_relative_memory_address()
+                != body[first].instruction().ip_relative_memory_address()
+        }) {
+            return Err("WXGF 编码选项不一致".into());
         }
-        let slot = store.memory_displacement64() as i64;
-        let mut code = CodeAssembler::new(64)?;
-        let mut ready = code.create_label();
-        code.add_instruction(body[first])?;
-        code.add_instruction(body[guard])?;
-        code.je(ready)?;
-        code.cmp(edx, 1)?;
-        code.jne(body[guard + 1].near_branch_target())?;
-        code.mov(eax, 3)?;
-        code.movd(xmm0, eax)?;
-        code.set_label(&mut ready)?;
-        code.add_instruction(store)?;
-        output.replace(guard..guard + 2, &mut code)?;
-        output.replace(first..first + 2, &mut CodeAssembler::new(64)?)?;
-        for &index in &options[1..] {
-            if body[index].ip_rel_memory_address() != body[first].ip_rel_memory_address() {
-                return Err("WXGF 编码选项不一致".into());
-            }
-            let mut code = CodeAssembler::new(64)?;
-            code.movaps(xmm0, ptr(rbp + slot))?;
-            output.replace(index..index + 1, &mut code)?;
-        }
+        Some(slot)
     } else {
-        let options = unique(options, "WXGF 编码选项")?;
-        let mut code = CodeAssembler::new(64)?;
-        code.add_instruction(body[options])?;
-        code.add_instruction(body[guard])?;
-        code.je(body[guard + 1].next_ip())?;
-        code.cmp(r8d, 1)?;
-        code.jne(body[guard + 1].near_branch_target())?;
-        code.mov(eax, 3)?;
-        code.movd(xmm6, eax)?;
-        output.replace(guard..guard + 2, &mut code)?;
-        output.replace(options..options + 1, &mut CodeAssembler::new(64)?)?;
-    }
-    compact_data(&mut output, native.data_destroy)?;
-    output.finish()
+        if options.len() != 1 {
+            return Err("无法唯一定位 WXGF 编码选项".into());
+        }
+        None
+    };
+    let fail = branch_target(&body[guard + 1])?;
+    compact_data(
+        image,
+        &native.encoder,
+        &body,
+        native.data_destroy,
+        |i, code, labels| {
+            if i == guard {
+                code.push(&body[first]).push(&body[guard]);
+                x86!(code;
+                    jz @ready;
+                    cmp {parameter}, 1;
+                    jnz @{x64::target(labels,fail)};
+                    mov eax, 3;
+                    movd {register}, eax;
+                    @ready:;
+                );
+                if macos {
+                    code.push(&body[first + 1]);
+                }
+                return Ok(Some(guard + 2));
+            }
+            if i == first {
+                return Ok(Some(first + 1 + usize::from(macos)));
+            }
+            if let Some(slot) = saved
+                && options.contains(&i)
+            {
+                x86!(code; movaps xmm0, [rbp + {slot}];);
+                return Ok(Some(i + 1));
+            }
+            Ok(None)
+        },
+    )
 }
 
 fn convert(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.convert)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.convert)?;
     let macos = image.format() == object::BinaryFormat::MachO;
-    if !macos
-        && !body
-            .iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-            .any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_kind() == OpKind::Register
-                    && instruction.op0_register() == Register::RDI
-                    && instruction.op1_register() == Register::RDX
-            })
-    {
-        return Err("无法识别图像转换目标路径".into());
-    }
     let destination = if macos {
-        saved(&body, Register::RSI)?
+        saved(&body, R::RSI)?
     } else {
-        Register::RDI
+        if !body
+            .iter()
+            .take_while(|op| !op.instruction().flow().is_call())
+            .any(|op| {
+                op.instruction().mnemonic() == Mnemonic::MOV
+                    && op
+                        .instruction()
+                        .operands()
+                        .eq([R::RDI.into(), R::RDX.into()])
+            })
+        {
+            return Err("无法识别图像转换目标路径".into());
+        }
+        R::RDI
     };
-    let format = if macos { Register::EDX } else { Register::R8D };
+    let format = if macos { R::EDX } else { R::R8D };
     let parameter = argument(&body, call(&body, native.encoder.start)?, format)?;
-    if parameter.code() != Code::Mov_r32_imm32 || parameter.immediate32() != 3 {
+    if parameter.instruction().code() != Code::MOV_GPR32_IMM32
+        || parameter.instruction().immediate(1) != Some(3)
+    {
         return Err("无法识别图像转换格式参数".into());
     }
-    let index = position(&body, parameter.ip())?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut ready = code.create_label();
-    code.add_instruction(parameter)?;
-    if macos {
-        code.movzx(r9d, byte_ptr(destination))?;
-        code.shr(r9d, 1)?;
-        code.cmovb(r9, qword_ptr(destination) + 8)?;
-        code.lea(rax, ptr(destination) + 1)?;
-        code.cmovb(rax, qword_ptr(destination) + 16)?;
-        code.cmp(r9, 4)?;
-        code.jb(ready)?;
-    } else {
-        code.mov(r9, qword_ptr(rdi + 16))?;
-        code.cmp(r9, 4)?;
-        code.jb(ready)?;
-        code.mov(rax, rdi)?;
-        code.cmp(qword_ptr(rdi + 24), 16)?;
-        code.cmovae(rax, qword_ptr(rdi))?;
-    }
-    code.mov(eax, dword_ptr(rax + r9 - 4))?;
-    code.or(eax, 0x2020_2000)?;
-    code.cmp(eax, 0x6669_672e)?;
-    code.jne(ready)?;
-    if macos {
-        code.mov(edx, 1)?;
-    } else {
-        code.mov(r8d, 1)?;
-    }
-    code.set_label(&mut ready)?;
-    output.replace(index..index + 1, &mut code)?;
-    compact_data(&mut output, native.data_destroy)?;
-    output.finish()
+    compact_data(
+        image,
+        &native.convert,
+        &body,
+        native.data_destroy,
+        |i, code, _| {
+            if body[i].ip() != parameter.ip() {
+                return Ok(None);
+            }
+            code.push(parameter);
+            let ready = code.label();
+            if macos {
+                x86!(code;
+                    movzx r9d, byte [{destination}];
+                    shr r9d, 1;
+                    cmovb r9, [{destination} + 8];
+                    lea rax, [{destination} + 1];
+                    cmovb rax, [{destination} + 16];
+                    cmp r9, 4;
+                    jb @{ready};
+                );
+            } else {
+                x86!(code;
+                    mov r9, [rdi + 16];
+                    cmp r9, 4;
+                    jb @{ready};
+                    mov rax, rdi;
+                    cmp qword [rdi + 24], 16;
+                    cmovnb rax, [rdi];
+                );
+            }
+            x86!(code;
+                mov eax, [rax + r9*1 - 4];
+                or eax, 0x2020_2000;
+                cmp eax, 0x6669_672e;
+                jnz @{ready};
+                mov {format}, 1;
+                @{ready}:;
+            );
+            Ok(Some(i + 1))
+        },
+    )
 }
 
-fn compact_string(body: &mut Body<'_, '_>, target: u64) -> Result<()> {
-    let macos = body.image.format() == object::BinaryFormat::MachO;
-    let mut deallocations = Vec::new();
-    if macos {
-        let range = function(body.image, target)?;
-        deallocations = body
-            .image
-            .instructions(&range)?
-            .iter()
-            .filter(|op| {
-                matches!(op.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
-                    && op.op0_kind() == OpKind::NearBranch64
-                    && !range.contains(&op.near_branch_target())
-            })
-            .map(Instruction::near_branch_target)
-            .collect();
-        if deallocations.is_empty() {
-            return Err("找不到字符串内存释放调用".into());
-        }
-    }
-    let mut found = Vec::new();
-    for instruction in &body.original {
-        if instruction.memory_base() != Register::RBP {
-            continue;
-        }
-        let slot = if macos
-            && instruction.code() == Code::Test_rm8_imm8
-            && instruction.immediate8() == 1
-        {
-            instruction.memory_displacement64() as i64
-        } else if !macos
-            && instruction.code() == Code::Mov_r64_rm64
-            && instruction.op0_register() == Register::RAX
-        {
-            instruction.memory_displacement64() as i64 - 24
-        } else {
-            continue;
-        };
-        for range in string_cleanups(body.image, &body.original, slot)? {
+fn compact_string(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    body: &[Record],
+    target: u64,
+    mut change: impl FnMut(usize, &mut Block, &EntryMap) -> Result<Option<usize>>,
+) -> Result<Vec<Edit>> {
+    let macos = image.format() == object::BinaryFormat::MachO;
+    let frees = if macos {
+        external(image, target)?
+    } else {
+        Vec::new()
+    };
+    let slots = body
+        .iter()
+        .filter_map(|op| {
+            let slot = stack(op)?;
+            let inst = op.instruction();
+            match (macos, inst.code()) {
+                (true, Code::TEST_RM8_IMMB_F6R0) if inst.immediate(1) == Some(1) => Some(slot),
+                (false, Code::MOV_GPR64_RM64) if inst.register(0) == Some(R::RAX) => {
+                    Some(slot - 24)
+                }
+                _ => None,
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    let mut releases = BTreeMap::new();
+    for slot in slots {
+        for range in string_cleanups(image, body, slot)? {
+            let seq = &body[range.clone()];
             let reusable = if macos {
-                calls(&body.original[range.clone()])
-                    .map(|(_, target)| target)
-                    .collect::<Vec<_>>()
-                    == deallocations
+                seq.iter()
+                    .filter_map(Op::call_target)
+                    .eq(frees.iter().copied())
             } else {
-                body.original[range.clone()].iter().any(|instruction| {
-                    instruction.mnemonic() == Mnemonic::Lea
-                        && instruction.op0_register() == Register::RDX
-                        && instruction.memory_base() == Register::RAX
-                        && instruction.memory_displacement64() == 1
+                seq.iter().any(|op| {
+                    op.instruction().mnemonic() == Mnemonic::LEA
+                        && op.instruction().register(0) == Some(R::RDX)
+                        && op
+                            .memory()
+                            .is_some_and(|m| m.base == R::RAX && m.displacement == 1)
                 })
             };
             if reusable {
-                found.push((range.start, range.end, slot));
+                releases.insert(range.start, (range.end, slot));
             }
         }
     }
-    found.sort_unstable();
-    found.dedup();
-    let &(start, end, slot) = found.last().ok_or("找不到可复用的字符串清理")?;
-    if macos {
-        for (start, end, slot) in found {
-            destroy(body, start..end, slot, target)?;
+    let (&last, _) = releases
+        .last_key_value()
+        .ok_or("找不到可复用的字符串清理")?;
+    let receiver = if macos { R::RDI } else { R::RCX };
+    rewrite(image, function, body, |i, code, labels| {
+        if (macos || i == last)
+            && let Some(&(end, slot)) = releases.get(&i)
+        {
+            x86!(code; lea {receiver}, [rbp + {slot}]; call @{target};);
+            return Ok(Some(end));
         }
-        Ok(())
-    } else {
-        destroy(body, start..end, slot, target)
-    }
+        change(i, code, labels)
+    })
 }
 
 fn schedule(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.schedule)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.schedule)?;
     let exists = call(&body, native.exists)?;
     let test = body[exists + 1..]
         .iter()
-        .position(|instruction| instruction.mnemonic() == Mnemonic::Test)
+        .position(|op| op.instruction().mnemonic() == Mnemonic::TEST)
         .map(|index| exists + 1 + index)
         .ok_or("找不到资源路径检查结果")?;
-    if body[test].op0_register() != Register::AL
-        || body[test].op1_register() != Register::AL
-        || body[test + 1].mnemonic() != Mnemonic::Je
+    if !body[test].instruction().operands().eq([R::AL.into(); 2])
+        || body[test + 1].instruction().mnemonic() != Mnemonic::JZ
     {
         return Err("无法识别资源路径检查分支".into());
     }
-    let mut code = CodeAssembler::new(64)?;
-    code.add_instruction(body[test])?;
-    code.jne(body[test + 1].next_ip())?;
-    if image.format() == object::BinaryFormat::MachO {
+    let mut skip = None;
+    let reg = if image.format() == object::BinaryFormat::MachO {
         let (path_call, path_target) = calls(&body[..exists])
             .next_back()
             .ok_or("找不到消息资源路径调用")?;
-        let setup = argument(&body, path_call, Register::RDI)?;
-        let dst = argument(&body, position(&body, setup.ip())?, setup.op1_register())?;
+        let setup = argument(&body, path_call, R::RDI)?;
+        let dst = argument(
+            &body,
+            position(&body, setup.ip())?,
+            setup
+                .instruction()
+                .register(1)
+                .ok_or("找不到路径初始化参数")?,
+        )?;
         let start = position(&body, dst.ip())?
             .checked_sub(4)
             .ok_or("找不到路径初始化")?;
         let init = &body[start..start + 4];
-        let callee = image.instructions(&function(image, path_target)?)?;
-        let slot = dst.memory_displacement64();
-        let duplicate = |seq: &[Instruction], base: Register, offset: u64| {
-            seq.len() == 4
-                && seq[0].code() == Code::Mov_r64_imm64
-                && seq[1].code() == Code::Mov_rm64_r64
-                && seq[1].op1_register() == seq[0].op0_register()
-                && seq[1].memory_base() == base
-                && seq[1].memory_displacement64() == offset.wrapping_add(16)
-                && seq[2].mnemonic() == Mnemonic::Movaps
-                && seq[2].is_ip_rel_memory_operand()
-                && matches!(seq[3].mnemonic(), Mnemonic::Movaps | Mnemonic::Movups)
-                && seq[3].op0_kind() == OpKind::Memory
-                && seq[3].op1_register() == seq[2].op0_register()
-                && seq[3].memory_base() == base
-                && seq[3].memory_displacement64() == offset
+        let callee = instructions(image, &function(image, path_target)?)?;
+        let duplicate = |seq: &[Record], base: R, offset: i64| -> Option<(u64, &[u8])> {
+            let [constant, store, vector, write] = seq else {
+                return None;
+            };
+            if constant.instruction().code() != Code::MOV_GPR64_IMM64
+                || store.instruction().code() != Code::MOV_RM64_GPR64
+                || store.instruction().register(1) != constant.instruction().register(0)
+                || store.memory()?.base != base
+                || store.memory()?.displacement != offset + 16
+                || vector.instruction().mnemonic() != Mnemonic::MOVAPS
+                || !matches!(
+                    write.instruction().mnemonic(),
+                    Mnemonic::MOVAPS | Mnemonic::MOVUPS
+                )
+                || write.instruction().memory_operand_index() != Some(0)
+                || write.instruction().register(1) != vector.instruction().register(0)
+                || write.memory()?.base != base
+                || write.memory()?.displacement != offset
+            {
+                return None;
+            }
+            Some((
+                constant.instruction().immediate(1)?,
+                image
+                    .data(vector.instruction().ip_relative_memory_address()?, 16)
+                    .ok()?,
+            ))
         };
         let before = calls(&callee).next().ok_or("找不到路径构造")?.0;
-        if dst.mnemonic() != Mnemonic::Lea
-            || dst.memory_base() != Register::RBP
-            || setup.mnemonic() != Mnemonic::Mov
-            || !duplicate(init, Register::RBP, slot)
-            || !callee[..before].windows(4).any(|seq| {
-                duplicate(seq, Register::RDI, 0)
-                    && seq[0].immediate64() == init[0].immediate64()
-                    && image.data(seq[2].ip_rel_memory_address(), 16).ok()
-                        == image.data(init[2].ip_rel_memory_address(), 16).ok()
-            })
+        if dst.instruction().mnemonic() != Mnemonic::LEA
+            || setup.instruction().mnemonic() != Mnemonic::MOV
+            || !stack(dst)
+                .and_then(|slot| duplicate(init, R::RBP, slot))
+                .is_some_and(|values| {
+                    callee[..before]
+                        .windows(4)
+                        .any(|seq| duplicate(seq, R::RDI, 0) == Some(values))
+                })
         {
             return Err("路径构造没有相同的初始值".into());
         }
-        output.replace(start..start + 4, &mut CodeAssembler::new(64)?)?;
-        let message = argument(&body, path_call, Register::RSI)?;
-        if message.mnemonic() != Mnemonic::Mov
-            || message.op1_kind() != OpKind::Register
-            || !matches!(
-                message.op1_register(),
-                Register::RBX | Register::R12 | Register::R13 | Register::R14 | Register::R15
-            )
-        {
-            return Err("找不到资源消息的保存寄存器".into());
-        }
-        compare(&mut code, dword_ptr(message.op1_register()))?;
+        skip = Some(start);
+        let message = argument(&body, path_call, R::RSI)?.instruction();
+        message
+            .register(1)
+            .filter(|r| {
+                message.mnemonic() == Mnemonic::MOV
+                    && matches!(*r, R::RBX | R::R12 | R::R13 | R::R14 | R::R15)
+            })
+            .ok_or("找不到资源消息的保存寄存器")?
     } else {
-        compare(&mut code, dword_ptr(rdi))?;
-    }
-    code.jne(body[test + 1].near_branch_target())?;
-    output.replace(test..test + 2, &mut code)?;
-    output.finish()
+        R::RDI
+    };
+    let failure = branch_target(&body[test + 1])?;
+    rewrite(image, &native.schedule, &body, |i, code, labels| {
+        if skip == Some(i) {
+            return Ok(Some(i + 4));
+        }
+        if i != test {
+            return Ok(None);
+        }
+        code.push(&body[test])
+            .branch(Mnemonic::JNZ, labels.label(test + 2));
+        compare(code, reg, 0);
+        code.branch(Mnemonic::JNZ, x64::target(labels, failure));
+        Ok(Some(test + 2))
+    })
 }
 
 fn filename(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.filename)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.filename)?;
     let branch = unique(
-        body.windows(2)
+        body.array_windows()
             .enumerate()
-            .filter_map(|(index, window)| {
-                (window[0].mnemonic() == Mnemonic::Cmp
-                    && window[0].op0_register() == Register::RAX
-                    && window[0].op1_kind() == OpKind::Immediate8to64
-                    && window[0].immediate8to64() == 3
-                    && window[1].mnemonic() == Mnemonic::Je)
-                    .then_some(index)
+            .filter_map(|(i, [op, branch])| {
+                let inst = op.instruction();
+                (inst.code() == Code::CMP_RM64_IMMB
+                    && inst.register(0) == Some(R::RAX)
+                    && inst.immediate(1) == Some(3)
+                    && branch.instruction().mnemonic() == Mnemonic::JZ)
+                    .then_some(i)
             })
             .collect(),
         "图片文件命名分支",
     )?;
     if image.format() == object::BinaryFormat::MachO {
-        let this = saved(&body, Register::RSI)?;
+        let this = saved(&body, R::RSI)?;
         let load = unique(
             body[..branch]
                 .iter()
                 .enumerate()
                 .filter_map(|(i, op)| {
-                    (op.mnemonic() == Mnemonic::Cmp
-                        && op.op0_kind() == OpKind::Register
-                        && op.op1_kind() == OpKind::Immediate8to64
-                        && op.immediate8to64() == 49)
-                        .then(|| argument(&body, i, op.op0_register()).ok())
-                        .flatten()
-                        .filter(|op| {
-                            op.code() == Code::Mov_r32_rm32
-                                && op.memory_base() == this
-                                && op.memory_displacement64() == 8
-                        })
+                    let inst = op.instruction();
+                    if inst.code() != Code::CMP_RM64_IMMB || inst.immediate(1) != Some(49) {
+                        return None;
+                    }
+                    let load = argument(&body, i, inst.register(0)?).ok()?;
+                    (load.instruction().code() == Code::MOV_GPR32_RM32
+                        && load.memory()?.base == this
+                        && load.memory()?.displacement == 8)
+                        .then_some(load)
                 })
                 .collect(),
             "文件名的消息类型",
         )?;
-        let i = position(&body, load.ip())?;
-        let mut code = CodeAssembler::new(64)?;
-        let mut regular = code.create_label();
-        code.add_instruction(load)?;
-        compare(&mut code, dword_ptr(this))?;
-        code.jne(regular)?;
-        code.add_instruction(Instruction::with2(
-            Code::Mov_r32_imm32,
-            load.op0_register(),
-            3u32,
-        )?)?;
-        code.set_label(&mut regular)?;
-        output.replace(i..i + 1, &mut code)?;
-        compact_string(&mut output, native.string_destroy)?;
-        return output.finish();
+        let reg = load
+            .instruction()
+            .register(0)
+            .ok_or("找不到文件名类型寄存器")?;
+        return compact_string(
+            image,
+            &native.filename,
+            &body,
+            native.string_destroy,
+            |i, code, _| {
+                if body[i].ip() != load.ip() {
+                    return Ok(None);
+                }
+                code.push(load);
+                compare(code, this, 0);
+                x86!(code; jnz @regular; mov {reg}, 3; @regular:;);
+                Ok(Some(i + 1))
+            },
+        );
     }
     let (message, start) = unique(
         body[..branch]
-            .windows(3)
-            .filter_map(|window| {
-                (window[0].code() == Code::Mov_r32_rm32
-                    && window[0].op0_register() == Register::EAX
-                    && window[0].memory_displacement64() == 8
-                    && window[1].mnemonic() == Mnemonic::Cmp
-                    && window[1].op0_register() == Register::RAX
-                    && window[1].op1_kind() == OpKind::Immediate8to64
-                    && window[1].immediate8to64() == 49
-                    && window[2].mnemonic() == Mnemonic::Jne)
-                    .then_some((window[0].memory_base(), window[2].near_branch_target()))
+            .array_windows()
+            .filter_map(|[load, cmp, jump]| {
+                (load.instruction().code() == Code::MOV_GPR32_RM32
+                    && load.instruction().register(0) == Some(R::EAX)
+                    && load.memory()?.displacement == 8
+                    && cmp.instruction().code() == Code::CMP_RM64_IMMB
+                    && cmp.instruction().register(0) == Some(R::RAX)
+                    && cmp.instruction().immediate(1) == Some(49)
+                    && jump.instruction().mnemonic() == Mnemonic::JNZ)
+                    .then_some((
+                        load.memory()?.base,
+                        jump.instruction().near_branch_target()?,
+                    ))
             })
             .collect(),
         "消息类型合成",
     )?;
     let start = position(&body, start)?;
-    let mut code = CodeAssembler::new(64)?;
-    compare(&mut code, dword_ptr(message))?;
-    code.je(body[branch + 1].near_branch_target())?;
-    code.add_instruction(body[start])?;
-    output.replace(start..start + 1, &mut code)?;
-    compact_string(&mut output, native.string_destroy)?;
-    output.finish()
+    let success = branch_target(&body[branch + 1])?;
+    compact_string(
+        image,
+        &native.filename,
+        &body,
+        native.string_destroy,
+        |i, code, labels| {
+            if i != start {
+                return Ok(None);
+            }
+            compare(code, message, 0);
+            code.branch(Mnemonic::JZ, x64::target(labels, success));
+            x64::emit(code, labels, &body[i]);
+            Ok(Some(i + 1))
+        },
+    )
 }
 
 fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.copy)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.copy)?;
     let check = call(&body, native.image_check)?;
-    let receiver = if image.format() == object::BinaryFormat::MachO {
-        Register::RDI
-    } else {
-        Register::RCX
-    };
+    let macos = image.format() == object::BinaryFormat::MachO;
+    let receiver = if macos { R::RDI } else { R::RCX };
     let source = unique(
         body[..check]
             .iter()
             .enumerate()
-            .filter_map(|(index, i)| {
-                let address = i.code() == Code::Lea_r64_m
-                    && i.memory_base() == receiver
-                    && i.memory_index() == Register::None
-                    && i.memory_displacement64() as i64 == native.message_field;
-                let offset = i.mnemonic() == Mnemonic::Add
-                    && i.op0_register() == receiver
-                    && i.op1_kind() == OpKind::Immediate32to64
-                    && i.immediate32to64() == native.message_field;
+            .filter_map(|(index, op)| {
+                let i = op.instruction();
+                let address = i.mnemonic() == Mnemonic::LEA
+                    && op.memory().is_some_and(|m| {
+                        m.base == receiver
+                            && m.index == R::INVALID
+                            && m.displacement == native.message_field
+                    });
+                let offset = i.mnemonic() == Mnemonic::ADD
+                    && i.register(0) == Some(receiver)
+                    && i.immediate(1) == Some(native.message_field as u64);
                 (address || offset).then_some(index)
             })
             .collect(),
         "剪贴板的消息参数",
     )?;
-    let result = body[check + 1];
-    if result.mnemonic() != Mnemonic::Mov
-        || result.op0_kind() != OpKind::Register
-        || !matches!(result.op1_register(), Register::AL | Register::EAX)
-    {
-        return Err("无法识别剪贴板图片标志".into());
-    }
+    let result = body[check + 1].instruction();
+    let reg = result
+        .register(0)
+        .filter(|_| {
+            result.mnemonic() == Mnemonic::MOV && matches!(result.register(1), Some(R::AL | R::EAX))
+        })
+        .ok_or("无法识别剪贴板图片标志")?;
     let flag = body[check + 2..]
         .iter()
-        .find(|i| {
-            i.code() == Code::Mov_rm8_r8
-                && i.op0_kind() == OpKind::Memory
-                && i.op1_register().full_register() == result.op0_register().full_register()
+        .find_map(|op| {
+            let i = op.instruction();
+            let src = i.register(1)?;
+            (i.code() == Code::MOV_RM8_GPR8
+                && i.memory_operand_index() == Some(0)
+                && src.enclosing(Bits64) == reg.enclosing(Bits64))
+            .then_some(src)
         })
-        .ok_or("找不到复制回调的图片标志")?
-        .op1_register();
-    let mut code = CodeAssembler::new(64)?;
-    if image.format() == object::BinaryFormat::MachO {
-        let dispatch = image.instructions(&native.delegate)?;
-        let slots: BTreeSet<_> = dispatch
-            .windows(2)
-            .filter_map(|w| {
-                let (call, cmp) = (&w[0], &w[1]);
-                (call.code() == Code::Call_rm64
-                    && call.op0_kind() == OpKind::Memory
-                    && cmp.code() == Code::Cmp_rm32_imm8
-                    && cmp.op0_register() == Register::EAX
-                    && cmp.immediate8to32() == 10)
-                    .then_some(call.memory_displacement64())
+        .ok_or("找不到复制回调的图片标志")?;
+    let kind = if macos {
+        let dispatch = instructions(image, &native.delegate)?;
+        let slots = dispatch
+            .array_windows()
+            .filter_map(|[call, cmp]| {
+                (call.instruction().code() == Code::CALL_NEAR_RM64
+                    && cmp.instruction().code() == Code::CMP_RM32_IMMB
+                    && cmp.instruction().register(0) == Some(R::EAX)
+                    && cmp.instruction().immediate(1) == Some(10))
+                .then_some(call.memory()?.displacement)
             })
-            .collect();
+            .collect::<BTreeSet<_>>();
         let slot = unique(slots.into_iter().collect(), "图片预览的聊天项类型调用")?;
-        let method = pointed(image, native.view_table + slot)?;
-        let getter = image.instructions(&function(image, method)?)?;
-        let kind = unique(
+        let method = pointed(
+            image,
+            native
+                .view_table
+                .checked_add_signed(slot)
+                .ok_or("找不到类型方法")?,
+        )?;
+        let getter = instructions(image, &function(image, method)?)?;
+        Some(unique(
             getter
                 .iter()
-                .take_while(|i| i.mnemonic() != Mnemonic::Ret)
-                .filter(|i| {
-                    i.code() == Code::Mov_r32_rm32
-                        && i.op0_register() == Register::EAX
-                        && i.memory_base() == receiver
-                        && i.memory_index() == Register::None
+                .take_while(|op| op.instruction().mnemonic() != Mnemonic::RET)
+                .filter_map(|op| {
+                    let inst = op.instruction();
+                    let mem = op.memory()?;
+                    (inst.code() == Code::MOV_GPR32_RM32
+                        && inst.register(0) == Some(R::EAX)
+                        && mem.base == receiver
+                        && mem.index == R::INVALID)
+                        .then_some(mem.displacement)
                 })
-                .map(|i| i.memory_displacement64() as i64)
                 .collect(),
             "聊天项类型字段",
-        )?;
-        code.add_instruction(body[source])?;
-        code.cmp(
-            dword_ptr(body[source].op0_register()) + (kind - native.message_field),
-            22,
-        )?;
-        code.add_instruction(Instruction::with1(Code::Sete_rm8, flag)?)?;
+        )?)
     } else {
-        code.lea(rax, ptr(Register::RIP) + native.view_table)?;
-        code.add_instruction(Instruction::with2(
-            Code::Cmp_rm64_r64,
-            iced_x86::MemoryOperand::with_base(receiver),
-            Register::RAX,
-        )?)?;
-        code.add_instruction(Instruction::with1(Code::Sete_rm8, flag)?)?;
-        code.add_instruction(body[source])?;
-    }
-    output.replace(source..source + 1, &mut code)?;
-    let mut code = CodeAssembler::new(64)?;
-    if result.op1_register() == Register::AL {
-        code.add_instruction(Instruction::with2(Code::Or_rm8_r8, flag, Register::AL)?)?;
-    } else {
-        code.add_instruction(Instruction::with2(Code::Or_rm8_r8, Register::AL, flag)?)?;
-        code.add_instruction(result)?;
-    }
-    output.replace(check + 1..check + 2, &mut code)?;
-    if image.format() == object::BinaryFormat::MachO {
+        None
+    };
+    let mut cleanup = None;
+    if macos {
         // Release the clipboard callback's temporary owner with its own unwind destructor.
         let returned = epilogue(&body)?;
-        let original_drop = image.instructions(&function(image, native.shared_destroy)?)?;
+        let original_drop = x64::instructions(image, &function(image, native.shared_destroy)?)?;
         let release = original_drop
             .iter()
-            .find(|op| op.code() == Code::Jmp_rel32_64)
-            .map(Instruction::near_branch_target);
+            .find(|op| op.instruction().code() == Code::JMP_RELBRD)
+            .and_then(|op| op.instruction().near_branch_target());
         if let Some(release) = release {
             let cleanups = calls(&body[returned..])
                 .filter_map(|(index, t)| {
-                    stack_argument(&body, returned + index, Register::RDI)
+                    stack_argument(&body, returned + index, R::RDI)
                         .ok()
                         .map(|slot| (slot, t))
                 })
                 .collect::<Vec<_>>();
             for (index, w) in body[..returned].windows(13).enumerate() {
-                let slot = w[0].memory_displacement64() as i64 - 8;
-                let reg = w[0].op0_register();
-                if w[0].code() != Code::Mov_r64_rm64
-                    || w[0].memory_base() != Register::RBP
-                    || w[1].mnemonic() != Mnemonic::Test
-                    || w[1].op0_register() != reg
-                    || w[1].op1_register() != reg
-                    || w[2].mnemonic() != Mnemonic::Je
-                    || w[2].near_branch_target() != w[12].ip()
-                    || w[3].mnemonic() != Mnemonic::Mov
-                    || w[3].op0_register() != Register::RAX
-                    || w[3].immediate32to64() != -1
-                    || w[4].mnemonic() != Mnemonic::Xadd
-                    || !w[4].has_lock_prefix()
-                    || w[4].memory_base() != reg
-                    || w[4].memory_displacement64() != 8
-                    || w[4].op1_register() != Register::RAX
-                    || w[5].mnemonic() != Mnemonic::Test
-                    || w[5].op0_register() != Register::RAX
-                    || w[5].op1_register() != Register::RAX
-                    || w[6].mnemonic() != Mnemonic::Jne
-                    || w[6].near_branch_target() != w[12].ip()
+                let Some(slot) = stack(&w[0]).map(|v| v - 8) else {
+                    continue;
+                };
+                let reg = w[0].instruction().register(0);
+                if w[0].instruction().code() != Code::MOV_GPR64_RM64
+                    || w[0].memory().map(|m| m.base) != Some(R::RBP)
+                    || w[1].instruction().mnemonic() != Mnemonic::TEST
+                    || w[1].instruction().register(0) != reg
+                    || w[1].instruction().register(1) != reg
+                    || w[2].instruction().mnemonic() != Mnemonic::JZ
+                    || w[2].instruction().near_branch_target() != Some(w[12].ip())
+                    || w[3].instruction().mnemonic() != Mnemonic::MOV
+                    || w[3].instruction().register(0) != Some(R::RAX)
+                    || w[3].instruction().immediate(1) != Some(u64::MAX)
+                    || w[4].instruction().mnemonic() != Mnemonic::XADD
+                    || !w[4].instruction().modifiers().lock
+                    || w[4].memory().map(|m| m.base) != reg
+                    || w[4].memory().map(|m| m.displacement) != Some(8)
+                    || w[4].instruction().register(1) != Some(R::RAX)
+                    || w[5].instruction().mnemonic() != Mnemonic::TEST
+                    || w[5].instruction().register(0) != Some(R::RAX)
+                    || w[5].instruction().register(1) != Some(R::RAX)
+                    || w[6].instruction().mnemonic() != Mnemonic::JNZ
+                    || w[6].instruction().near_branch_target() != Some(w[12].ip())
                 {
                     continue;
                 }
-                if w[7].code() != Code::Mov_r64_rm64
-                    || w[7].op0_register() != Register::RAX
-                    || w[7].memory_base() != reg
-                    || w[7].memory_displacement64() != 0
+                if w[7].instruction().code() != Code::MOV_GPR64_RM64
+                    || w[7].instruction().register(0) != Some(R::RAX)
+                    || w[7].memory().map(|m| m.base) != reg
+                    || w[7].memory().map(|m| m.displacement) != Some(0)
                     || [8, 10].iter().any(|&i| {
-                        w[i].mnemonic() != Mnemonic::Mov
-                            || w[i].op0_register() != Register::RDI
-                            || w[i].op1_register() != reg
+                        w[i].instruction().mnemonic() != Mnemonic::MOV
+                            || w[i].instruction().register(0) != Some(R::RDI)
+                            || w[i].instruction().register(1) != reg
                     })
-                    || w[9].code() != Code::Call_rm64
-                    || w[9].memory_base() != Register::RAX
-                    || w[9].memory_displacement64() != 16
-                    || w[12].mnemonic() != Mnemonic::Mov
-                    || w[12].op0_register() != reg
-                    || w[12].memory_base() == reg
+                    || w[9].instruction().code() != Code::CALL_NEAR_RM64
+                    || w[9].memory().map(|m| m.base) != Some(R::RAX)
+                    || w[9].memory().map(|m| m.displacement) != Some(16)
+                    || w[12].instruction().mnemonic() != Mnemonic::MOV
+                    || w[12].instruction().register(0) != reg
+                    || w[12].memory().map(|m| m.base) == reg
                 {
                     continue;
                 }
@@ -1921,85 +1919,117 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                 let Some((_, target)) = cleanups.iter().find(|(s, _)| *s == slot) else {
                     continue;
                 };
-                let drop = image.instructions(&function(image, *target)?)?;
+                let drop = x64::instructions(image, &function(image, *target)?)?;
                 if drop.len() != original_drop.len()
                     || !drop.iter().zip(&original_drop).all(|(a, b)| {
-                        let mut a = *a;
-                        let mut b = *b;
-                        if a.is_jcc_short_or_near() && b.is_jcc_short_or_near() {
-                            a.set_near_branch64(a.near_branch_target() - *target);
-                            b.set_near_branch64(b.near_branch_target() - native.shared_destroy);
+                        let (a, b) = (a.instruction(), b.instruction());
+                        if a.flow().conditional
+                            && b.flow().conditional
+                            && a.flow().is_jump()
+                            && b.flow().is_jump()
+                        {
+                            a.mnemonic() == b.mnemonic()
+                                && a.near_branch_target().map(|t| t.wrapping_sub(*target))
+                                    == b.near_branch_target()
+                                        .map(|t| t.wrapping_sub(native.shared_destroy))
+                        } else {
+                            a == b
                         }
-                        a == b
                     })
                 {
                     continue;
                 }
-                destroy(&mut output, index..end, slot, *target)?;
+                cleanup = Some((index, end, slot, *target));
                 break;
             }
         }
     }
-    output.finish()
+    rewrite(image, &native.copy, &body, |i, code, _| {
+        if i == source {
+            if let Some(kind) = kind {
+                let base = body[source]
+                    .instruction()
+                    .register(0)
+                    .ok_or("找不到剪贴板消息寄存器")?;
+                code.push(&body[source]);
+                x86!(code; cmp dword [{base} + {kind - native.message_field}], 22; setz {flag};);
+            } else {
+                x86!(code; lea rax, [rip + @{native.view_table}]; cmp [{receiver}], rax; setz {flag};);
+                code.push(&body[source]);
+            }
+        } else if i == check + 1 {
+            if result.register(1) == Some(R::AL) {
+                x86!(code; or {flag}, al;);
+            } else {
+                x86!(code; or al, {flag};);
+                code.push(&body[i]);
+            }
+        } else if let Some((start, end, slot, target)) = cleanup
+            && i == start
+        {
+            x86!(code; lea rdi, [rbp + {slot}]; call @{target};);
+            return Ok(Some(end));
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(i + 1))
+    })
 }
 
 fn empty(image: &Image<'_>, address: u64) -> Result<bool> {
-    let mut decoder = Decoder::with_ip(64, image.data(address, 16)?, address, DecoderOptions::NONE);
-    let mut first = decoder.decode();
-    if first.code() == Code::Push_r64 && first.op0_register() == Register::RBP {
-        let frame = decoder.decode();
-        let leave = decoder.decode();
-        if frame.mnemonic() != Mnemonic::Mov
-            || frame.op0_register() != Register::RBP
-            || frame.op1_register() != Register::RSP
-            || leave.code() != Code::Pop_r64
-            || leave.op0_register() != Register::RBP
+    let mut decoder = Decoder::new(Bits64, image.data(address, 16)?, address);
+    let Ok(mut first) = decoder.decode() else {
+        return Ok(false);
+    };
+    if first.code() == Code::PUSH_GPR64_50 && first.register(0) == Some(R::RBP) {
+        let (Ok(frame), Ok(leave), Ok(ret)) =
+            (decoder.decode(), decoder.decode(), decoder.decode())
+        else {
+            return Ok(false);
+        };
+        if frame.mnemonic() != Mnemonic::MOV
+            || !frame.operands().eq([R::RBP.into(), R::RSP.into()])
+            || leave.code() != Code::POP_GPR64_58
+            || leave.register(0) != Some(R::RBP)
         {
             return Ok(false);
         }
-        first = decoder.decode();
+        first = ret;
     }
-    Ok(first.mnemonic() == Mnemonic::Ret)
+    Ok(first.mnemonic() == Mnemonic::RET)
 }
 
 fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.menu)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.menu)?;
     let macos = image.format() == object::BinaryFormat::MachO;
-    let this = if macos {
-        saved(&body, Register::RDI)?
-    } else {
-        Register::RSI
-    };
+    let this = if macos { saved(&body, R::RDI)? } else { R::RSI };
     let table = unique(tables(image, referenced(&body))?, "表情菜单回调")?;
     let table_index = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.is_ip_rel_memory_operand()
-                    && instruction.ip_rel_memory_address() == table)
-                    .then_some(index)
+            .filter_map(|(index, op)| {
+                (op.instruction().ip_relative_memory_address() == Some(table)).then_some(index)
             })
             .collect(),
         "表情菜单回调构造",
     )?;
     let callback = &body[table_index + 1];
-    if callback.mnemonic() != Mnemonic::Mov
-        || callback.memory_base() != Register::RBP
-        || callback.op1_register() != Register::RAX
+    if callback.instruction().mnemonic() != Mnemonic::MOV
+        || callback.memory().map(|m| m.base) != Some(R::RBP)
+        || callback.instruction().register(1) != Some(R::RAX)
     {
         return Err("无法识别表情菜单回调存储".into());
     }
-    let storage = callback.memory_displacement64() as i64;
-    let action_register = if macos { Register::ESI } else { Register::EDX };
+    let storage = stack(callback).ok_or("找不到表情菜单回调存储")?;
+    let action_register = if macos { R::ESI } else { R::EDX };
     let action = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.code() == Code::Mov_r32_imm32
-                    && instruction.op0_register() == action_register
-                    && instruction.immediate32() == 0x3f9)
-                    .then_some(index)
+            .filter_map(|(index, op)| {
+                (op.instruction().code() == Code::MOV_GPR32_IMM32
+                    && op.instruction().register(0) == Some(action_register)
+                    && op.instruction().immediate(1) == Some(0x3f9))
+                .then_some(index)
             })
             .collect(),
         "添加表情菜单项",
@@ -2008,38 +2038,36 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         .next()
         .map(|(index, _)| action + index)
         .ok_or("找不到表情菜单添加调用")?;
-    let role_register = if macos { Register::RCX } else { Register::R9 };
+    let role_register = if macos { R::RCX } else { R::R9 };
     let role_slot = stack_argument(&body, append, role_register)?;
     let role = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.code() == Code::Mov_rm32_imm32
-                    && instruction.memory_base() == Register::RBP
-                    && instruction.memory_displacement64() as i64 == role_slot
-                    && instruction.immediate32() == 11)
-                    .then_some(index)
+            .filter_map(|(index, op)| {
+                (op.instruction().code() == Code::MOV_RM32_IMM32
+                    && op.memory().map(|m| m.base) == Some(R::RBP)
+                    && op.memory().map(|m| m.displacement) == Some(role_slot)
+                    && op.instruction().immediate(1) == Some(11))
+                .then_some(index)
             })
             .collect(),
         "表情菜单类型",
     )?;
     let (text, text_getter) = if macos {
-        let copy = image.instructions(&function(image, native.copy_text)?)?;
+        let copy = x64::instructions(image, &function(image, native.copy_text)?)?;
         let catalog = copy
             .iter()
-            .find(|op| op.is_ip_rel_memory_operand())
-            .ok_or("找不到菜单文字目录")?
-            .ip_rel_memory_address();
+            .find_map(|op| op.instruction().ip_relative_memory_address())
+            .ok_or("找不到菜单文字目录")?;
         let mut labels = Vec::new();
         for (index, target) in calls(&body[..role]) {
             let Ok(range) = function(image, target) else {
                 continue;
             };
-            if image
-                .instructions(&range)?
-                .iter()
-                .find(|op| op.is_ip_rel_memory_operand())
-                .is_some_and(|op| op.ip_rel_memory_address() == catalog)
+            if x64::decoder(image, &range)?
+                .flatten()
+                .find_map(|op| op.ip_relative_memory_address())
+                == Some(catalog)
             {
                 labels.push((index, target));
             }
@@ -2055,35 +2083,38 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         body[epilogue(&body)?].ip()
     } else {
         body.iter()
-            .rfind(|op| op.code() == Code::Jmp_rel32_64)
+            .rfind(|op| op.instruction().code() == Code::JMP_RELBRD)
+            .and_then(|op| op.instruction().near_branch_target())
             .ok_or("找不到菜单构造返回")?
-            .near_branch_target()
     };
     let finish = body
         .iter()
         .enumerate()
         .skip(append + 1)
-        .rfind(|(_, op)| op.code() == Code::Jmp_rel32_64 && op.near_branch_target() == returned)
+        .rfind(|(_, op)| {
+            op.instruction().code() == Code::JMP_RELBRD
+                && op.instruction().near_branch_target() == Some(returned)
+        })
         .map(|(index, _)| index)
         .ok_or("找不到菜单构造返回")?;
     let (initialize, context, context_start) = if macos {
-        let input = saved(&body, Register::RSI)?;
+        let input = saved(&body, R::RSI)?;
         let context = unique(
             calls(&body[..table_index])
                 .filter_map(|(index, _)| {
-                    argument(&body, index, Register::RDI)
+                    argument(&body, index, R::RDI)
                         .ok()
                         .filter(|op| {
-                            op.code() == Code::Mov_r64_rm64
-                                && op.memory_base() == input
-                                && op.memory_displacement64() == 0
+                            op.instruction().code() == Code::MOV_GPR64_RM64
+                                && op.memory().map(|m| m.base) == Some(input)
+                                && op.memory().map(|m| m.displacement) == Some(0)
                         })
                         .map(|_| index)
                 })
                 .collect(),
             "菜单上下文",
         )?;
-        let context_start = position(&body, argument(&body, context, Register::RDI)?.ip())?;
+        let context_start = position(&body, argument(&body, context, R::RDI)?.ip())?;
         let mut inherited = Vec::new();
         for (index, target) in calls(&body[..context]) {
             if empty(image, target)? {
@@ -2094,9 +2125,9 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         let initialize = body[..inherited]
             .iter()
             .position(|op| {
-                op.code() == Code::Mov_r64_rm64
-                    && op.memory_base() == input
-                    && op.memory_displacement64() == 8
+                op.instruction().code() == Code::MOV_GPR64_RM64
+                    && op.memory().map(|m| m.base) == Some(input)
+                    && op.memory().map(|m| m.displacement) == Some(8)
             })
             .ok_or("找不到继承菜单参数初始化")?;
         (initialize..context_start, context, context_start)
@@ -2104,13 +2135,14 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         let mut inherited = Vec::new();
         for (index, target) in calls(&body[..table_index]) {
             let bytes = image.data(target, 16)?;
-            if Decoder::with_ip(64, bytes, target, DecoderOptions::NONE)
-                .into_iter()
-                .any(|instruction| {
-                    instruction.code() == Code::Mov_r64_rm64
-                        && instruction.op0_register() == Register::RSI
-                        && instruction.memory_base() == Register::RDX
-                        && instruction.memory_displacement64() == 8
+            if Decoder::new(Bits64, bytes, target)
+                .records()
+                .flatten()
+                .any(|op| {
+                    op.instruction().code() == Code::MOV_GPR64_RM64
+                        && op.instruction().register(0) == Some(R::RSI)
+                        && op.memory().map(|m| m.base) == Some(R::RDX)
+                        && op.memory().map(|m| m.displacement) == Some(8)
                 })
             {
                 inherited.push(index);
@@ -2119,9 +2151,9 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         let inherited = unique(inherited, "继承菜单调用")?;
         let initialize = body[..inherited]
             .iter()
-            .rposition(|instruction| {
-                instruction.mnemonic() == Mnemonic::Xorps
-                    && instruction.op0_register() == Register::XMM0
+            .rposition(|op| {
+                op.instruction().mnemonic() == Mnemonic::XORPS
+                    && op.instruction().register(0) == Some(R::XMM0)
             })
             .ok_or("找不到继承菜单参数初始化")?;
         let context = calls(&body[inherited + 1..])
@@ -2132,143 +2164,141 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     };
     let information = body[context + 1..]
         .iter()
-        .position(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.memory_base() == this
-                && instruction.memory_displacement64() as i64 == native.info_field
+        .position(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op.memory().map(|m| m.base) == Some(this)
+                && op.memory().map(|m| m.displacement) == Some(native.info_field)
         })
         .map(|index| context + 1 + index)
         .ok_or("找不到表情可用性检查")?;
-    let receiver = if macos { Register::RDI } else { Register::RCX };
+    let receiver = if macos { R::RDI } else { R::RCX };
     let available = if macos {
         body[information + 1..]
             .iter()
             .position(|op| {
-                op.mnemonic() == Mnemonic::Lea
-                    && op.op0_register() == receiver
-                    && op.memory_base() == this
-                    && op.memory_displacement64() as i64 == native.message_field
+                op.instruction().mnemonic() == Mnemonic::LEA
+                    && op.instruction().register(0) == Some(receiver)
+                    && op.memory().map(|m| m.base) == Some(this)
+                    && op.memory().map(|m| m.displacement) == Some(native.message_field)
             })
             .map(|index| information + 1 + index)
             .ok_or("找不到表情收藏条件")?
     } else {
         information + 3
     };
-    if body[available].mnemonic() != Mnemonic::Lea
-        || body[available].op0_register() != receiver
-        || body[available].memory_base() != this
-        || body[available].memory_displacement64() as i64 != native.message_field
+    if body[available].instruction().mnemonic() != Mnemonic::LEA
+        || body[available].instruction().register(0) != Some(receiver)
+        || body[available].memory().map(|m| m.base) != Some(this)
+        || body[available].memory().map(|m| m.displacement) != Some(native.message_field)
     {
         return Err("无法识别表情收藏条件".into());
     }
-    let mut code = CodeAssembler::new(64)?;
-    code.mov(dword_ptr(rbp + role_slot), 1)?;
-    output.replace(initialize, &mut code)?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut favorite = code.create_label();
-    let mut favorite_only = code.create_label();
-    if !macos {
-        code.cmp(dword_ptr(rbp + role_slot), 1)?;
-        code.jne(favorite)?;
-    }
-    if macos {
-        code.lea(rdi, ptr(this) + native.message_field)?;
-        code.call(native.copy_blocked)?;
-        code.test(al, al)?;
-        code.jne(favorite_only)?;
-        code.lea(rdi, ptr(rbp + storage))?;
-        code.mov(rsi, qword_ptr(this) + native.info_field)?;
-        code.call(native.path)?;
-        code.movzx(eax, byte_ptr(rbp + storage))?;
-        code.shr(eax, 1)?;
-        code.cmovb(rax, qword_ptr(rbp + storage + 8))?;
-        code.test(rax, rax)?;
-        code.setne(byte_ptr(rbp + role_slot))?;
-        code.lea(rdi, ptr(rbp + storage))?;
-        code.call(native.path_destroy)?;
-        code.cmp(dword_ptr(rbp + role_slot), 1)?;
-        code.je(body[text].ip())?;
-    } else {
-        code.lea(rcx, ptr(rsi + native.message_field))?;
-        code.call(native.copy_blocked)?;
-        code.test(al, al)?;
-        code.jne(favorite_only)?;
-        code.mov(rcx, qword_ptr(rsi + native.info_field))?;
-        code.lea(rdx, ptr(rbp + storage))?;
-        code.call(native.path)?;
-        code.mov(rbx, qword_ptr(rbp + storage + 16))?;
-        code.lea(rcx, ptr(rbp + storage))?;
-        code.call(native.path_destroy)?;
-        code.test(rbx, rbx)?;
-        code.jne(body[table_index].ip())?;
-    }
-    code.set_label(&mut favorite_only)?;
-    code.mov(dword_ptr(rbp + role_slot), 11)?;
-    code.set_label(&mut favorite)?;
-    code.add_instruction(body[available])?;
-    let repeat = if macos {
-        code.assemble_options(
-            output.cursor,
-            iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-        )?
-        .label_ip(&favorite_only)?
-    } else {
-        body[context_start].ip()
-    };
-    output.replace(available..available + 1, &mut code)?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut chosen = code.create_label();
-    code.add_instruction(body[table_index])?;
-    code.cmp(dword_ptr(rbp + role_slot), 1)?;
-    code.jne(chosen)?;
-    code.lea(rax, ptr(Register::RIP) + native.copy_table)?;
-    code.set_label(&mut chosen)?;
-    output.replace(table_index..table_index + 1, &mut code)?;
-    output.replace(role..role + 1, &mut CodeAssembler::new(64)?)?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut original = code.create_label();
-    let mut ready = code.create_label();
-    code.cmp(dword_ptr(rbp + role_slot), 1)?;
-    code.jne(original)?;
-    code.call(native.copy_text)?;
-    code.jmp(ready)?;
-    code.set_label(&mut original)?;
-    code.call(text_getter)?;
-    code.set_label(&mut ready)?;
-    output.replace(text..text + 1, &mut code)?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut ready = code.create_label();
-    code.add_instruction(body[action])?;
-    code.cmp(dword_ptr(rbp + role_slot), 1)?;
-    code.jne(ready)?;
-    if macos {
-        code.mov(esi, 0x3f0)?;
-    } else {
-        code.mov(edx, 0x3f0)?;
-    }
-    code.set_label(&mut ready)?;
-    output.replace(action..action + 1, &mut code)?;
-    for (index, instruction) in body.iter().enumerate().take(finish).skip(append + 1) {
-        if matches!(instruction.mnemonic(), Mnemonic::Je | Mnemonic::Jne)
-            && instruction.near_branch_target() == returned
-        {
-            let mut branch = *instruction;
-            branch.set_near_branch64(body[finish].ip());
-            let mut code = CodeAssembler::new(64)?;
-            code.add_instruction(branch)?;
-            output.replace(index..index + 1, &mut code)?;
-        }
-    }
-    let mut code = CodeAssembler::new(64)?;
-    code.cmp(dword_ptr(rbp + role_slot), 1)?;
-    code.jne(returned)?;
-    if !macos {
-        code.mov(dword_ptr(rbp + role_slot), 11)?;
-    }
-    code.jmp(repeat)?;
-    output.replace(finish..finish + 1, &mut code)?;
-    compact_string(&mut output, native.string_destroy)?;
-    output.finish()
+
+    let mut repeat = None;
+    compact_string(
+        image,
+        &native.menu,
+        &body,
+        native.string_destroy,
+        |i, code, labels| {
+            if i == initialize.start {
+                x86!(code; mov dword [rbp + {role_slot}], 1;);
+                return Ok(Some(initialize.end));
+            }
+            if i == available {
+                let favorite = code.label();
+                let favorite_only = code.label();
+                if macos {
+                    x86!(code;
+                        lea rdi, [{this} + {native.message_field}];
+                        call @{native.copy_blocked};
+                        test al, al;
+                        jnz @{favorite_only};
+                        lea rdi, [rbp + {storage}];
+                        mov rsi, [{this} + {native.info_field}];
+                        call @{native.path};
+                        movzx eax, byte [rbp + {storage}];
+                        shr eax, 1;
+                        cmovb rax, [rbp + {storage + 8}];
+                        test rax, rax;
+                        setnz byte [rbp + {role_slot}];
+                        lea rdi, [rbp + {storage}];
+                        call @{native.path_destroy};
+                        cmp dword [rbp + {role_slot}], 1;
+                        jz @{labels.label(text)};
+                    );
+                } else {
+                    x86!(code;
+                        cmp dword [rbp + {role_slot}], 1;
+                        jnz @{favorite};
+                        lea rcx, [rsi + {native.message_field}];
+                        call @{native.copy_blocked};
+                        test al, al;
+                        jnz @{favorite_only};
+                        mov rcx, [rsi + {native.info_field}];
+                        lea rdx, [rbp + {storage}];
+                        call @{native.path};
+                        mov rbx, [rbp + {storage + 16}];
+                        lea rcx, [rbp + {storage}];
+                        call @{native.path_destroy};
+                        test rbx, rbx;
+                        jnz @{labels.label(table_index)};
+                    );
+                }
+                code.place(favorite_only);
+                x86!(code; mov dword [rbp + {role_slot}], 11;);
+                code.place(favorite).push(&body[i]);
+                repeat = Some(if macos {
+                    favorite_only
+                } else {
+                    labels.label(context_start)
+                });
+            } else if i == table_index {
+                code.push(&body[i]);
+                x86!(code;
+                    cmp dword [rbp + {role_slot}], 1;
+                    jnz @chosen;
+                    lea rax, [rip + @{native.copy_table}];
+                    @chosen:;
+                );
+            } else if i == text {
+                x86!(code;
+                    cmp dword [rbp + {role_slot}], 1;
+                    jnz @original;
+                    call @{native.copy_text};
+                    jmp @ready;
+                    @original: call @{text_getter};
+                    @ready:;
+                );
+            } else if i == action {
+                code.push(&body[i]);
+                x86!(code;
+                    cmp dword [rbp + {role_slot}], 1;
+                    jnz @ready;
+                    mov {action_register}, 0x3f0;
+                    @ready:;
+                );
+            } else if i > append
+                && i < finish
+                && matches!(
+                    body[i].instruction().mnemonic(),
+                    Mnemonic::JZ | Mnemonic::JNZ
+                )
+                && body[i].instruction().near_branch_target() == Some(returned)
+            {
+                code.branch(body[i].instruction().assembly(Bits64), labels.label(finish));
+            } else if i == finish {
+                x86!(code; cmp dword [rbp + {role_slot}], 1; jnz @{x64::target(labels,returned)};);
+                if !macos {
+                    x86!(code; mov dword [rbp + {role_slot}], 11;);
+                }
+                code.jmp(repeat.ok_or("找不到表情收藏条件")?);
+            } else if i != role {
+                return Ok(None);
+            }
+            Ok(Some(i + 1))
+        },
+    )
 }
 
 fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {
@@ -2297,113 +2327,113 @@ fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<
             .collect(),
         "媒体预览分派虚函数位置",
     )?;
-    let mut output = Body::new(image, &native.click)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.click)?;
     let invoked = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, instruction)| {
-                (instruction.code() == Code::Call_rm64
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_displacement64() == delegate)
-                    .then_some(index)
+            .filter_map(|(i, op)| {
+                (op.instruction().code() == Code::CALL_NEAR_RM64
+                    && op.memory()?.displacement as u64 == delegate)
+                    .then_some(i)
             })
             .collect(),
         "图片预览分派调用",
     )?;
-    let receiver = if image.format() == object::BinaryFormat::MachO {
-        Register::RDI
-    } else {
-        Register::RCX
-    };
-    let this = saved(&body, receiver)?;
-    let mut code = CodeAssembler::new(64)?;
-    compare(&mut code, dword_ptr(this) + native.message_field)?;
-    code.je(body[epilogue(&body)?].ip())?;
-    code.add_instruction(body[invoked + 1])?;
-    output.replace(invoked + 1..invoked + 2, &mut code)?;
-    compact_string(&mut output, native.string_destroy)?;
-    edits.extend(output.finish()?);
-    let mut output = Body::new(image, &native.delegate)?;
-    let body = output.original.clone();
-    let kinds: BTreeSet<_> = body
+    let macos = image.format() == object::BinaryFormat::MachO;
+    let this = saved(&body, if macos { R::RDI } else { R::RCX })?;
+    let ep = epilogue(&body)?;
+    edits.extend(compact_string(
+        image,
+        &native.click,
+        &body,
+        native.string_destroy,
+        |i, code, labels| {
+            if i != invoked + 1 {
+                return Ok(None);
+            }
+            compare(code, this, native.message_field);
+            code.branch(Mnemonic::JZ, labels.label(ep));
+            x64::emit(code, labels, &body[i]);
+            Ok(Some(i + 1))
+        },
+    )?);
+    let body = instructions(image, &native.delegate)?;
+    let kinds = body
         .iter()
-        .filter(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && instruction.op0_register() == Register::EAX
-                && instruction.op1_kind() == OpKind::Immediate8to32
+        .filter_map(|op| {
+            let i = op.instruction();
+            (i.code() == Code::CMP_RM32_IMMB && i.register(0) == Some(R::EAX))
+                .then_some(i.immediate(1)?)
         })
-        .map(Instruction::immediate8to32)
-        .collect();
+        .collect::<BTreeSet<_>>();
     if kinds != BTreeSet::from([10, 11, 12, 13, 26]) {
         return Err("无法识别媒体预览类型集合".into());
     }
-    let branch = unique(
-        body.windows(2)
-            .enumerate()
-            .filter_map(|(index, window)| {
-                (window[0].mnemonic() == Mnemonic::Cmp
-                    && window[0].op0_register() == Register::EAX
-                    && window[0].op1_kind() == OpKind::Immediate8to32
-                    && window[0].immediate8to32() == 10
-                    && window[1].mnemonic() == Mnemonic::Je)
-                    .then_some(index)
-            })
-            .collect(),
-        "图片预览类型检查",
-    )?;
-    let start = unique(
-        body.windows(2)
-            .filter_map(|window| {
-                (window[0].mnemonic() == Mnemonic::Cmp
-                    && window[0].op0_register() == Register::EAX
-                    && window[0].op1_kind() == OpKind::Immediate8to32
-                    && window[0].immediate8to32() == 26
-                    && window[1].mnemonic() == Mnemonic::Jne)
-                    .then_some(window[1].near_branch_target())
-            })
-            .collect(),
-        "普通消息预览分派",
-    )?;
-    let start = position(&body, start)?;
-    let accepted = body[branch + 1].near_branch_target();
-    let end = position(&body, accepted)?;
-    let returned = if image.format() == object::BinaryFormat::MachO {
-        body[epilogue(&body)?].ip()
-    } else {
-        body.last()
-            .filter(|instruction| instruction.mnemonic() == Mnemonic::Jmp)
-            .ok_or("找不到预览分派返回")?
-            .near_branch_target()
+    let dispatch = |kind, jump, name| {
+        unique(
+            body.array_windows()
+                .filter_map(|[op, branch]| {
+                    let i = op.instruction();
+                    (i.code() == Code::CMP_RM32_IMMB
+                        && i.register(0) == Some(R::EAX)
+                        && i.immediate(1) == Some(kind)
+                        && branch.instruction().mnemonic() == jump)
+                        .then_some(branch.instruction().near_branch_target()?)
+                })
+                .collect(),
+            name,
+        )
     };
-    let mut code = CodeAssembler::new(64)?;
-    code.lea(edx, ptr(rax - 10))?;
-    code.cmp(edx, 3)?;
-    code.jbe(accepted)?;
-    code.cmp(eax, 22)?;
-    code.je(accepted)?;
-    code.jmp(returned)?;
-    output.replace(start..end, &mut code)?;
-    if image.format() == object::BinaryFormat::Pe {
+    let start = position(&body, dispatch(26, Mnemonic::JNZ, "普通消息预览分派")?)?;
+    let accepted = dispatch(10, Mnemonic::JZ, "图片预览类型检查")?;
+    let end = position(&body, accepted)?;
+    let (returned, tail) = if macos {
+        (body[epilogue(&body)?].ip(), body.len())
+    } else {
+        let target = body
+            .last()
+            .filter(|op| op.instruction().mnemonic() == Mnemonic::JMP)
+            .and_then(|op| op.instruction().near_branch_target())
+            .ok_or("找不到预览分派返回")?;
         let tail = body
             .iter()
-            .rposition(|instruction| instruction.mnemonic() == Mnemonic::Ret)
+            .rposition(|op| op.instruction().mnemonic() == Mnemonic::RET)
             .ok_or("找不到预览分派结束位置")?
             + 1;
-        output.replace(tail..body.len(), &mut CodeAssembler::new(64)?)?;
-    }
-    edits.extend(output.finish()?);
+        (target, tail)
+    };
+    edits.extend(rewrite(
+        image,
+        &native.delegate,
+        &body,
+        |i, code, labels| {
+            if i == tail {
+                return Ok(Some(body.len()));
+            }
+            if i != start {
+                return Ok(None);
+            }
+            x86!(code;
+                lea edx, [rax - 10];
+                cmp edx, 3;
+                jbe @{labels.label(end)};
+                cmp eax, 22;
+                jz @{labels.label(end)};
+                jmp @{x64::target(labels,returned)};
+            );
+            Ok(Some(end))
+        },
+    )?);
     Ok(edits)
 }
 
 fn preview(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {
-    let mut output = Body::new(image, &native.preview)?;
-    let body = output.original.clone();
+    let body = instructions(image, &native.preview)?;
     let macos = image.format() == object::BinaryFormat::MachO;
     let parameters = if macos {
-        [Register::RDI, Register::RSI]
+        [R::RDI, R::RSI]
     } else {
-        [Register::RCX, Register::RDX]
+        [R::RCX, R::RDX]
     };
     let mut types = Vec::new();
     for (index, target) in calls(&body) {
@@ -2411,28 +2441,32 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
             continue;
         };
         types.extend(
-            image
-                .instructions(&function)?
+            x64::instructions(image, &function)?
                 .iter()
-                .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-                .filter_map(|instruction| {
-                    (instruction.code() == Code::Mov_rm32_r32
-                        && instruction.op0_kind() == OpKind::Memory
-                        && instruction.memory_base() == parameters[0]
-                        && instruction.memory_index() == Register::None
-                        && instruction.op1_register().full_register() == parameters[1])
-                        .then_some((index, target, instruction.memory_displacement64() as i64))
+                .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
+                .filter_map(|op| {
+                    (op.instruction().code() == Code::MOV_RM32_GPR32
+                        && op.instruction().memory_operand_index() == Some(0)
+                        && op.memory().map(|m| m.base) == Some(parameters[0])
+                        && op.memory().is_some_and(|m| m.index == R::INVALID)
+                        && op.instruction().register(1).map(|r| r.enclosing(Bits64))
+                            == Some(parameters[1]))
+                    .then_some((index, target, op.memory()?.displacement))
                 }),
         );
     }
     let (type_call, type_setter, kind) = unique(types, "预览项目类型设置")?;
     let mut setters = BTreeSet::new();
     for caller in callers(references, type_setter) {
-        let instructions = image.instructions(&caller)?;
+        let instructions = x64::decoder(image, &caller)?
+            .records()
+            .map_while(std::result::Result::ok)
+            .collect::<Vec<_>>();
         let emoticon = calls(&instructions).any(|(index, target)| {
             target == type_setter
                 && argument(&instructions, index, parameters[1]).is_ok_and(|argument| {
-                    argument.code() == Code::Mov_r32_imm32 && argument.immediate32() == 3
+                    argument.instruction().code() == Code::MOV_GPR32_IMM32
+                        && argument.instruction().immediate(1) == Some(3)
                 })
         });
         if !emoticon {
@@ -2442,50 +2476,56 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
             let Ok(function) = function(image, target) else {
                 continue;
             };
-            let setter = image.instructions(&function)?;
+            let setter = x64::decoder(image, &function)?
+                .records()
+                .map_while(std::result::Result::ok)
+                .collect::<Vec<_>>();
             if (!macos && calls(&setter).next().is_some())
                 || !setter
                     .iter()
-                    .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-                    .any(|instruction| {
-                        instruction.code() == Code::Mov_r64_rm64
-                            && instruction.memory_base() == parameters[1]
-                            && instruction.memory_displacement64() == 8
+                    .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
+                    .any(|op| {
+                        op.instruction().code() == Code::MOV_GPR64_RM64
+                            && op.memory().map(|m| m.base) == Some(parameters[1])
+                            && op.memory().map(|m| m.displacement) == Some(8)
                     })
             {
                 continue;
             }
             let receivers: BTreeSet<_> = setter
                 .iter()
-                .take_while(|op| op.mnemonic() != Mnemonic::Call)
+                .take_while(|op| op.instruction().mnemonic() != Mnemonic::CALL)
                 .filter_map(|op| {
-                    (op.mnemonic() == Mnemonic::Mov
-                        && op.op0_kind() == OpKind::Register
-                        && op.op1_register() == parameters[0])
-                        .then_some(op.op0_register())
+                    (op.instruction().mnemonic() == Mnemonic::MOV
+                        && op.instruction().register(0).is_some()
+                        && op.instruction().register(1) == Some(parameters[0]))
+                    .then_some(op.instruction().register(0)?)
                 })
                 .chain([parameters[0]])
                 .collect();
             let fields = setter
                 .iter()
-                .filter(|instruction| {
-                    instruction.op0_kind() == OpKind::Memory
-                        && receivers.contains(&instruction.memory_base())
-                        && instruction.memory_index() == Register::None
-                })
-                .flat_map(|instruction| {
-                    let offset = instruction.memory_displacement64() as i64;
-                    let size = if instruction.code() == Code::Mov_rm64_r64 {
+                .filter_map(|op| {
+                    let inst = op.instruction();
+                    let mem = op.memory()?;
+                    if inst.memory_operand_index() != Some(0)
+                        || !receivers.contains(&mem.base)
+                        || mem.index != R::INVALID
+                    {
+                        return None;
+                    }
+                    let size = if inst.code() == Code::MOV_RM64_GPR64 {
                         8
                     } else if macos
-                        && matches!(instruction.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
+                        && matches!(inst.mnemonic(), Mnemonic::MOVUPS | Mnemonic::MOVAPS)
                     {
                         16
                     } else {
-                        0
+                        return None;
                     };
-                    (offset..offset + size).step_by(8)
+                    Some((mem.displacement..mem.displacement + size).step_by(8))
                 })
+                .flatten()
                 .collect::<Vec<_>>();
             if let [value, owner] = fields.as_slice()
                 && *owner == value + 8
@@ -2503,124 +2543,129 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
     let message = if macos {
         saved(&body, parameters[0])?
     } else {
-        Register::R14
+        R::R14
     };
-    let mut code = CodeAssembler::new(64)?;
-    let mut ready = code.create_label();
-    compare(&mut code, dword_ptr(message))?;
-    code.jne(ready)?;
+    let type_arg = if macos { R::ESI } else { R::EDX };
+    let replace = |i: usize, code: &mut Block| {
+        if i != type_call {
+            return false;
+        }
+        compare(code, message, 0);
+        x86!(code; jnz @ready; mov {type_arg}, 3; @ready: call @{type_setter};);
+        true
+    };
     if macos {
-        code.mov(esi, 3)?;
-    } else {
-        code.mov(edx, 3)?;
-    }
-    code.set_label(&mut ready)?;
-    code.call(type_setter)?;
-    output.replace(type_call..type_call + 1, &mut code)?;
-    if macos {
-        let item = stack_argument(&body, type_call, Register::RDI)?;
-        let from = stack_argument(&body, constructor, Register::RDI)?;
-        let to = stack_argument(&body, binding, Register::RSI)?;
-        let source = position(&body, argument(&body, constructor, Register::RDI)?.ip())?;
-        let slot = |op: &Instruction, offset| {
-            op.memory_base() == Register::RBP
-                && op.memory_index() == Register::None
-                && op.memory_displacement64() as i64 == offset
-        };
+        let item = stack_argument(&body, type_call, R::RDI)?;
+        let from = stack_argument(&body, constructor, R::RDI)?;
+        let to = stack_argument(&body, binding, R::RSI)?;
+        let source = position(&body, argument(&body, constructor, R::RDI)?.ip())?;
         let [read, write, zero, empty, ..] = &body[constructor + 1..binding] else {
             return Err("找不到预览结果的所有权转移".into());
         };
-        let vector = read.op0_register();
+        let vector = read.instruction().register(0);
         if from == to
-            || !vector.is_xmm()
+            || !vector.is_some_and(|r| r.class() == RegisterClass::XMM)
             || !matches!(
-                read.mnemonic(),
-                Mnemonic::Movapd | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movupd
+                read.instruction().mnemonic(),
+                Mnemonic::MOVAPD | Mnemonic::MOVAPS | Mnemonic::MOVUPS | Mnemonic::MOVUPD
             )
-            || write.mnemonic() != read.mnemonic()
-            || read.op1_kind() != OpKind::Memory
-            || !slot(read, from)
-            || write.op0_kind() != OpKind::Memory
-            || !slot(write, to)
-            || write.op1_register() != vector
+            || write.instruction().mnemonic() != read.instruction().mnemonic()
+            || read.instruction().memory_operand_index() != Some(1)
+            || stack(read) != Some(from)
+            || write.instruction().memory_operand_index() != Some(0)
+            || stack(write) != Some(to)
+            || write.instruction().register(1) != vector
             || !matches!(
-                zero.mnemonic(),
-                Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor
+                zero.instruction().mnemonic(),
+                Mnemonic::XORPS | Mnemonic::XORPD | Mnemonic::PXOR
             )
-            || zero.op0_register() != vector
-            || zero.op1_register() != vector
-            || empty.mnemonic() != write.mnemonic()
-            || empty.op1_register() != vector
-            || !slot(empty, from)
+            || zero.instruction().register(0) != vector
+            || zero.instruction().register(1) != vector
+            || empty.instruction().mnemonic() != write.instruction().mnemonic()
+            || empty.instruction().register(1) != vector
+            || stack(empty) != Some(from)
         {
             return Err("无法识别预览结果的转移和清空".into());
         }
-        let mut code = CodeAssembler::new(64)?;
-        code.lea(rdi, ptr(rbp + to))?;
-        output.replace(source..source + 1, &mut code)?;
-        output.replace(
-            constructor + 1..constructor + 3,
-            &mut CodeAssembler::new(64)?,
-        )?;
-        let mut code = CodeAssembler::new(64)?;
-        let mut original = code.create_label();
-        let mut ready = code.create_label();
-        code.cmp(dword_ptr(rbp + item + kind), 3)?;
-        code.jne(original)?;
-        code.add_instruction(Instruction::with2(
-            Code::Mov_r64_rm64,
-            Register::RSI,
-            message,
-        )?)?;
-        code.call(native.info)?;
-        code.jmp(ready)?;
-        code.set_label(&mut original)?;
-        code.call(native.loader)?;
-        code.set_label(&mut ready)?;
-        output.replace(constructor..constructor + 1, &mut code)?;
-        let mut code = CodeAssembler::new(64)?;
-        let mut original = code.create_label();
-        let mut ready = code.create_label();
-        code.cmp(dword_ptr(rdi + kind), 3)?;
-        code.jne(original)?;
-        code.call(setter)?;
-        code.jmp(ready)?;
-        code.set_label(&mut original)?;
-        code.call(binding_target)?;
-        code.set_label(&mut ready)?;
-        output.replace(binding..binding + 1, &mut code)?;
+        compact_string(
+            image,
+            &native.preview,
+            &body,
+            native.string_destroy,
+            |i, code, _| {
+                if i == source {
+                    x86!(code; lea rdi, [rbp + {to}];);
+                } else if i == constructor + 1 {
+                    return Ok(Some(constructor + 3));
+                } else if i == constructor {
+                    let original = code.label();
+                    x86!(code; cmp dword [rbp + {item + kind}], 3; jnz @{original};);
+                    code.push(Instruction::new(
+                        Code::MOV_GPR64_RM64,
+                        &[R::RSI.into(), message.into()],
+                    )?);
+                    x86!(code;
+                        call @{native.info};
+                        jmp @ready;
+                        @{original}: call @{native.loader};
+                        @ready:;
+                    );
+                } else if i == binding {
+                    x86!(code;
+                        cmp dword [rdi + {kind}], 3;
+                        jnz @original;
+                        call @{setter};
+                        jmp @ready;
+                        @original: call @{binding_target};
+                        @ready:;
+                    );
+                } else if !replace(i, code) {
+                    return Ok(None);
+                }
+                Ok(Some(i + 1))
+            },
+        )
     } else {
-        let parameter = stack_argument(&body, binding, Register::RDX)?;
+        let parameter = stack_argument(&body, binding, R::RDX)?;
         let allocation = calls(&body[..constructor])
             .next_back()
-            .ok_or("找不到预览下载器分配")?
-            .0
-            - 1;
-        if body[allocation].code() != Code::Mov_r32_imm32
-            || body[allocation].op0_register() != Register::ECX
+            .and_then(|(i, _)| i.checked_sub(1))
+            .ok_or("找不到预览下载器分配")?;
+        if body[allocation].instruction().code() != Code::MOV_GPR32_IMM32
+            || body[allocation].instruction().register(0) != Some(R::ECX)
         {
             return Err("无法识别预览下载器分配参数".into());
         }
-        let mut code = CodeAssembler::new(64)?;
-        let mut original = code.create_label();
-        code.cmp(dword_ptr(r12 + kind), 3)?;
-        code.jne(original)?;
-        code.lea(rcx, ptr(rbp + parameter))?;
-        code.mov(rdx, r14)?;
-        code.call(native.info)?;
-        code.mov(rcx, r12)?;
-        code.mov(rdx, rax)?;
-        code.call(setter)?;
-        code.lea(rcx, ptr(rbp + parameter))?;
-        code.call(native.shared_destroy)?;
-        code.mov(rax, r12)?;
-        code.jmp(body[binding].next_ip())?;
-        code.set_label(&mut original)?;
-        code.add_instruction(body[allocation])?;
-        output.replace(allocation..allocation + 1, &mut code)?;
+        compact_string(
+            image,
+            &native.preview,
+            &body,
+            native.string_destroy,
+            |i, code, labels| {
+                if i == allocation {
+                    x86!(code;
+                        cmp dword [r12 + {kind}], 3;
+                        jnz @original;
+                        lea rcx, [rbp + {parameter}];
+                        mov rdx, r14;
+                        call @{native.info};
+                        mov rcx, r12;
+                        mov rdx, rax;
+                        call @{setter};
+                        lea rcx, [rbp + {parameter}];
+                        call @{native.shared_destroy};
+                        mov rax, r12;
+                        jmp @{x64::target(labels,body[binding].end())};
+                        @original:;
+                    );
+                    code.push(&body[i]);
+                } else if !replace(i, code) {
+                    return Ok(None);
+                }
+                Ok(Some(i + 1))
+            },
+        )
     }
-    compact_string(&mut output, native.string_destroy)?;
-    output.finish()
 }
 
 pub fn prepare(image: &Image<'_>, native: &Native, references: &References) -> Result<Vec<Edit>> {

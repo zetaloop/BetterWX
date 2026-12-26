@@ -1,11 +1,11 @@
 use super::*;
 use crate::image::ExceptionSite;
 
-fn start(body: &[Instruction]) -> Option<usize> {
-    let mut found = body
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.code() == Code::Mov_r64_imm64 && i.immediate64() == (8u64 << 32 | 7));
+pub(super) fn start(body: &[Record]) -> Option<usize> {
+    let mut found = body.iter().enumerate().filter(|(_, op)| {
+        op.instruction().code() == Code::MOV_GPR64_IMM64
+            && op.instruction().immediate(1) == Some(8u64 << 32 | 7)
+    });
     let (index, _) = found.next()?;
     found.next().is_none().then_some(index)
 }
@@ -18,8 +18,8 @@ fn state(sites: &[ExceptionSite], ip: u64) -> Option<(u64, u64)> {
 }
 
 fn corresponding(
-    a: &[Instruction],
-    b: &[Instruction],
+    a: &[Record],
+    b: &[Record],
     sites: [&[ExceptionSite]; 2],
     first: (usize, usize),
     noreturn: &BTreeSet<u64>,
@@ -27,34 +27,34 @@ fn corresponding(
     let mut work = vec![first];
     let mut seen = BTreeMap::new();
     while let Some((mut x, mut y)) = work.pop() {
-        while a.get(x)?.mnemonic() == Mnemonic::Nop {
+        while a.get(x)?.instruction().mnemonic() == Mnemonic::NOP {
             x += 1;
         }
-        while b.get(y)?.mnemonic() == Mnemonic::Nop {
+        while b.get(y)?.instruction().mnemonic() == Mnemonic::NOP {
             y += 1;
         }
-        let (mut p, mut q) = (*a.get(x)?, *b.get(y)?);
-        let (ip, jp) = (p.ip(), q.ip());
+        let (ip, jp) = (a[x].ip(), b[y].ip());
+        let (p, q) = (a[x].instruction(), b[y].instruction());
         if let Some(prev) = seen.insert(ip, jp) {
             if prev != jp {
                 return None;
             }
             continue;
         }
-        if p.code() != q.code() {
+        let flow = p.flow();
+        if flow.kind == FlowKind::DirectJump {
+            let (t, u) = (p.near_branch_target()?, q.near_branch_target()?);
+            if p.mnemonic() != q.mnemonic() || p.modifiers() != q.modifiers() {
+                return None;
+            }
+            if t != u {
+                work.push((position(a, t).ok()?, position(b, u).ok()?));
+            }
+        } else if p != q {
             return None;
         }
-        let flow = p.flow_control();
-        match flow {
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                let (t, u) = (p.near_branch_target(), q.near_branch_target());
-                if t != u {
-                    work.push((position(a, t).ok()?, position(b, u).ok()?));
-                }
-                p.set_near_branch64(0);
-                q.set_near_branch64(0);
-            }
-            FlowControl::Call | FlowControl::IndirectCall => {
+        match flow.kind {
+            FlowKind::DirectCall | FlowKind::IndirectCall => {
                 match (state(sites[0], ip), state(sites[1], jp)) {
                     (None, None) => (),
                     (Some((sa, la)), Some((sb, lb))) if sa == sb && (la == 0) == (lb == 0) => {
@@ -67,24 +67,20 @@ fn corresponding(
                     }
                 }
             }
-            FlowControl::Next | FlowControl::Return => (),
+            FlowKind::Next | FlowKind::Return | FlowKind::DirectJump => (),
             _ => return None,
         }
-        // RIP-relative operands already contain the absolute target in iced.
-        if p != q {
-            return None;
+        // Mach-O puts the landing pads immediately after non-returning calls.
+        if flow.kind == FlowKind::Return
+            || (flow.is_jump() && !flow.conditional)
+            || a[x].call_target().is_some_and(|t| noreturn.contains(&t))
+        {
+            continue;
         }
-        if !matches!(flow, FlowControl::Return | FlowControl::UnconditionalBranch) {
-            // Mach-O puts the landing pads immediately after non-returning calls.
-            let stop = flow == FlowControl::Call && noreturn.contains(&p.near_branch_target());
-            if !stop {
-                let (an, bn) = (a.get(x + 1), b.get(y + 1));
-                if an.is_some() && bn.is_some() {
-                    work.push((x + 1, y + 1));
-                } else if an.is_some() != bn.is_some() {
-                    return None;
-                }
-            }
+        match (a.get(x + 1), b.get(y + 1)) {
+            (Some(_), Some(_)) => work.push((x + 1, y + 1)),
+            (None, None) => (),
+            _ => return None,
         }
     }
     Some(seen)
@@ -94,29 +90,10 @@ pub(super) fn shared(
     image: &Image<'_>,
     native: &Native,
     refs: &References,
+    body: &[Record],
+    index: usize,
+    copy: u64,
 ) -> Result<Option<BTreeMap<u64, u64>>> {
-    let body = image.instructions(&native.worker)?;
-    let index = start(&body).ok_or("找不到普通资源复制的格式集合")?;
-    let copy = unique(
-        calls(&body[index..])
-            .filter_map(|(i, t)| {
-                let pos = index + i;
-                let begin = calls(&body[..pos])
-                    .next_back()
-                    .map_or(index, |(j, _)| j + 1);
-                body[begin..pos]
-                    .iter()
-                    .any(|op| {
-                        op.code() == Code::Mov_rm32_imm32
-                            && op.memory_base() == Register::RSP
-                            && op.memory_displacement64() == 0
-                            && op.immediate32() == 92
-                    })
-                    .then_some(t)
-            })
-            .collect(),
-        "带转换参数的文件复制",
-    )?;
     let prologue = image.prologue(&native.worker)?;
     let bytes = image.data(native.worker.start, prologue)?;
     let sites = image.exception_sites(native.worker.start)?;
@@ -131,11 +108,11 @@ pub(super) fn shared(
         if range == native.worker || image.data(range.start, prologue)? != bytes {
             continue;
         }
-        let other = image.instructions(&range)?;
+        let other = instructions(image, &range)?;
         let Some(entry) = start(&other) else { continue };
         let other_sites = image.exception_sites(range.start)?;
         if let Some(map) = corresponding(
-            &body,
+            body,
             &other,
             [&sites, &other_sites],
             (index, entry),

@@ -1,36 +1,39 @@
 use super::*;
 use crate::image::ExceptionSite;
-use iced_x86::code_asm::{CodeLabel, ax, r14b, r15b, r15d, rsp};
 
 pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> Result<Vec<Edit>> {
     let f = &native.worker;
-    let body = image.instructions(f)?;
-    let shared = tail::shared(image, native, refs)?;
+    let body = x64::instructions(image, f)?;
+
     let name = call(&body, native.filename.start)?;
     let ext = call(&body, native.extension)?;
-    let dest = stack_argument(&body, name, Register::RDI)?;
-    let suffix = stack_argument(&body, name, Register::RDX)?;
-    let key = stack_argument(&body, ext, Register::RDX)?;
-    let (start, init) = body
-        .iter()
-        .enumerate()
-        .skip(name + 1)
-        .find(|(_, i)| i.code() == Code::Mov_r64_imm64 && i.immediate64() == (8u64 << 32 | 7))
+    let dest = stack_argument(&body, name, R::RDI)?;
+    let suffix = stack_argument(&body, name, R::RDX)?;
+    let key = stack_argument(&body, ext, R::RDX)?;
+    let start = tail::start(&body)
+        .filter(|&i| i > name)
         .ok_or("找不到原生格式集合")?;
-    let (copy, copy_target) = calls(&body)
-        .find(|(i, _)| {
-            *i > start && {
+    let init = &body[start];
+    let (copy, copy_target) = unique(
+        calls(&body)
+            .filter(|(i, _)| {
+                if *i <= start {
+                    return false;
+                }
                 let from = calls(&body[..*i]).next_back().map_or(start, |(j, _)| j + 1);
                 body[from..*i].iter().any(|op| {
-                    op.code() == Code::Mov_rm32_imm32
-                        && op.memory_base() == Register::RSP
-                        && op.memory_displacement64() == 0
-                        && op.immediate32() == 92
+                    op.instruction().code() == Code::MOV_RM32_IMM32
+                        && op
+                            .memory()
+                            .is_some_and(|m| m.base == R::RSP && m.displacement == 0)
+                        && op.instruction().immediate(1) == Some(92)
                 })
-            }
-        })
-        .ok_or("找不到原生复制调用")?;
-    let buf = stack_argument(&body, copy, Register::R9)?;
+            })
+            .collect(),
+        "原生复制调用",
+    )?;
+    let shared = tail::shared(image, native, refs, &body, start, copy_target)?;
+    let buf = stack_argument(&body, copy, R::R9)?;
     let insert = calls(&body[start..copy])
         .next()
         .ok_or("找不到原生格式集合插入")?
@@ -38,24 +41,28 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     let set_end = body[start..copy]
         .iter()
         .position(|op| {
-            op.code() == Code::Mov_rm32_imm32
-                && op.memory_base() == Register::RSP
-                && op.immediate32() == 92
+            op.instruction().code() == Code::MOV_RM32_IMM32
+                && op.memory().map(|m| m.base) == Some(R::RSP)
+                && op.instruction().immediate(1) == Some(92)
         })
         .ok_or("找不到复制参数")?
         + start;
-    let src = argument(&body, copy, Register::RDI)?.op1_register();
+    let src = argument(&body, copy, R::RDI)?
+        .instruction()
+        .register(1)
+        .ok_or("找不到源路径寄存器")?;
     let ok = body[copy + 1..]
         .iter()
         .position(|i| {
-            i.mnemonic() == Mnemonic::Test
-                && i.op0_kind() == OpKind::Register
-                && i.op0_register().size() == 1
+            i.instruction().mnemonic() == Mnemonic::TEST
+                && i.instruction()
+                    .register(0)
+                    .is_some_and(|r| r.bit_size(Bits64) == Some(8))
         })
         .ok_or("找不到复制结果")?
         + copy
         + 1;
-    let path_done = position(&body, body[ok + 1].near_branch_target())?;
+    let path_done = position(&body, branch_target(&body[ok + 1])?)?;
     let post = ok + 2;
     let post_call = calls(&body[post..path_done])
         .next()
@@ -64,51 +71,56 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     let (assign, assign_target) = calls(&body[post..path_done])
         .next_back()
         .ok_or("找不到复制路径交付")?;
-    let arg = argument(&body, post + assign, Register::RDI)?;
-    let result_reg = (arg.op1_kind() == OpKind::Register).then(|| arg.op1_register());
+    let arg = argument(&body, post + assign, R::RDI)?;
+    let result_reg = arg.instruction().register(1);
     let pd = call(&body[path_done..epilogue(&body)?], native.path_destroy)? + path_done;
     let suffix_done = pd + 1;
     let ctrl = body[suffix_done..]
         .iter()
         .position(|i| {
-            i.mnemonic() == Mnemonic::Test
-                && i.op0_kind() == OpKind::Register
-                && i.op0_register().size() == 8
+            i.instruction().mnemonic() == Mnemonic::TEST
+                && i.instruction()
+                    .register(0)
+                    .is_some_and(|r| r.bit_size(Bits64) == Some(64))
         })
         .ok_or("找不到结果引用计数检查")?
         + suffix_done;
-    let control = body[ctrl].op0_register();
+    let control = body[ctrl]
+        .instruction()
+        .register(0)
+        .ok_or("找不到结果引用计数寄存器")?;
     let check = call(&body, native.image_check)?;
     let zero = body[..check]
         .iter()
         .position(|i| {
-            i.mnemonic() == Mnemonic::Movups
-                && i.memory_base() == Register::RDI
-                && i.op0_kind() == OpKind::Memory
-                && i.op1_register() == Register::XMM0
+            i.instruction().mnemonic() == Mnemonic::MOVUPS
+                && i.memory().map(|m| m.base) == Some(R::RDI)
+                && i.instruction().memory_operand_index() == Some(0)
+                && i.instruction().register(1) == Some(R::XMM0)
         })
         .ok_or("找不到复制结果交接")?;
-    let capture = body[zero].memory_displacement64();
+    let capture = body[zero].memory().map(|m| m.displacement);
     let load = body[..zero]
         .iter()
         .position(|i| {
-            matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Movups)
-                && i.op1_kind() == OpKind::Memory
-                && i.memory_base() == Register::RDI
-                && i.memory_displacement64() == capture
+            matches!(i.instruction().mnemonic(), Mnemonic::MOV | Mnemonic::MOVUPS)
+                && i.instruction().memory_operand_index() == Some(1)
+                && i.memory().map(|m| m.base) == Some(R::RDI)
+                && i.memory().map(|m| m.displacement) == capture
         })
         .ok_or("找不到复制结果来源")?;
-    let owner = body[load + 1].memory_displacement64() as i64;
-    if body[load + 1].memory_base() != Register::RBP
-        || body[load + 1].op1_register() != body[load].op0_register()
-    {
+    let owner = stack(&body[load + 1]).ok_or("找不到复制结果栈位置")?;
+    if body[load + 1].instruction().register(1) != body[load].instruction().register(0) {
         return Err("无法识别复制结果栈位置".into());
     }
     let message = unique(
         body[..zero]
             .iter()
-            .filter(|i| i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::RDI)
-            .map(|i| i.memory_displacement64() as i64)
+            .filter(|i| {
+                i.instruction().mnemonic() == Mnemonic::LEA
+                    && i.memory().map(|m| m.base) == Some(R::RDI)
+            })
+            .filter_map(|i| i.memory().map(|m| m.displacement))
             .collect(),
         "任务消息位置",
     )?;
@@ -116,21 +128,20 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
         body[check..name]
             .iter()
             .filter(|i| {
-                i.mnemonic() == Mnemonic::Add
-                    && i.op0_register() == src
-                    && i.op1_kind() == OpKind::Immediate8to64
+                i.instruction().mnemonic() == Mnemonic::ADD
+                    && i.instruction().register(0) == Some(src)
             })
-            .map(Instruction::immediate8to64)
+            .filter_map(|op| Some(op.instruction().immediate(1)? as i64))
             .collect(),
         "源路径位置",
     )?;
     let head = body[zero..check]
         .iter()
         .position(|i| {
-            i.code() == Code::Mov_rm64_imm32
-                && i.memory_base() == Register::RBP
-                && i.memory_displacement64() as i64 == suffix + 16
-                && i.immediate32to64() == 0
+            i.instruction().code() == Code::MOV_RM64_IMM32
+                && i.memory().map(|m| m.base) == Some(R::RBP)
+                && i.memory().map(|m| m.displacement) == Some(suffix + 16)
+                && i.instruction().immediate(1) == Some(0)
         })
         .ok_or("找不到复制后缀初始化")?
         + zero
@@ -138,18 +149,21 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     let ep = epilogue(&body)?;
     let ret = body[ep..]
         .iter()
-        .position(|i| i.mnemonic() == Mnemonic::Ret)
+        .position(|i| i.instruction().mnemonic() == Mnemonic::RET)
         .ok_or("找不到复制任务返回")?
         + ep;
     let guard = body[..ret]
         .iter()
-        .rposition(|i| i.code() == Code::Mov_r64_rm64 && i.is_ip_rel_memory_operand())
+        .rposition(|i| {
+            i.instruction().code() == Code::MOV_GPR64_RM64
+                && i.instruction().ip_relative_memory_address().is_some()
+        })
         .ok_or("找不到栈检查")?;
     let fail_branch = body[guard..ret]
         .iter()
-        .find(|i| i.mnemonic() == Mnemonic::Jne)
+        .find(|i| i.instruction().mnemonic() == Mnemonic::JNZ)
         .ok_or("找不到栈检查分支")?;
-    let fail = body[position(&body, fail_branch.near_branch_target())?].near_branch_target();
+    let fail = branch_target(&body[position(&body, branch_target(fail_branch)?)?])?;
     let imports = image.imports()?;
     let (base, sec) = image.section("__stubs")?;
     let resume = unique(
@@ -162,290 +176,289 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
             .collect(),
         "异常继续展开",
     )?;
-    let mut c = CodeAssembler::new(64)?;
-    let mut original = c.create_label();
-    let mut sticker = c.create_label();
-    let mut input = c.create_label();
-    let mut decrypt = c.create_label();
-    let mut release = c.create_label();
-    let mut filename = c.create_label();
-    let mut sniff = c.create_label();
-    let mut gif = c.create_label();
-    let mut mapped = c.create_label();
-    let mut invalid = c.create_label();
-    let mut dropped = c.create_label();
-    let mut ordinary = c.create_label();
-    let mut copied = c.create_label();
-    let mut drop_path = c.create_label();
-    let mut drop_suffix = c.create_label();
-    let mut guard_fail = c.create_label();
-    let mut hk = c.create_label();
-    let mut ht = c.create_label();
-    let mut hn = c.create_label();
-    let mut hb = c.create_label();
-    let mut hp = c.create_label();
-    let mut hs = c.create_label();
-    let mut hset = c.create_label();
-    let mut ct = c.create_label();
-    let mut cp = c.create_label();
-    let mut cs = c.create_label();
-    let mut table = c.create_label();
-    for (j, i) in body[..head].iter().enumerate() {
+
+    let mut c = Block::new(Bits64);
+    let ordinary = c.label();
+    let drop_suffix = c.label();
+    let hk = c.label();
+    let ht = c.label();
+    let hn = c.label();
+    let hb = c.label();
+    let hp = c.label();
+    let hs = c.label();
+    let hset = c.label();
+    let cs = c.label();
+    let cp = c.label();
+    let table = c.label();
+    let jpg = c.label();
+    let mut ranges = Vec::new();
+    for (j, op) in body[..head].iter().enumerate() {
+        let i = op.instruction();
         if j < load
-            && matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea)
+            && matches!(i.mnemonic(), Mnemonic::MOV | Mnemonic::LEA)
             && matches!(
-                i.op0_register(),
-                Register::RBX | Register::R12 | Register::R13 | Register::R14 | Register::R15
+                i.register(0),
+                Some(R::RBX | R::R12 | R::R13 | R::R14 | R::R15)
             )
         {
             continue;
         }
-        c.add_instruction(*i)?;
+        c.push(op);
     }
-    c.movups(ptr(rbp + buf), xmm0)?;
-    c.lea(rbx, ptr(rdi + source))?;
-    c.lea(r14, ptr(rdi + message))?;
-    c.mov(r15d, -1)?;
-    c.cmp(dword_ptr(r14 + 8), 47)?;
-    c.je(sticker)?;
-    c.cmp(dword_ptr(r14 + 8), 49)?;
-    c.jne(original)?;
-    c.cmp(dword_ptr(r14 + 12), 8)?;
-    c.je(sticker)?;
-    c.set_label(&mut original)?;
-    c.mov(rdi, r14)?;
-    c.call(native.image_check)?;
-    c.test(al, al)?;
-    c.je(filename)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.mov(rsi, rbx)?;
-    c.call(native.utf8)?;
-    c.jmp(input)?;
-    c.set_label(&mut sticker)?;
-    c.xor(r15d, r15d)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.mov(rsi, r14)?;
-    c.call(native.md5)?;
-    c.set_label(&mut input)?;
-    c.test(r15d, r15d)?;
-    c.jns(decrypt)?;
-    c.lea(rdi, ptr(rbp + suffix))?;
-    c.lea(rsi, ptr(rbp + dest))?;
-    let mut jpg = c.create_label();
-    c.lea(rdx, ptr(jpg))?;
-    c.call(native.extension)?;
-    c.jmp(release)?;
-    c.set_label(&mut decrypt)?;
-    c.movzx(eax, byte_ptr(rbp + dest))?;
-    c.shr(eax, 1)?;
-    c.cmovb(rax, qword_ptr(rbp + dest + 8))?;
-    c.test(rax, rax)?;
-    c.je(release)?;
-    c.lea(rdi, ptr(rbp + key))?;
-    c.call(native.key)?;
-    c.lea(rdi, ptr(rbp + buf))?;
-    c.lea(rsi, ptr(rbp + dest))?;
-    c.lea(rdx, ptr(rbp + key))?;
-    c.xor(ecx, ecx)?;
-    c.call(native.read)?;
-    c.lea(rdi, ptr(rbp + key))?;
-    c.call(native.string_destroy)?;
-    c.set_label(&mut release)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.call(native.string_destroy)?;
-    c.test(r15d, r15d)?;
-    c.js(filename)?;
-    c.mov(r12, qword_ptr(rbp + buf))?;
-    c.test(r12, r12)?;
-    c.je(invalid)?;
-    c.movzx(ebx, byte_ptr(r12))?;
-    c.shr(ebx, 1)?;
-    c.cmovb(rbx, qword_ptr(r12 + 8))?;
-    c.lea(rdi, ptr(r12 + 1))?;
-    c.cmovb(rdi, qword_ptr(r12 + 16))?;
-    c.cmp(rbx, 12)?;
-    c.jb(invalid)?;
-    c.call(native.format)?;
-    c.cmp(eax, 8)?;
-    c.ja(sniff)?;
-    c.test(eax, eax)?;
-    c.jne(mapped)?;
-    c.set_label(&mut sniff)?;
-    c.lea(rax, ptr(r12 + 1))?;
-    c.test(byte_ptr(r12), 1)?;
-    c.cmovne(rax, qword_ptr(r12 + 16))?;
-    c.cmp(dword_ptr(rax), 0x38464947)?;
-    c.jne(invalid)?;
-    c.movzx(eax, word_ptr(rax + 4))?;
-    c.cmp(ax, 0x6137)?;
-    c.je(gif)?;
-    c.cmp(ax, 0x6139)?;
-    c.jne(invalid)?;
-    c.set_label(&mut gif)?;
-    c.xor(eax, eax)?;
-    c.set_label(&mut mapped)?;
-    c.cmp(eax, 7)?;
-    c.sete(r15b)?;
-    c.lea(rdx, ptr(table))?;
-    c.mov(rax, qword_ptr(rdx + rax * 8))?;
-    c.mov(qword_ptr(rbp + suffix), rax)?;
-    c.jmp(filename)?;
-    c.set_label(&mut invalid)?;
-    c.lea(rdi, ptr(rbp + buf))?;
-    c.call(native.shared_destroy)?;
-    c.jmp(drop_suffix)?;
-    c.set_label(&mut filename)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.mov(rsi, r14)?;
-    c.lea(rdx, ptr(rbp + suffix))?;
-    c.call(native.filename.start)?;
-    c.test(r15d, r15d)?;
-    c.js(ordinary)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.mov(rsi, r12)?;
-    c.mov(edx, 1)?;
-    c.call(native.write)?;
-    c.cdqe()?;
-    c.cmp(rax, rbx)?;
-    c.sete(r14b)?;
-    c.jne(dropped)?;
-    c.test(r15d, r15d)?;
-    c.je(dropped)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.mov(rsi, rdi)?;
-    c.mov(edx, 92)?;
-    c.mov(ecx, r15d)?;
-    c.call(native.image_copy)?;
-    c.mov(r14b, al)?;
-    c.set_label(&mut dropped)?;
-    c.lea(rdi, ptr(rbp + buf))?;
-    c.call(native.shared_destroy)?;
+    let image_label = c.label();
+    let after_image_label = c.label();
+    let temp_label = c.label();
+    let after_temp_label = c.label();
+    let read_label = c.label();
+    let after_read_label = c.label();
+    let format_label = c.label();
+    let after_format_label = c.label();
+    let write_label = c.label();
+    let after_write_label = c.label();
+    x86!(c;
+        movups [rbp + {buf}], xmm0;
+        lea rbx, [rdi + {source}];
+        lea r14, [rdi + {message}];
+        mov r15d, -1;
+        cmp dword [r14 + 8], 47;
+        jz @sticker;
+        cmp dword [r14 + 8], 49;
+        jnz @original;
+        cmp dword [r14 + 12], 8;
+        jz @sticker;
+        @original: mov rdi, r14;
+        @{image_label}: call @{native.image_check};
+        test al, al;
+        jz @filename;
+        lea rdi, [rbp + {dest}];
+        mov rsi, rbx;
+        call @{native.utf8};
+        jmp @input;
+        @sticker: xor r15d, r15d;
+        lea rdi, [rbp + {dest}];
+        mov rsi, r14;
+        call @{native.md5};
+        @{after_image_label}:;
+        @input: test r15d, r15d;
+        jns @decrypt;
+        lea rdi, [rbp + {suffix}];
+        lea rsi, [rbp + {dest}];
+        lea rdx, [rip + @{jpg}];
+        @{temp_label}: call @{native.extension};
+        jmp @release;
+        @decrypt: movzx eax, byte [rbp + {dest}];
+        shr eax, 1;
+        cmovb rax, qword [rbp + {dest + 8}];
+        test rax, rax;
+        jz @release;
+        lea rdi, [rbp + {key}];
+        call @{native.key};
+        @{after_temp_label}:;
+        lea rdi, [rbp + {buf}];
+        lea rsi, [rbp + {dest}];
+        lea rdx, [rbp + {key}];
+        xor ecx, ecx;
+        @{read_label}: call @{native.read};
+        @{after_read_label}:;
+        lea rdi, [rbp + {key}];
+        call @{native.string_destroy};
+        @release: lea rdi, [rbp + {dest}];
+        call @{native.string_destroy};
+        test r15d, r15d;
+        js @filename;
+        mov r12, [rbp + {buf}];
+        test r12, r12;
+        jz @invalid;
+        movzx ebx, byte [r12];
+        shr ebx, 1;
+        cmovb rbx, qword [r12 + 8];
+        lea rdi, [r12 + 1];
+        cmovb rdi, qword [r12 + 16];
+        cmp rbx, 12;
+        jb @invalid;
+        @{format_label}: call @{native.format};
+        cmp eax, 8;
+        jnbe @sniff;
+        test eax, eax;
+        jnz @mapped;
+        @sniff: lea rax, [r12 + 1];
+        test byte [r12], 1;
+        cmovnz rax, qword [r12 + 16];
+        cmp dword [rax], 0x38464947;
+        jnz @invalid;
+        movzx eax, word [rax + 4];
+        cmp ax, 0x6137;
+        jz @gif;
+        cmp ax, 0x6139;
+        jnz @invalid;
+        @gif: xor eax, eax;
+        @mapped: cmp eax, 7;
+        setz r15b;
+        lea rdx, [rip + @{table}];
+        mov rax, [rdx + rax*8];
+        mov [rbp + {suffix}], rax;
+        jmp @filename;
+        @invalid: lea rdi, [rbp + {buf}];
+        call @{native.shared_destroy};
+        jmp @{drop_suffix};
+        @filename: lea rdi, [rbp + {dest}];
+        mov rsi, r14;
+        lea rdx, [rbp + {suffix}];
+        call @{native.filename.start};
+        @{after_format_label}:;
+        test r15d, r15d;
+        js @{ordinary};
+        lea rdi, [rbp + {dest}];
+        mov rsi, r12;
+        mov edx, 1;
+        @{write_label}: call @{native.write};
+        cdqe;
+        cmp rax, rbx;
+        setz r14b;
+        jnz @dropped;
+        test r15d, r15d;
+        jz @dropped;
+        lea rdi, [rbp + {dest}];
+        mov rsi, rdi;
+        mov edx, 92;
+        mov ecx, r15d;
+        call @{native.image_copy};
+        @{after_write_label}:;
+        mov r14b, al;
+        @dropped: lea rdi, [rbp + {buf}];
+        call @{native.shared_destroy};
+    );
+    ranges.extend([
+        (image_label..after_image_label, Some(hs)),
+        (temp_label..after_temp_label, Some(ht)),
+        (read_label..after_read_label, Some(hk)),
+        (format_label..after_format_label, Some(hn)),
+        (write_label..after_write_label, Some(hb)),
+    ]);
     if let Some(map) = &shared {
         let next = |ip| map.get(&ip).copied().ok_or("找不到共用复制分支");
-        let reload = |c: &mut CodeAssembler| -> Result<()> {
-            if let Some(r) = result_reg {
-                c.add_instruction(Instruction::with2(
-                    Code::Mov_r64_rm64,
-                    r,
-                    iced_x86::MemoryOperand::with_base_displ(Register::RBP, owner),
-                )?)?;
+        let reload = |c: &mut Block| {
+            if let Some(reg) = result_reg {
+                x86!(c; mov {reg}, [rbp + {owner}];);
             }
-            if !body[suffix_done..ctrl].iter().any(|i| {
-                i.op0_register() == control
-                    && i.memory_base() == Register::RBP
-                    && i.memory_displacement64() as i64 == owner + 8
+            if !body[suffix_done..ctrl].iter().any(|op| {
+                op.instruction().register(0) == Some(control) && stack(op) == Some(owner + 8)
             }) {
-                c.add_instruction(Instruction::with2(
-                    Code::Mov_r64_rm64,
-                    control,
-                    iced_x86::MemoryOperand::with_base_displ(Register::RBP, owner + 8),
-                )?)?;
+                x86!(c; mov {control}, [rbp + {owner + 8}];);
             }
-            Ok(())
         };
-        c.test(r14b, r14b)?;
-        reload(&mut c)?;
-        c.jne(next(body[post].ip())?)?;
-        c.jmp(next(body[path_done].ip())?)?;
-        c.set_label(&mut ordinary)?;
-        if src != Register::RBX {
-            c.add_instruction(Instruction::with2(Code::Mov_rm64_r64, src, Register::RBX)?)?;
+        x86!(c; test r14b, r14b;);
+        reload(&mut c);
+        x86!(c; jnz @{next(body[post].ip())?}; jmp @{next(body[path_done].ip())?};);
+        c.place(ordinary);
+        if src != R::RBX {
+            x86!(c; mov {src}, rbx;);
         }
-        reload(&mut c)?;
-        c.jmp(next(init.ip())?)?;
-        c.set_label(&mut drop_suffix)?;
-        reload(&mut c)?;
-        c.jmp(next(body[suffix_done].ip())?)?;
+        reload(&mut c);
+        c.jmp(next(init.ip())?).place(drop_suffix);
+        reload(&mut c);
+        c.jmp(next(body[suffix_done].ip())?);
     } else {
-        c.mov(bl, r14b)?;
-        c.jmp(copied)?;
-        c.set_label(&mut ordinary)?;
-        for i in &body[start..set_end] {
-            c.add_instruction(*i)?;
+        let copied = c.label();
+        let drop_path = c.label();
+        x86!(c; mov bl, r14b; jmp @{copied};);
+        c.place(ordinary);
+        let mut set = None;
+        for op in &body[start..set_end] {
+            if set.is_none() && op.call_target() == Some(insert) {
+                set = Some(c.here());
+            }
+            c.push(op);
         }
-        c.mov(dword_ptr(rsp), 92)?;
-        c.lea(rdi, ptr(r14 + (source - message)))?;
-        c.lea(rsi, ptr(rbp + dest))?;
-        c.mov(edx, 7)?;
-        c.mov(ecx, 1)?;
-        c.mov(r8d, ecx)?;
-        c.lea(r9, ptr(rbp + buf))?;
-        c.call(copy_target)?;
-        c.mov(ebx, eax)?;
-        c.lea(rdi, ptr(rbp + buf))?;
-        c.call(native.set_destroy)?;
-        c.set_label(&mut copied)?;
-        c.test(bl, bl)?;
-        c.je(drop_path)?;
-        c.lea(rdi, ptr(rbp + dest))?;
-        c.call(post_call)?;
-        c.test(al, al)?;
-        c.je(drop_path)?;
-        c.mov(rdi, qword_ptr(rbp + owner))?;
-        c.lea(rsi, ptr(rbp + dest))?;
-        c.call(assign_target)?;
-        c.set_label(&mut drop_path)?;
-        c.lea(rdi, ptr(rbp + dest))?;
-        c.call(native.path_destroy)?;
-        c.set_label(&mut drop_suffix)?;
-        c.lea(rdi, ptr(rbp + suffix))?;
-        c.call(native.string_destroy)?;
-        c.lea(rdi, ptr(rbp + owner))?;
-        c.call(native.shared_destroy)?;
-        for i in &body[guard..=ret] {
-            if i.ip() == fail_branch.ip() {
-                c.jne(guard_fail)?;
+        x86!(c;
+            mov dword [rsp], 92;
+            lea rdi, [r14 + {source - message}];
+            lea rsi, [rbp + {dest}];
+            mov edx, 7;
+            mov ecx, 1;
+            mov r8d, ecx;
+            lea r9, [rbp + {buf}];
+            call @{copy_target};
+        );
+        ranges.push((set.ok_or("找不到原生格式集合插入")?..c.here(), Some(hset)));
+        x86!(c;
+            mov ebx, eax;
+            lea rdi, [rbp + {buf}];
+            call @{native.set_destroy};
+            @{copied}: test bl, bl;
+            jz @{drop_path};
+            lea rdi, [rbp + {dest}];
+        );
+        let post = c.here();
+        x86!(c;
+            call @{post_call};
+            test al, al;
+            jz @{drop_path};
+            mov rdi, [rbp + {owner}];
+            lea rsi, [rbp + {dest}];
+            call @{assign_target};
+        );
+        ranges.push((post..c.here(), Some(hp)));
+        x86!(c;
+            @{drop_path}: lea rdi, [rbp + {dest}];
+            call @{native.path_destroy};
+            @{drop_suffix}: lea rdi, [rbp + {suffix}];
+            call @{native.string_destroy};
+            lea rdi, [rbp + {owner}];
+            call @{native.shared_destroy};
+        );
+        let guard_fail = c.label();
+        for op in &body[guard..=ret] {
+            if op.ip() == fail_branch.ip() {
+                c.branch(Mnemonic::JNZ, guard_fail);
             } else {
-                c.add_instruction(*i)?;
+                c.push(op);
             }
         }
-        c.set_label(&mut guard_fail)?;
-        c.call(fail)?;
+        c.place(guard_fail).call(fail);
     }
-    c.set_label(&mut hk)?;
-    c.mov(rbx, rax)?;
-    c.lea(rdi, ptr(rbp + key))?;
-    c.call(native.string_destroy)?;
-    c.jmp(ct)?;
-    c.set_label(&mut ht)?;
-    c.mov(rbx, rax)?;
-    c.set_label(&mut ct)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.call(native.string_destroy)?;
-    c.jmp(cs)?;
-    c.set_label(&mut hn)?;
-    c.mov(rbx, rax)?;
-    c.lea(rdi, ptr(rbp + buf))?;
-    c.call(native.shared_destroy)?;
-    c.jmp(cs)?;
+    x86!(c;
+        @{hk}: mov rbx, rax;
+        lea rdi, [rbp + {key}];
+        call @{native.string_destroy};
+        jmp @ct;
+        @{ht}: mov rbx, rax;
+        @ct: lea rdi, [rbp + {dest}];
+        call @{native.string_destroy};
+        jmp @{cs};
+        @{hn}: mov rbx, rax;
+        lea rdi, [rbp + {buf}];
+        call @{native.shared_destroy};
+        jmp @{cs};
+    );
     if shared.is_none() {
-        c.set_label(&mut hset)?;
-        c.mov(rbx, rax)?;
-        c.lea(rdi, ptr(rbp + buf))?;
-        c.call(native.set_destroy)?;
-        c.jmp(cp)?;
+        x86!(c;
+            @{hset}: mov rbx, rax;
+            lea rdi, [rbp + {buf}];
+            call @{native.set_destroy};
+            jmp @{cp};
+        );
     }
-    c.set_label(&mut hb)?;
-    c.mov(rbx, rax)?;
-    c.lea(rdi, ptr(rbp + buf))?;
-    c.call(native.shared_destroy)?;
-    c.jmp(cp)?;
-    c.set_label(&mut hp)?;
-    c.mov(rbx, rax)?;
-    c.set_label(&mut cp)?;
-    c.lea(rdi, ptr(rbp + dest))?;
-    c.call(native.path_destroy)?;
-    c.jmp(cs)?;
-    c.set_label(&mut hs)?;
-    c.mov(rbx, rax)?;
-    c.set_label(&mut cs)?;
-    c.lea(rdi, ptr(rbp + suffix))?;
-    c.call(native.string_destroy)?;
-    c.lea(rdi, ptr(rbp + owner))?;
-    c.call(native.shared_destroy)?;
-    c.mov(rdi, rbx)?;
-    c.call(resume)?;
-    c.set_label(&mut table)?;
+    x86!(c;
+        @{hb}: mov rbx, rax;
+        lea rdi, [rbp + {buf}];
+        call @{native.shared_destroy};
+        jmp @{cp};
+        @{hp}: mov rbx, rax;
+        @{cp}: lea rdi, [rbp + {dest}];
+        call @{native.path_destroy};
+        jmp @{cs};
+        @{hs}: mov rbx, rax;
+        @{cs}: lea rdi, [rbp + {suffix}];
+        call @{native.string_destroy};
+        lea rdi, [rbp + {owner}];
+        call @{native.shared_destroy};
+        mov rdi, rbx;
+    );
+    let unwind = c.here();
+    c.call(resume);
+    ranges.push((unwind..c.here(), None));
+    c.place(table);
     for (i, ext) in [
         ".gif", ".jpg", ".png", ".tiff", ".bmp", ".heic", ".heif", ".gif", ".webp",
     ]
@@ -453,18 +466,14 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     .enumerate()
     {
         if i == 1 {
-            c.set_label(&mut jpg)?;
+            c.place(jpg);
         }
         let mut bytes = [0; 8];
         bytes[0] = ext.len() as u8 * 2;
         bytes[1..=ext.len()].copy_from_slice(ext.as_bytes());
-        c.db(&bytes)?;
+        c.bytes(&bytes);
     }
-    let result = c.assemble_options(
-        f.start,
-        iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-    )?;
-    let data = &result.inner.code_buffer;
+    let (data, layout) = c.encode(f.start)?;
     if data.len() as u64 > f.end - f.start {
         return Err(format!(
             "复制工作函数需要 {} 字节，可用 {} 字节",
@@ -476,58 +485,22 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     let func = image.offset(f.start)?;
     let mut edits = vec![Edit {
         range: func..func + data.len(),
-        bytes: data.clone(),
+        bytes: data,
     }];
-    let mut groups: Vec<(Range<u64>, u64)> = Vec::new();
-    let states: [(u64, Option<CodeLabel>); 15] = [
-        (native.image_check, Some(hs)),
-        (native.utf8, Some(hs)),
-        (native.md5, Some(hs)),
-        (native.extension, Some(ht)),
-        (native.key, Some(ht)),
-        (native.read, Some(hk)),
-        (native.format, Some(hn)),
-        (native.filename.start, Some(hn)),
-        (native.write, Some(hb)),
-        (native.image_copy, Some(hb)),
-        (copy_target, Some(hset)),
-        (insert, Some(hset)),
-        (post_call, Some(hp)),
-        (assign_target, Some(hp)),
-        (resume, None),
-    ];
-    for i in Decoder::with_ip(
-        64,
-        &data[..(result.label_ip(&table)? - f.start) as usize],
-        f.start,
-        DecoderOptions::NONE,
-    ) {
-        if i.mnemonic() != Mnemonic::Call {
-            continue;
-        }
-        let Some((_, l)) = states.iter().find(|(t, _)| *t == i.near_branch_target()) else {
-            continue;
-        };
-        let landing = l
-            .as_ref()
-            .map(|label| result.label_ip(label))
-            .transpose()?
-            .unwrap_or(0);
-        if let Some((range, prev)) = groups.last_mut()
-            && *prev == landing
-        {
-            range.end = i.next_ip();
-        } else {
-            groups.push((i.ip()..i.next_ip(), landing));
-        }
-    }
+    let address = |label| layout.label_ip(label).ok_or("找不到复制任务清理位置");
+    let groups = ranges
+        .into_iter()
+        .map(|(range, landing)| {
+            Ok((
+                address(range.start)?..address(range.end)?,
+                landing.map(address).transpose()?.unwrap_or(0),
+                0,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let sites = image.exception_sites(f.start)?;
     let start = sites.first().ok_or("复制任务缺少异常记录")?.record.start;
     let end = sites.last().unwrap().record.end;
-    edits.push(ExceptionSite::table(
-        f.start,
-        start..end,
-        groups.into_iter().map(|(r, pad)| (r, pad, 0)),
-    )?);
+    edits.push(ExceptionSite::table(f.start, start..end, groups)?);
     Ok(edits)
 }
