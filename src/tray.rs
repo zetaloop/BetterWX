@@ -3,12 +3,12 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::Code;
+use niceasm::x86::Mnemonic;
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions, locate},
+    image::{Image, References, Symbols, functions, locate, x64},
     progress::Progress,
     xlog,
 };
@@ -89,23 +89,25 @@ impl Analysis for Scan {
         let [function] = &found[..] else {
             return Err("无法唯一定位托盘闪动回调".into());
         };
-        let jumps = image
-            .instructions(function)?
-            .into_iter()
-            .filter(|instruction| {
-                matches!(instruction.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
-                    && instruction.near_branch_target() == change.start
+        let jumps = x64::decoder(image, function)?
+            .records()
+            .flatten()
+            .filter_map(|op| {
+                let inst = op.instruction();
+                (inst.mnemonic() == Mnemonic::JMP
+                    && inst.near_branch_target() == Some(change.start))
+                .then_some(op.ip())
             })
             .collect::<Vec<_>>();
         let [jump] = jumps[..] else {
             return Err("无法唯一定位图标显隐调用".into());
         };
         let step = progress.activity("准备托盘补丁");
-        let offset = image.offset(jump.ip())?;
+        let offset = image.offset(jump)?;
         step.finish(format!(
             "{CHANGE}；RVA 0x{:08X}；{:02X} → C3",
-            jump.ip() - image.base(),
-            image.data(jump.ip(), 1)?[0],
+            jump - image.base(),
+            image.data(jump, 1)?[0],
         ));
         Ok(vec![Mode::enabled(vec![Edit {
             range: offset..offset + 1,

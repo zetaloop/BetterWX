@@ -33,7 +33,7 @@ mod flow;
 pub mod objc;
 mod scan;
 pub mod strings;
-mod x64;
+pub mod x64;
 
 pub type Symbols = BTreeMap<String, Vec<u64>>;
 
@@ -544,12 +544,15 @@ impl<'a> Image<'a> {
 
     pub fn calls(&self, function: &Range<u64>) -> Result<Vec<(u64, u64)>> {
         match self.architecture() {
-            Architecture::X86_64 => {
-                let body = self.instructions(function)?;
-                Ok(calls(&body)
-                    .map(|(index, target)| (body[index].ip(), target))
-                    .collect())
-            }
+            Architecture::X86_64 => Ok(x64::decoder(self, function)?
+                .records()
+                .flatten()
+                .filter_map(|op| {
+                    let inst = op.instruction();
+                    (inst.flow().kind == niceasm::FlowKind::DirectCall)
+                        .then_some((op.ip(), inst.near_branch_target()?))
+                })
+                .collect()),
             Architecture::Aarch64 => {
                 use arm64::Op;
                 Ok(arm64::decoder(self, function)?
@@ -1065,23 +1068,22 @@ impl<'a> Image<'a> {
         };
         let bytes = match self.architecture() {
             Architecture::X86_64 => {
-                use iced_x86::code_asm::{CodeAssembler, eax, rbp, rsp};
-                let mut code = CodeAssembler::new(64)?;
+                use niceasm::x86;
+                let mut code = x86::Block::new(x86::Bitness::Bits64);
                 let frame = self.format() == object::BinaryFormat::MachO;
                 if frame {
-                    code.push(rbp)?;
-                    code.mov(rbp, rsp)?;
+                    x86!(code; push rbp; mov rbp, rsp;);
                 }
                 match value {
-                    Some(0) => code.xor(eax, eax)?,
-                    Some(value) => code.mov(eax, value)?,
+                    Some(0) => x86!(code; xor eax, eax;),
+                    Some(value) => x86!(code; mov eax, {value};),
                     None => {}
                 }
                 if frame {
-                    code.pop(rbp)?;
+                    x86!(code; pop rbp;);
                 }
-                code.ret()?;
-                code.assemble(function.start)?
+                x86!(code; ret;);
+                code.encode(function.start)?.0
             }
             Architecture::Aarch64 => {
                 use niceasm::aarch64;

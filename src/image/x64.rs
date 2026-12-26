@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, ops::Range};
 
 use niceasm::x86::{
     Bitness::Bits64, Decoder, FlowKind, Instruction, Mnemonic, Operand, Register, RegisterClass,
@@ -6,11 +6,16 @@ use niceasm::x86::{
 };
 
 use super::{
-    Memory,
+    Image, Memory,
     constants::{Constants, Literals},
     flow::Flow,
 };
 use crate::Result;
+
+pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'a>> {
+    let bytes = image.data(function.start, (function.end - function.start) as usize)?;
+    Ok(Decoder::new(Bits64, bytes, function.start))
+}
 
 #[derive(Default)]
 pub struct Analysis {
@@ -104,7 +109,7 @@ impl Values {
 
 pub(super) fn analyze(
     image: Memory<'_, '_>,
-    function: &std::ops::Range<u64>,
+    function: &Range<u64>,
     queries: &std::collections::BTreeSet<String>,
     analysis: &mut Analysis,
     mut record: impl FnMut(u64, usize, u64, bool) -> Result<()>,

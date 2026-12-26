@@ -3,14 +3,16 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{Code, Encoder, Instruction, OpKind, Register};
-use niceasm::aarch64;
+use niceasm::{
+    aarch64,
+    x86::{Bitness::Bits64, Mnemonic, Operand, Register, assemble},
+};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, arm64, functions, locate},
+    image::{Image, References, Symbols, arm64, functions, locate, x64},
     instance,
     progress::Progress,
     xlog,
@@ -105,14 +107,11 @@ impl Analysis for Scan {
         if functions(button, &self.symbols, references).contains_key(&function.start) {
             match image.format() {
                 BinaryFormat::Pe => {
-                    for instruction in image.instructions(function)? {
-                        if !matches!(instruction.code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64)
-                            || function.contains(&instruction.near_branch_target())
-                        {
-                            continue;
-                        }
-                        let target = instruction.near_branch_target();
-                        if let Entry::Vacant(entry) = self.buttons.entry(target)
+                    for inst in x64::decoder(image, function)?.flatten() {
+                        if inst.mnemonic() == Mnemonic::JMP
+                            && let Some(target) = inst.near_branch_target()
+                            && !function.contains(&target)
+                            && let Entry::Vacant(entry) = self.buttons.entry(target)
                             && let Some(function) = image.function(target)?
                             && function.start == target
                         {
@@ -185,12 +184,14 @@ impl Analysis for Scan {
         let step = progress.activity("准备补丁");
         // The login handler already publishes the new view state.
         let bytes = match image.architecture() {
-            Architecture::X86_64 => {
-                let instruction = Instruction::with_branch(Code::Call_rel32_64, handler.start)?;
-                let mut encoder = Encoder::new(64);
-                encoder.encode(&instruction, site)?;
-                encoder.take_buffer()
-            }
+            Architecture::X86_64 => assemble(
+                Bits64,
+                Mnemonic::CALL,
+                &[Operand::Branch(handler.start)],
+                site,
+            )?
+            .bytes()
+            .to_vec(),
             Architecture::Aarch64 => aarch64::assemble(
                 aarch64::Mnemonic::BL,
                 &[aarch64::Operand::Address(handler.start)],
@@ -305,18 +306,19 @@ pub fn methods(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64,
                 ),
                 _ => return Err("无法分析该映像的登录调用".into()),
             };
-            let body = image.instructions(function)?;
-            for pair in body.windows(2) {
-                if matches!(pair[0].code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                    && pair[0].op0_register() == receiver
-                    && pair[0].op1_kind() == OpKind::Register
-                    && saved.contains(&pair[0].op1_register())
-                    && pair[1].code() == Code::Call_rel32_64
+            let body: Vec<_> = x64::decoder(image, function)?.records().collect();
+            for pair in body.array_windows() {
+                if let [Ok(load), Ok(call)] = pair
+                    && load.instruction().mnemonic() == Mnemonic::MOV
+                    && load.instruction().register(0) == Some(receiver)
+                    && load
+                        .instruction()
+                        .register(1)
+                        .is_some_and(|r| saved.contains(&r))
+                    && call.instruction().mnemonic() == Mnemonic::CALL
+                    && let Some(target) = call.instruction().near_branch_target()
                 {
-                    found
-                        .entry(pair[1].near_branch_target())
-                        .or_default()
-                        .push(pair[1].ip());
+                    found.entry(target).or_default().push(call.ip());
                 }
             }
         }

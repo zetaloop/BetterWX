@@ -1,10 +1,5 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use iced_x86::{
-    Code, Register,
-    code_asm::{CodeAssembler, eax},
-};
-
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
@@ -118,25 +113,32 @@ impl Analysis for Scan {
         let step = progress.activity("准备浏览器补丁");
         let (address, bytes) = match image.architecture() {
             object::Architecture::X86_64 => {
-                let values = image
-                    .instructions(&getter)?
-                    .into_iter()
-                    .filter(|instruction| {
-                        instruction.code() == Code::Movzx_r32_rm8
-                            && instruction.op0_register() == Register::EAX
+                use crate::image::x64::decoder;
+                use niceasm::x86::{Bitness::Bits64, Code, Mnemonic, Register, assemble};
+                let values: Vec<_> = decoder(image, &getter)?
+                    .records()
+                    .flatten()
+                    .filter(|op| {
+                        op.instruction().code() == Code::MOVZX_GPR32_RM8
+                            && op.instruction().register(0) == Some(Register::EAX)
                     })
-                    .collect::<Vec<_>>();
-                let [value] = values[..] else {
+                    .map(|op| (op.ip(), op.bytes().len()))
+                    .collect();
+                let [(address, size)] = values[..] else {
                     return Err("无法唯一定位系统浏览器偏好返回值".into());
                 };
-                let mut code = CodeAssembler::new(64)?;
-                code.mov(eax, 1)?;
-                let mut bytes = code.assemble(value.ip())?;
-                if bytes.len() > value.len() {
+                let code = assemble(
+                    Bits64,
+                    Mnemonic::MOV,
+                    &[Register::EAX.into(), 1u32.into()],
+                    address,
+                )?;
+                let mut bytes = code.bytes().to_vec();
+                if bytes.len() > size {
                     return Err("返回值指令空间不足".into());
                 }
-                bytes.resize(value.len(), 0x90);
-                (value.ip(), bytes)
+                bytes.resize(size, 0x90);
+                (address, bytes)
             }
             object::Architecture::Aarch64 => {
                 use crate::image::arm64::{Op, decoder};

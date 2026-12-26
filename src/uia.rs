@@ -3,12 +3,12 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{Code, Decoder, DecoderOptions, Register};
+use niceasm::x86::{Bitness::Bits64, Code, Decoder, Mnemonic, Register};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, assembly},
+    image::{Image, References, Symbols, assembly, x64},
     progress::Progress,
 };
 
@@ -73,32 +73,39 @@ fn setter(image: &Image<'_>, target: u64) -> Result<Option<u64>> {
         }
         return Ok(None);
     }
-    let bytes = image.data(target, 16)?;
-    let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
-    let mut store = decoder.decode();
+    let mut decoder = Decoder::new(Bits64, image.data(target, 16)?, target);
     let mac = image.format() == object::BinaryFormat::MachO;
-    let framed = mac && store.code() == Code::Push_r64 && store.op0_register() == Register::RBP;
-    if framed {
-        let frame = decoder.decode();
-        if frame.op0_register() != Register::RBP
-            || frame.op1_register() != Register::RSP
-            || frame.mnemonic() != iced_x86::Mnemonic::Mov
-        {
-            return Ok(None);
-        }
-        store = decoder.decode();
+    let Ok(first) = decoder.decode() else {
+        return Ok(None);
+    };
+    let store =
+        if mac && first.code() == Code::PUSH_GPR64_50 && first.register(0) == Some(Register::RBP) {
+            let (Ok(frame), Ok(store), Ok(pop)) =
+                (decoder.decode(), decoder.decode(), decoder.decode())
+            else {
+                return Ok(None);
+            };
+            if frame.mnemonic() != Mnemonic::MOV
+                || frame.register(0) != Some(Register::RBP)
+                || frame.register(1) != Some(Register::RSP)
+                || pop.code() != Code::POP_GPR64_58
+                || pop.register(0) != Some(Register::RBP)
+            {
+                return Ok(None);
+            }
+            store
+        } else {
+            first
+        };
+    if store.code() == Code::MOV_RM8_GPR8
+        && store.register(1) == Some(if mac { Register::DIL } else { Register::CL })
+        && decoder
+            .decode()
+            .is_ok_and(|ret| ret.code() == Code::RET_NEAR_64)
+    {
+        return Ok(store.ip_relative_memory_address());
     }
-    if framed {
-        let pop = decoder.decode();
-        if pop.code() != Code::Pop_r64 || pop.op0_register() != Register::RBP {
-            return Ok(None);
-        }
-    }
-    Ok((store.code() == Code::Mov_rm8_r8
-        && store.op1_register() == if mac { Register::DIL } else { Register::CL }
-        && store.is_ip_rel_memory_operand()
-        && decoder.decode().code() == Code::Retnq)
-        .then(|| store.ip_rel_memory_address()))
+    Ok(None)
 }
 
 impl Analysis for Scan {
@@ -111,9 +118,11 @@ impl Analysis for Scan {
     ) -> Result<Vec<Edit>> {
         if image.format() == object::BinaryFormat::Pe {
             // The settings page and the control tree share the accessibility preferences.
-            for op in image.instructions(function)? {
-                if op.code() == Code::Movzx_r32_rm8 && op.is_ip_rel_memory_operand() {
-                    self.settings.insert(op.ip_rel_memory_address());
+            for op in x64::decoder(image, function)?.flatten() {
+                if op.code() == Code::MOVZX_GPR32_RM8
+                    && let Some(addr) = op.ip_relative_memory_address()
+                {
+                    self.settings.insert(addr);
                 }
             }
         } else {
@@ -138,11 +147,10 @@ impl Analysis for Scan {
             progress.check()?;
             if image.architecture() == object::Architecture::X86_64 {
                 targets.extend(
-                    image
-                        .instructions(function)?
-                        .into_iter()
-                        .filter(|i| i.is_call_near() || i.is_jmp_short_or_near())
-                        .map(|i| i.near_branch_target()),
+                    x64::decoder(image, function)?
+                        .flatten()
+                        .filter(|i| matches!(i.mnemonic(), Mnemonic::CALL | Mnemonic::JMP))
+                        .filter_map(|i| i.near_branch_target()),
                 );
             } else {
                 targets.extend(image.calls(function)?.into_iter().map(|(_, target)| target));
@@ -167,13 +175,12 @@ impl Analysis for Scan {
             0xd65f03c0u32.to_le_bytes().to_vec()
         } else {
             let instruction =
-                Decoder::with_ip(64, image.data(address, 16)?, address, DecoderOptions::NONE)
-                    .decode();
+                Decoder::new(Bits64, image.data(address, 16)?, address).decode_record()?;
             step.finish(format!(
                 "RVA 0x{:08X}；{:02X} → C3；{} → ret",
                 address - image.base(),
                 image.data(address, 1)?[0],
-                assembly(image.data(address, instruction.len())?, address)
+                assembly(instruction.bytes(), address)
             ));
             vec![0xc3]
         };

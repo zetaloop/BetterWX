@@ -1,7 +1,5 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use iced_x86::{Code, Encoder, Register};
-
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
@@ -64,34 +62,27 @@ impl Analysis for Scan {
         let mut patches = Vec::new();
         match image.architecture() {
             object::Architecture::X86_64 => {
-                for original in image
-                    .instructions(function)?
-                    .into_iter()
-                    .filter(|instruction| {
-                        if macos {
-                            instruction.code() == Code::Mov_r32_imm32
-                                && instruction.op0_register() == Register::EDX
-                                && matches!(instruction.immediate32(), 0o444 | 0o555)
-                        } else {
-                            instruction.code() == Code::Or_rm32_imm8
-                                && instruction.immediate8() == 1
+                use crate::image::x64::decoder;
+                use niceasm::x86::{Code, Instruction, Register};
+                for mut op in decoder(image, function)?.records().flatten() {
+                    let inst = op.instruction();
+                    match (macos, inst.code(), inst.immediate(1)) {
+                        (true, Code::MOV_GPR32_IMM32, Some(mode @ (0o444 | 0o555)))
+                            if inst.register(0) == Some(Register::EDX) =>
+                        {
+                            op.edit(|inst| inst.set_operand(1, (mode | 0o200).into()))?;
                         }
-                    })
-                {
-                    let mut mask = original;
-                    if macos {
-                        mask.set_immediate32(mask.immediate32() | 0o200);
-                    } else {
-                        mask.set_code(Code::And_rm32_imm8);
-                        mask.set_immediate8(!mask.immediate8());
+                        (false, Code::OR_RM32_IMMB, Some(1)) => {
+                            let dst = inst.operand(0).ok_or("找不到文件属性掩码")?;
+                            op.edit(|inst| {
+                                *inst =
+                                    Instruction::new(Code::AND_RM32_IMMB, &[dst, (!1u32).into()])?;
+                                Ok(())
+                            })?;
+                        }
+                        _ => continue,
                     }
-                    let mut encoder = Encoder::new(64);
-                    encoder.encode(&mask, original.ip())?;
-                    let bytes = encoder.take_buffer();
-                    if bytes.len() != original.len() {
-                        return Err("无法原位替换只读属性设置".into());
-                    }
-                    patches.push((original.ip(), bytes));
+                    patches.push((op.ip(), op.bytes().to_vec()));
                 }
             }
             object::Architecture::Aarch64 if macos => {

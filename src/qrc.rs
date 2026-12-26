@@ -6,13 +6,13 @@ use std::{
     path::Path,
 };
 
-use iced_x86::{Code, Register};
+use niceasm::x86::{Code, Register};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::Prepared,
-    image::{Image, References, Symbols, arm64},
+    image::{Image, References, Symbols, arm64, x64},
     install,
     progress::Progress,
     store::{self, Store},
@@ -109,29 +109,23 @@ impl Scan {
                     _ => [Register::ECX, Register::RDX, Register::R8, Register::R9],
                 };
                 let mut arguments = BTreeMap::new();
-                for instruction in image.instructions(function)? {
-                    match instruction.code() {
-                        Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => {
-                            arguments.insert(
-                                instruction.op0_register(),
-                                instruction.ip_rel_memory_address(),
-                            );
-                        }
-                        Code::Mov_r32_imm32 => {
-                            arguments.insert(
-                                instruction.op0_register(),
-                                u64::from(instruction.immediate32()),
-                            );
-                        }
-                        Code::Call_rel32_64 => {
+                for inst in x64::decoder(image, function)?.flatten() {
+                    let value = match inst.code() {
+                        Code::LEA_GPR64_AGEN => inst.ip_relative_memory_address(),
+                        Code::MOV_GPR32_IMM32 => inst.immediate(1),
+                        Code::CALL_NEAR_RELBRD => {
                             if let [Some(version), Some(tree), Some(names), Some(data)] =
                                 params.map(|r| arguments.get(&r).copied())
                             {
                                 register(version, tree, names, data)?;
                             }
                             arguments.clear();
+                            continue;
                         }
-                        _ => {}
+                        _ => continue,
+                    };
+                    if let (Some(reg), Some(value)) = (inst.register(0), value) {
+                        arguments.insert(reg, value);
                     }
                 }
             }
