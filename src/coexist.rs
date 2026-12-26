@@ -6,19 +6,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use iced_x86::{
-    BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction, MemoryOperand,
-    Mnemonic, OpKind, Register,
-    code_asm::{
-        CodeAssembler, al, byte_ptr, dl, dword_ptr, eax, ecx, edx, esi, ptr, qword_ptr, r8d, r9,
-        r9d, r10, r11, rax, rbp, rcx, rdi, rdx, rsi, rsp, word_ptr,
+use niceasm::{
+    x86,
+    x86::{
+        Bitness::Bits64, Block, Code, FlowKind, Mnemonic, Modifiers, Record, Register as R, Repeat,
     },
 };
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, functions, strings},
+    image::{
+        Image, References, Symbols, functions, strings,
+        x64::{self, Op, argument, instructions},
+    },
     progress::Progress,
     store, xlog,
 };
@@ -286,18 +287,6 @@ fn wide(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn relative(address: u64) -> MemoryOperand {
-    MemoryOperand::new(
-        Register::RIP,
-        Register::None,
-        1,
-        address as i64,
-        4,
-        false,
-        Register::None,
-    )
-}
-
 fn address(symbols: &Symbols, name: &str) -> Result<u64> {
     let values = symbols.get(name).ok_or_else(|| format!("找不到{name}"))?;
     let [address] = values[..] else {
@@ -425,133 +414,109 @@ fn initialize(
     let size = u32::try_from(targets[targets.len() - 1] - first + 1)?;
     image.data(first, size as usize)?;
     let protect = address(imports, "VirtualProtect")?;
-    let body = image.instructions(function)?;
-    let failures: Vec<_> =
-        body.windows(4)
-            .filter(|part| {
-                [0, 2].iter().all(|&index| {
-                    part[index].code() == Code::Cmp_rm64_imm8
-                        && part[index].is_ip_rel_memory_operand()
-                        && part[index].immediate8() == 0
-                }) && [1, 3].iter().all(|&index| {
-                    matches!(part[index].code(), Code::Je_rel8_64 | Code::Je_rel32_64)
-                }) && part[1].near_branch_target() == part[3].near_branch_target()
-            })
-            .map(|part| part[1].near_branch_target())
-            .collect();
+    let body = instructions(image, function)?;
+    let failures = body
+        .array_windows()
+        .filter_map(|[a, b, c, d]| {
+            let target = b.instruction().near_branch_target()?;
+            ([a, c].into_iter().all(|op| {
+                let i = op.instruction();
+                i.code() == Code::CMP_RM64_IMMB
+                    && i.ip_relative_memory_address().is_some()
+                    && i.immediate(1) == Some(0)
+            }) && [b, d].into_iter().all(|op| {
+                op.instruction().mnemonic() == Mnemonic::JZ
+                    && op.instruction().near_branch_target() == Some(target)
+            }))
+            .then_some(target)
+        })
+        .collect::<Vec<_>>();
     let [failure] = failures[..] else {
         return Err("无法定位目录初始化失败处理".into());
     };
-    let constructors: Vec<_> = body
-        .windows(7)
-        .filter(|part| {
-            matches!(part[0].code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && part[0].op0_register() == Register::RCX
-                && part[0].op1_kind() == OpKind::Register
-                && part[0].op1_register() == Register::RSI
-                && part[1].code() == Code::Call_rel32_64
-                && part[2].mnemonic() == Mnemonic::Nop
-                && part[3].code() == Code::Mov_r32_imm32
-                && part[3].op0_register() == Register::ECX
-                && part[3].immediate32() == 6
-                && matches!(part[4].code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && part[4].op0_register() == Register::RDX
-                && part[4].op1_kind() == OpKind::Register
-                && part[4].op1_register() == Register::RSI
-                && part[5].code() == Code::Call_rel32_64
+    let constructors = body
+        .array_windows()
+        .filter_map(|[receiver, call, slot, kind, input, query]| {
+            (transfer(receiver, R::RCX, R::RSI)
+                && call.call_target().is_some()
+                && slot.instruction().mnemonic() == Mnemonic::NOP
+                && kind.instruction().code() == Code::MOV_GPR32_IMM32
+                && kind.instruction().register(0) == Some(R::ECX)
+                && kind.instruction().immediate(1) == Some(6)
+                && transfer(input, R::RDX, R::RSI))
+            .then_some((slot.ip(), query.call_target()?))
         })
-        .map(|part| (part[2].ip(), part[5].near_branch_target()))
-        .collect();
+        .collect::<Vec<_>>();
     let [(insert, query)] = constructors[..] else {
         return Err("无法定位目录对象的初始化位置".into());
     };
     let (cleanup, drop) = strings::msvc(image, function, &body, failure)?;
-    let mut code = CodeAssembler::new(64)?;
-    let mut done = code.create_label();
-    code.mov(ecx, 3)?;
-    code.mov(rdx, rsi)?;
-    code.call(query)?;
-    code.test(al, al)?;
-    code.je(failure)?;
-    code.mov(rax, qword_ptr(rsi + 16))?;
-    code.cmp(rax, 2)?;
-    code.jb(done)?;
-    code.mov(rdx, rsi)?;
-    code.cmp(qword_ptr(rsi + 24), 8)?;
-    code.cmovae(rdx, qword_ptr(rsi))?;
-    code.cmp(word_ptr(rdx + rax * 2 - 4), 92)?;
-    code.jne(done)?;
-    code.movzx(eax, word_ptr(rdx + rax * 2 - 2))?;
-    code.and(eax, -33)?;
-    code.lea(ecx, ptr(rax - i32::from(b'A')))?;
-    code.cmp(ecx, i32::from(b'Z' - b'A'))?;
-    code.ja(done)?;
-    // Logging calls reserve outgoing stack argument slots here.
-    code.mov(byte_ptr(rsp + 40), al)?;
-    code.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::RCX,
-        relative(first),
-    )?)?;
-    code.mov(edx, size)?;
-    code.mov(r8d, 8)?;
-    code.lea(r9, ptr(rsp + 32))?;
-    code.add_instruction(Instruction::with1(Code::Call_rm64, relative(protect))?)?;
-    code.test(eax, eax)?;
-    code.je(failure)?;
-    code.mov(dl, byte_ptr(rsp + 40))?;
-    for target in targets {
-        code.add_instruction(Instruction::with2(
-            Code::Mov_rm8_r8,
-            relative(target),
-            Register::DL,
-        )?)?;
-    }
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RAX,
-        relative(locked),
-    )?)?;
-    code.mov(byte_ptr(rax + LOCKED.len() as i32 - 1), dl)?;
-    code.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::RCX,
-        relative(first),
-    )?)?;
-    code.mov(edx, size)?;
-    code.mov(r8d, dword_ptr(rsp + 32))?;
-    code.lea(r9, ptr(rsp + 36))?;
-    code.add_instruction(Instruction::with1(Code::Call_rm64, relative(protect))?)?;
-    code.test(eax, eax)?;
-    code.je(failure)?;
-    code.set_label(&mut done)?;
-    code.nop()?;
-    let staging = image.end();
-    let bytes = code.assemble(staging)?;
-    let mut prefix: Vec<_> = Decoder::with_ip(64, &bytes, staging, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
-    prefix[0].set_ip(insert);
-    let mut instructions = Vec::new();
-    for (index, instruction) in body.iter().enumerate() {
-        if instruction.ip() == insert {
-            instructions.extend_from_slice(&prefix);
-        } else if let Some(cleanup) = cleanup.iter().find(|cleanup| cleanup.range.start == index) {
-            let mut code = CodeAssembler::new(64)?;
-            code.lea(rcx, ptr(rbp + cleanup.object))?;
-            code.call(drop)?;
-            let bytes = code.assemble(instruction.ip())?;
-            instructions.extend(Decoder::with_ip(
-                64,
-                &bytes,
-                instruction.ip(),
-                DecoderOptions::NONE,
-            ));
-        } else if !cleanup.iter().any(|cleanup| cleanup.range.contains(&index)) {
-            instructions.push(*instruction);
+    let mut code = Block::new(Bits64);
+    let labels = code.map_entries(&body);
+    let failure = x64::target(&labels, failure);
+    for (index, op) in body.iter().enumerate() {
+        code.place(labels.label(index));
+        if op.ip() == insert {
+            let done = code.label();
+            // Logging calls reserve outgoing stack argument slots here.
+            x86!(code;
+                mov ecx, 3;
+                mov rdx, rsi;
+                call @{query};
+                test al, al;
+                jz @{failure};
+                mov rax, [rsi + 16];
+                cmp rax, 2;
+                jb @{done};
+                mov rdx, rsi;
+                cmp qword [rsi + 24], 8;
+                cmovnb rdx, [rsi];
+                cmp word [rdx + rax*2 - 4], 92;
+                jnz @{done};
+                movzx eax, word [rdx + rax*2 - 2];
+                and eax, -33;
+                lea ecx, [rax - {i32::from(b'A')}];
+                cmp ecx, {b'Z' - b'A'};
+                jnbe @{done};
+                mov [rsp + 40], al;
+                lea rcx, [rip + @{first}];
+                mov edx, {size};
+                mov r8d, 8;
+                lea r9, [rsp + 32];
+                call qword [rip + @{protect}];
+                test eax, eax;
+                jz @{failure};
+                mov dl, [rsp + 40];
+            );
+            for &address in &targets {
+                x86!(code; mov [rip + @{address}], dl;);
+            }
+            x86!(code;
+                mov rax, [rip + @{locked}];
+                mov [rax + {LOCKED.len() as i32 - 1}], dl;
+                lea rcx, [rip + @{first}];
+                mov edx, {size};
+                mov r8d, [rsp + 32];
+                lea r9, [rsp + 36];
+                call qword [rip + @{protect}];
+                test eax, eax;
+                jz @{failure};
+                @{done}: nop;
+            );
+        } else if let Some(c) = cleanup.iter().find(|c| c.range.contains(&index)) {
+            if c.range.start == index {
+                x86!(code; lea rcx, [rbp + {c.object}]; call @{drop};);
+            }
+        } else {
+            x64::emit(&mut code, &labels, op);
         }
     }
-    image.reencode(function, &instructions)
+    x64::reencode(image, function, &labels, code.encode(function.start)?)
+}
+
+fn transfer(op: &Record, dest: R, src: R) -> bool {
+    let i = op.instruction();
+    i.mnemonic() == Mnemonic::MOV && i.operands().eq([dest.into(), src.into()])
 }
 
 fn forward(
@@ -560,35 +525,35 @@ fn forward(
     symbols: &Symbols,
     imports: &Symbols,
 ) -> Result<Vec<Edit>> {
-    let body = image.instructions(function)?;
+    let body = instructions(image, function)?;
     let pid = address(imports, "GetCurrentProcessId")?;
-    let candidates: Vec<_> = body
-        .windows(3)
-        .filter(|part| {
-            part[0].is_ip_rel_memory_operand()
-                && part[0].ip_rel_memory_address() == pid
-                && matches!(part[1].code(), Code::Cmp_r32_rm32 | Code::Cmp_rm32_r32)
-                && part[1].op0_register() == Register::EDI
-                && part[1].op1_register() == Register::EAX
-                && matches!(part[2].code(), Code::Jne_rel8_64 | Code::Jne_rel32_64)
+    let candidates = body
+        .array_windows()
+        .filter_map(|[call, cmp, jump]| {
+            (call.instruction().ip_relative_memory_address() == Some(pid)
+                && cmp.instruction().mnemonic() == Mnemonic::CMP
+                && cmp
+                    .instruction()
+                    .operands()
+                    .eq([R::EDI.into(), R::EAX.into()])
+                && jump.instruction().mnemonic() == Mnemonic::JNZ)
+                .then_some((call.ip(), jump, jump.instruction().near_branch_target()?))
         })
-        .collect();
-    let [candidate] = candidates[..] else {
+        .collect::<Vec<_>>();
+    let [(site, branch, found)] = candidates[..] else {
         return Err("无法定位其它实例的进程判断".into());
     };
-    let found = candidate[2].near_branch_target();
-    let next = candidate[2].next_ip();
-    let checks: Vec<_> = body
-        .windows(2)
-        .filter(|part| {
-            part[0].ip() < candidate[0].ip()
-                && part[0].code() == Code::Test_rm64_r64
-                && part[0].op0_register() == Register::RSI
-                && part[0].op1_register() == Register::RSI
-                && matches!(part[1].code(), Code::Je_rel8_64 | Code::Je_rel32_64)
+    let next = branch.end();
+    let checks = body
+        .array_windows()
+        .filter_map(|[test, jump]| {
+            (test.ip() < site
+                && test.instruction().mnemonic() == Mnemonic::TEST
+                && test.instruction().operands().eq([R::RSI.into(); 2])
+                && jump.instruction().mnemonic() == Mnemonic::JZ)
+                .then_some(test.ip())
         })
-        .map(|part| part[0].ip())
-        .collect();
+        .collect::<Vec<_>>();
     let [check] = checks[..] else {
         return Err("无法定位消息窗口的查找结果".into());
     };
@@ -596,99 +561,86 @@ fn forward(
     let enumerate = &body[body.partition_point(|q| q.ip() < next)..];
     let lookup = enumerate
         .iter()
-        .position(|q| q.flow_control() != FlowControl::Next)
+        .position(|op| op.instruction().flow().kind != FlowKind::Next)
         .filter(|&i| {
-            let q = enumerate[i];
-            q.code() == Code::Call_rm64
-                && q.is_ip_rel_memory_operand()
-                && q.ip_rel_memory_address() == find
+            let inst = enumerate[i].instruction();
+            inst.code() == Code::CALL_NEAR_RM64 && inst.ip_relative_memory_address() == Some(find)
         })
         .ok_or("找不到原消息窗口枚举")?;
-    let parent = argument(enumerate, lookup, Register::RCX)?;
-    let class = crate::image::literal(enumerate, lookup, Register::R8)?;
-    let title = argument(enumerate, lookup, Register::R9)?;
+    let parent = argument(enumerate, lookup, R::RCX)?.instruction();
+    let class = x64::literal(enumerate, lookup, R::R8)?;
+    let title = argument(enumerate, lookup, R::R9)?;
     let window = address(symbols, WINDOW)?;
     let [result, resume, ..] = &enumerate[lookup + 1..] else {
         return Err("找不到窗口枚举的后续操作".into());
     };
-    if !matches!(
-        parent.op1_kind(),
-        OpKind::Immediate64 | OpKind::Immediate32to64
-    ) || parent.immediate(1) != (-3i64) as u64
+    if parent.immediate(1) != Some((-3i64) as u64)
         || !symbols[CLASS].contains(&class)
-        || title.code() != Code::Lea_r64_m
-        || !title.is_ip_rel_memory_operand()
-        || title.ip_rel_memory_address() != window
-        || argument(enumerate, lookup, Register::RDX)?.op1_register() != Register::RSI
-        || result.mnemonic() != Mnemonic::Mov
-        || result.op0_register() != Register::RSI
-        || result.op1_register() != Register::RAX
+        || title.instruction().mnemonic() != Mnemonic::LEA
+        || title.instruction().ip_relative_memory_address() != Some(window)
+        || argument(enumerate, lookup, R::RDX)?
+            .instruction()
+            .register(1)
+            != Some(R::RSI)
+        || !transfer(result, R::RSI, R::RAX)
     {
         return Err("无法识别原消息窗口枚举参数与结果".into());
     }
     let begin = body
         .iter()
-        .find(|instruction| {
-            instruction.code() == Code::Mov_rm64_imm32
-                && instruction.memory_base() == Register::RBP
-                && instruction.immediate32() == (-2i32) as u32
+        .find(|op| {
+            op.instruction().code() == Code::MOV_RM64_IMM32
+                && op.memory().is_some_and(|m| m.base == R::RBP)
+                && op.instruction().immediate(1) == Some((-2i64) as u64)
         })
         .ok_or("找不到消息窗口查找的函数入口")?
-        .next_ip();
-    let mut code = CodeAssembler::new(64)?;
-    let mut classify = code.create_label();
-    let mut prefix = code.create_label();
-    code.xor(esi, esi)?;
-    code.jmp(next)?;
-    code.set_label(&mut classify)?;
-    code.mov(rcx, rsi)?;
-    code.lea(rdx, ptr(rsp + 32))?;
-    code.mov(r8d, i32::try_from(WINDOW.len() + 2)?)?;
-    code.add_instruction(Instruction::with1(
-        Code::Call_rm64,
-        relative(address(imports, "GetWindowTextW")?),
-    )?)?;
-    code.cmp(eax, i32::try_from(WINDOW.len())?)?;
-    code.jne(next)?;
-    code.movzx(eax, word_ptr(rsp + 32 + (WINDOW.len() as i32 - 1) * 2))?;
-    code.cmp(eax, i32::from(b'w'))?;
-    code.je(prefix)?;
-    code.sub(eax, i32::from(b'A'))?;
-    code.cmp(eax, i32::from(b'Z' - b'A'))?;
-    code.ja(next)?;
-    code.set_label(&mut prefix)?;
-    code.mov(r10, rsi)?;
-    code.mov(r11, rdi)?;
-    code.lea(rsi, ptr(rsp + 32))?;
-    code.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        Register::RDI,
-        relative(window),
-    )?)?;
-    code.mov(ecx, u32::try_from(WINDOW.len() - 1)?)?;
-    code.repe().cmpsw()?;
-    code.mov(rsi, r10)?;
-    code.mov(rdi, r11)?;
-    code.jne(next)?;
-    code.jmp(found)?;
-    let filter =
-        code.assemble_options(begin, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)?;
-    let mut other = CodeAssembler::new(64)?;
-    other.jne(filter.label_ip(&classify)?)?;
-    let mut any_title = CodeAssembler::new(64)?;
-    any_title.xor(r9d, r9d)?;
-    let mut validate = CodeAssembler::new(64)?;
-    validate.jmp(check)?;
+        .end();
+    let text = address(imports, "GetWindowTextW")?;
+    let mut code = Block::new(Bits64);
+    let classify = code.label();
+    let len = u32::try_from(WINDOW.len())?;
+    x86!(code;
+        xor esi, esi;
+        jmp @{next};
+        @{classify}: mov rcx, rsi;
+        lea rdx, [rsp + 32];
+        mov r8d, {len + 2};
+        call qword [rip + @{text}];
+        cmp eax, {len};
+        jnz @{next};
+        movzx eax, word [rsp + {32 + (len - 1) * 2}];
+        cmp eax, {b'w'};
+        jz @prefix;
+        sub eax, {b'A'};
+        cmp eax, {b'Z' - b'A'};
+        jnbe @{next};
+        @prefix: mov r10, rsi;
+        mov r11, rdi;
+        lea rsi, [rsp + 32];
+        lea rdi, [rip + @{window}];
+        mov ecx, {len - 1};
+        cmpsw => Modifiers { repeat: Repeat::Rep, ..Modifiers::new() };
+        mov rsi, r10;
+        mov rdi, r11;
+        jnz @{next};
+        jmp @{found};
+    );
+    let (filter, layout) = code.encode(begin)?;
+    let mut other = Block::new(Bits64);
+    other.branch(
+        Mnemonic::JNZ,
+        layout.label_ip(classify).ok_or("找不到消息窗口名称检查")?,
+    );
+    let mut any_title = Block::new(Bits64);
+    x86!(any_title; xor r9d, r9d;);
+    let mut validate = Block::new(Bits64);
+    validate.jmp(check);
     let mut edits = Vec::new();
     for (start, end, mut bytes) in [
-        (begin, check, filter.inner.code_buffer),
-        (candidate[2].ip(), next, other.assemble(candidate[2].ip())?),
-        (title.ip(), title.next_ip(), any_title.assemble(title.ip())?),
-        (
-            resume.ip(),
-            resume.next_ip(),
-            validate.assemble(resume.ip())?,
-        ),
+        (begin, check, filter),
+        (branch.ip(), next, other.encode(branch.ip())?.0),
+        (title.ip(), title.end(), any_title.encode(title.ip())?.0),
+        (resume.ip(), resume.end(), validate.encode(resume.ip())?.0),
     ] {
         let length = end
             .checked_sub(start)
@@ -719,30 +671,31 @@ fn prepare(
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
     let step = progress.activity("准备共存数据");
-    let constructor = image.instructions(&found[LOCKED])?;
-    let objects: Vec<_> = constructor
+    let constructor = instructions(image, &found[LOCKED])?;
+    let objects = constructor
         .iter()
-        .filter(|instruction| {
-            instruction.code() == Code::Mov_rm64_r64
-                && instruction.is_ip_rel_memory_operand()
-                && instruction.op1_register() == Register::RAX
+        .filter_map(|op| {
+            let i = op.instruction();
+            (i.code() == Code::MOV_RM64_GPR64 && i.register(1) == Some(R::RAX))
+                .then_some(i.ip_relative_memory_address()?)
         })
-        .map(Instruction::ip_rel_memory_address)
-        .filter(|object| {
-            [16, 24].iter().all(|&offset| {
-                constructor.iter().any(|instruction| {
-                    instruction.code() == Code::Mov_rm64_imm32
-                        && instruction.is_ip_rel_memory_operand()
-                        && instruction.ip_rel_memory_address() == object + offset
-                        && if offset == 16 {
-                            instruction.immediate32() == LOCKED.len() as u32
-                        } else {
-                            instruction.immediate32() >= LOCKED.len() as u32
-                        }
+        .filter(|&object| {
+            [16, 24].into_iter().all(|offset| {
+                constructor.iter().any(|op| {
+                    let i = op.instruction();
+                    i.code() == Code::MOV_RM64_IMM32
+                        && i.ip_relative_memory_address() == Some(object + offset)
+                        && i.immediate(1).is_some_and(|n| {
+                            if offset == 16 {
+                                n == LOCKED.len() as u64
+                            } else {
+                                n >= LOCKED.len() as u64
+                            }
+                        })
                 })
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
     let [locked] = objects[..] else {
         return Err("无法唯一定位锁定配置键对象".into());
     };

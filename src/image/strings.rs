@@ -1,8 +1,13 @@
 use std::{collections::BTreeSet, ops::Range};
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
+use niceasm::x86::{
+    Access, Bitness::Bits64, Code, Decoder, FlowKind, Mnemonic, Record, Register as R,
+};
 
-use super::Image;
+use super::{
+    Image,
+    x64::{self, Op},
+};
 use crate::Result;
 
 pub struct Cleanup {
@@ -10,82 +15,92 @@ pub struct Cleanup {
     pub object: i32,
 }
 
-fn memory(op: &Instruction, base: Register, offset: i64) -> bool {
-    op.memory_base() == base
-        && op.memory_index() == Register::None
-        && op.memory_displacement64() as i64 == offset
-        && !op.has_segment_prefix()
+fn memory(op: &Record, base: R, offset: i64) -> bool {
+    op.memory().is_some_and(|m| {
+        m.base == base
+            && m.index == R::INVALID
+            && m.displacement == offset
+            && m.segment == R::INVALID
+    })
 }
 
-fn libcxx_test(op: &Instruction, base: Register, offset: i64) -> bool {
-    op.code() == Code::Test_rm8_imm8 && op.immediate8() == 1 && memory(op, base, offset)
+fn load(op: &Record, dest: R, base: R, offset: i64) -> bool {
+    let inst = op.instruction();
+    inst.code() == Code::MOV_GPR64_RM64
+        && inst.register(0) == Some(dest)
+        && memory(op, base, offset)
 }
 
-fn libcxx_free(ops: &[Instruction], base: Register, offset: i64) -> bool {
+fn immediate(op: &Record, code: Code, reg: R, value: u64) -> bool {
+    let inst = op.instruction();
+    inst.code() == code && inst.register(0) == Some(reg) && inst.immediate(1) == Some(value)
+}
+
+fn jump(op: &Record, mnemonic: Mnemonic, target: u64) -> bool {
+    op.instruction().mnemonic() == mnemonic && op.instruction().near_branch_target() == Some(target)
+}
+
+fn libcxx_test(op: &Record, base: R, offset: i64) -> bool {
+    let inst = op.instruction();
+    inst.code() == Code::TEST_RM8_IMMB_F6R0
+        && inst.immediate(1) == Some(1)
+        && memory(op, base, offset)
+}
+
+fn libcxx_free(ops: &[Record], base: R, offset: i64) -> bool {
     let [size, pointer, mask] = ops else {
         return false;
     };
-    [
-        (*size, Register::RSI, offset),
-        (*pointer, Register::RDI, offset + 16),
-    ]
-    .iter()
-    .all(|(op, reg, disp)| {
-        op.code() == Code::Mov_r64_rm64 && op.op0_register() == *reg && memory(op, base, *disp)
-    }) && mask.code() == Code::And_rm64_imm8
-        && mask.op0_register() == Register::RSI
-        && mask.immediate8to64() == -2
+    load(size, R::RSI, base, offset)
+        && load(pointer, R::RDI, base, offset + 16)
+        && immediate(mask, Code::AND_RM64_IMMB, R::RSI, (-2i64) as u64)
 }
 
-fn libcxx(
-    image: &Image<'_>,
-    function: &Range<u64>,
-    body: &[Instruction],
-) -> Result<(Vec<Cleanup>, u64)> {
+fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
     let mut targets = BTreeSet::new();
-    for target in super::calls(body)
-        .filter(|(i, _)| function.contains(&body[*i].ip()))
-        .map(|(_, t)| t)
+    for target in body
+        .iter()
+        .filter_map(Op::call_target)
         .collect::<BTreeSet<_>>()
     {
         let Some(range) = image.function(target)?.filter(|r| r.start == target) else {
             continue;
         };
-        let mut decoder = Decoder::with_ip(
-            64,
-            image.data(target, usize::try_from(range.end - target)?)?,
-            target,
-            DecoderOptions::NONE,
-        );
+        let mut decoder = x64::decoder(image, &range)?;
         let [
-            push,
-            frame,
-            test,
-            short,
-            size,
-            pointer,
-            mask,
-            pop,
-            free,
-            pop_short,
-            ret,
-        ] = std::array::from_fn(|_| decoder.decode());
-        if push.code() == Code::Push_r64
-            && push.op0_register() == Register::RBP
-            && frame.mnemonic() == Mnemonic::Mov
-            && frame.op0_register() == Register::RBP
-            && frame.op1_register() == Register::RSP
-            && libcxx_test(&test, Register::RDI, 0)
-            && short.mnemonic() == Mnemonic::Je
-            && short.near_branch_target() == pop_short.ip()
-            && libcxx_free(&[size, pointer, mask], Register::RDI, 0)
-            && pop.code() == Code::Pop_r64
-            && pop.op0_register() == Register::RBP
-            && same(pop, pop_short)
-            && free.is_jmp_short_or_near()
-            && ret.code() == Code::Retnq
+            Ok(push),
+            Ok(frame),
+            Ok(test),
+            Ok(short),
+            Ok(size),
+            Ok(pointer),
+            Ok(mask),
+            Ok(pop),
+            Ok(free),
+            Ok(pop_short),
+            Ok(ret),
+        ] = std::array::from_fn(|_| decoder.decode_record())
+        else {
+            continue;
+        };
+        if push.instruction().code() == Code::PUSH_GPR64_50
+            && push.instruction().register(0) == Some(R::RBP)
+            && frame.instruction().mnemonic() == Mnemonic::MOV
+            && frame
+                .instruction()
+                .operands()
+                .eq([R::RBP.into(), R::RSP.into()])
+            && libcxx_test(&test, R::RDI, 0)
+            && jump(&short, Mnemonic::JZ, pop_short.ip())
+            && libcxx_free(&[size, pointer, mask], R::RDI, 0)
+            && pop.instruction().code() == Code::POP_GPR64_58
+            && pop.instruction().register(0) == Some(R::RBP)
+            && pop.instruction() == pop_short.instruction()
+            && free.instruction().mnemonic() == Mnemonic::JMP
+            && let Some(delete) = free.instruction().near_branch_target()
+            && ret.instruction().code() == Code::RET_NEAR_64
         {
-            targets.insert((target, free.near_branch_target()));
+            targets.insert((target, delete));
         }
     }
     let [(drop, free)] = targets.into_iter().collect::<Vec<_>>()[..] else {
@@ -93,13 +108,13 @@ fn libcxx(
     };
     let mut cleanup = Vec::new();
     for (i, part) in body.windows(6).enumerate() {
-        let slot = part[0].memory_displacement64() as i64;
-        if libcxx_test(&part[0], Register::RBP, slot)
-            && part[1].mnemonic() == Mnemonic::Je
-            && part[1].near_branch_target() == part[5].next_ip()
-            && libcxx_free(&part[2..5], Register::RBP, slot)
-            && part[5].code() == Code::Call_rel32_64
-            && part[5].near_branch_target() == free
+        let Some(slot) = part[0].memory().map(|m| m.displacement) else {
+            continue;
+        };
+        if libcxx_test(&part[0], R::RBP, slot)
+            && jump(&part[1], Mnemonic::JZ, part[5].end())
+            && libcxx_free(&part[2..5], R::RBP, slot)
+            && part[5].call_target() == Some(free)
         {
             cleanup.push(Cleanup {
                 range: i..i + 6,
@@ -111,46 +126,44 @@ fn libcxx(
 }
 
 // Passing the object to the destructor changes RDI even when the string is short.
-fn unused_receiver(body: &[Instruction], start: usize, fail: &[u64]) -> bool {
+fn unused_receiver(body: &[Record], start: usize, fail: &[u64]) -> bool {
     let mut todo = vec![start];
     let mut seen = BTreeSet::new();
-    let mut info = iced_x86::InstructionInfoFactory::new();
     while let Some(i) = todo.pop() {
         if !seen.insert(i) {
             continue;
         }
         let Some(op) = body.get(i) else { return false };
-        let used = info.info(op).used_registers();
+        let inst = op.instruction();
         let mut written = false;
-        for reg in used
-            .iter()
-            .filter(|r| r.register().full_register() == Register::RDI)
+        for used in inst
+            .effects(Bits64)
+            .registers()
+            .filter(|r| r.register.enclosing(Bits64) == R::RDI)
         {
-            if reg.access() != iced_x86::OpAccess::Write
-                || !matches!(reg.register(), Register::RDI | Register::EDI)
-            {
+            if used.access != Access::Write || !matches!(used.register, R::RDI | R::EDI) {
                 return false;
             }
             written = true;
         }
         if written
-            || op.code() == Code::Retnq
-            || op.code() == Code::Call_rel32_64 && fail.contains(&op.near_branch_target())
+            || inst.code() == Code::RET_NEAR_64
+            || op.call_target().is_some_and(|t| fail.contains(&t))
         {
             continue;
         }
-        match op.flow_control() {
-            iced_x86::FlowControl::Next => todo.push(i + 1),
-            iced_x86::FlowControl::ConditionalBranch
-            | iced_x86::FlowControl::UnconditionalBranch => {
-                let Some(j) = body
-                    .iter()
-                    .position(|it| it.ip() == op.near_branch_target())
+        let flow = inst.flow();
+        match flow.kind {
+            FlowKind::Next => todo.push(i + 1),
+            FlowKind::DirectJump => {
+                let Some(j) = inst
+                    .near_branch_target()
+                    .and_then(|t| body.binary_search_by_key(&t, Record::ip).ok())
                 else {
                     return false;
                 };
                 todo.push(j);
-                if op.flow_control() == iced_x86::FlowControl::ConditionalBranch {
+                if flow.conditional {
                     todo.push(i + 1);
                 }
             }
@@ -163,13 +176,13 @@ fn unused_receiver(body: &[Instruction], start: usize, fail: &[u64]) -> bool {
 pub fn releases(
     image: &Image<'_>,
     function: &Range<u64>,
-    body: &[Instruction],
-) -> Result<(Vec<Cleanup>, u64, Register)> {
+    body: &[Record],
+) -> Result<(Vec<Cleanup>, u64)> {
     let pe = image.format() == object::BinaryFormat::Pe;
     let (mut cleanup, target) = if pe {
         msvc(image, function, body, function.end)?
     } else {
-        libcxx(image, function, body)?
+        libcxx(image, body)?
     };
     let landing: BTreeSet<_> = if pe {
         BTreeSet::new()
@@ -190,19 +203,13 @@ pub fn releases(
     };
     cleanup.retain_mut(|c| {
         let first = body[c.range.start].ip();
-        let end = body[c.range.end - 1].next_ip();
+        let end = body[c.range.end - 1].end();
         let inside = |ip| first < ip && ip < end;
         if landing.iter().copied().any(inside)
             || body.iter().any(|op| {
-                op.flow_control() == iced_x86::FlowControl::IndirectBranch
+                op.instruction().flow().kind == FlowKind::IndirectJump
                     || !(first..end).contains(&op.ip())
-                        && matches!(
-                            op.flow_control(),
-                            iced_x86::FlowControl::ConditionalBranch
-                                | iced_x86::FlowControl::UnconditionalBranch
-                                | iced_x86::FlowControl::Call
-                        )
-                        && inside(op.near_branch_target())
+                        && op.instruction().near_branch_target().is_some_and(inside)
             })
         {
             return false;
@@ -215,17 +222,13 @@ pub fn releases(
         }
         true
     });
-    Ok((
-        cleanup,
-        target,
-        if pe { Register::RCX } else { Register::RDI },
-    ))
+    Ok((cleanup, target))
 }
 
 pub fn msvc(
     image: &Image<'_>,
     function: &Range<u64>,
-    body: &[Instruction],
+    body: &[Record],
     before: u64,
 ) -> Result<(Vec<Cleanup>, u64)> {
     let cleanup = cleanups(body, before);
@@ -233,43 +236,23 @@ pub fn msvc(
     Ok((cleanup, target))
 }
 
-fn same(left: Instruction, right: Instruction) -> bool {
-    let mut left = left;
-    let mut right = right;
-    left.set_ip(0);
-    right.set_ip(0);
-    left == right
-}
-
-fn cleanups(instructions: &[Instruction], before: u64) -> Vec<Cleanup> {
-    instructions
-        .windows(16)
+fn cleanups(body: &[Record], before: u64) -> Vec<Cleanup> {
+    body.windows(16)
         .enumerate()
-        .filter(|(_, part)| {
-            part[0].ip() < before
-                && part[0].code() == Code::Mov_r64_rm64
-                && part[0].op0_register() == Register::RAX
-                && part[0].memory_base() == Register::RBP
-                && part[0].memory_index() == Register::None
-                && part[1].code() == Code::Cmp_rm64_imm8
-                && part[1].op0_register() == Register::RAX
-                && part[1].immediate8() == 16
-                && matches!(part[2].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && part[3].code() == Code::Mov_r64_rm64
-                && part[3].op0_register() == Register::RCX
-                && part[3].memory_base() == Register::RBP
-                && part[3].memory_index() == Register::None
-                && part[3].memory_displacement64().wrapping_add(24)
-                    == part[0].memory_displacement64()
-                && part[15].code() == Code::Call_rel32_64
-                && part[2].near_branch_target() == part[15].next_ip()
-                && matches!(part[6].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && part[6].near_branch_target() == part[15].ip()
-                && matches!(part[11].code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
-        })
-        .map(|(index, part)| Cleanup {
-            range: index..index + 16,
-            object: part[3].memory_displacement64() as i32,
+        .filter_map(|(i, part)| {
+            let object = part[3].memory()?.displacement;
+            (part[0].ip() < before
+                && load(&part[0], R::RAX, R::RBP, object + 24)
+                && immediate(&part[1], Code::CMP_RM64_IMMB, R::RAX, 16)
+                && jump(&part[2], Mnemonic::JB, part[15].end())
+                && load(&part[3], R::RCX, R::RBP, object)
+                && jump(&part[6], Mnemonic::JB, part[15].ip())
+                && part[11].instruction().mnemonic() == Mnemonic::JNB
+                && part[15].call_target().is_some())
+            .then_some(Cleanup {
+                range: i..i + 16,
+                object: i32::try_from(object).ok()?,
+            })
         })
         .collect()
 }
@@ -277,18 +260,20 @@ fn cleanups(instructions: &[Instruction], before: u64) -> Vec<Cleanup> {
 fn destructor(
     image: &Image<'_>,
     function: &Range<u64>,
-    instructions: &[Instruction],
+    instructions: &[Record],
     cleanup: &[Cleanup],
 ) -> Result<u64> {
     let first = cleanup.first().ok_or("找不到可复用的字符串清理代码")?;
     let head = &instructions[first.range.clone()];
-    let free = head[15].near_branch_target();
-    let invalid = head[11].near_branch_target();
-    let failure =
-        Decoder::with_ip(64, image.data(invalid, 5)?, invalid, DecoderOptions::NONE).decode();
-    if failure.code() != Code::Call_rel32_64 {
-        return Err("无法识别字符串内存检查".into());
-    }
+    let free = head[15].call_target();
+    let invalid = head[11]
+        .instruction()
+        .near_branch_target()
+        .ok_or("找不到字符串内存检查")?;
+    let failure = Decoder::new(Bits64, image.data(invalid, 5)?, invalid)
+        .decode_record()?
+        .call_target()
+        .ok_or("无法识别字符串内存检查")?;
     let mut targets = BTreeSet::new();
     for (_, action) in image.exception_actions(function.start)? {
         if action == 0 {
@@ -306,16 +291,16 @@ fn destructor(
         let Some(function) = image.function(target)?.filter(|r| r.start == target) else {
             continue;
         };
-        let body = image.instructions(&function)?;
+        let body = x64::instructions(image, &function)?;
         let [
             enter,
-            load,
+            load_slot,
             compare,
             small,
             pointer,
             middle @ ..,
             leave,
-            jump,
+            tail,
             leave_small,
             ret,
             fail,
@@ -325,41 +310,25 @@ fn destructor(
             continue;
         };
         if middle.len() != 11
-            || enter.code() != Code::Sub_rm64_imm8
-            || enter.op0_register() != Register::RSP
-            || enter.immediate8() != 40
-            || load.code() != Code::Mov_r64_rm64
-            || load.op0_register() != Register::RAX
-            || load.memory_base() != Register::RCX
-            || load.memory_index() != Register::None
-            || load.memory_displacement64() != 24
-            || compare.code() != Code::Cmp_rm64_imm8
-            || compare.op0_register() != Register::RAX
-            || compare.immediate8() != 16
-            || !matches!(small.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-            || small.near_branch_target() != leave_small.ip()
-            || pointer.code() != Code::Mov_r64_rm64
-            || pointer.op0_register() != Register::RCX
-            || pointer.memory_base() != Register::RCX
-            || pointer.memory_index() != Register::None
-            || pointer.memory_displacement64() != 0
-            || leave.code() != Code::Add_rm64_imm8
-            || leave.op0_register() != Register::RSP
-            || leave.immediate8() != 40
-            || !same(*leave, *leave_small)
-            || jump.code() != Code::Jmp_rel32_64
-            || jump.near_branch_target() != free
-            || ret.mnemonic() != Mnemonic::Ret
-            || fail.code() != Code::Call_rel32_64
-            || fail.near_branch_target() != failure.near_branch_target()
-            || trap.mnemonic() != Mnemonic::Int3
+            || !immediate(enter, Code::SUB_RM64_IMMB, R::RSP, 40)
+            || !load(load_slot, R::RAX, R::RCX, 24)
+            || !immediate(compare, Code::CMP_RM64_IMMB, R::RAX, 16)
+            || !jump(small, Mnemonic::JB, leave_small.ip())
+            || !load(pointer, R::RCX, R::RCX, 0)
+            || !immediate(leave, Code::ADD_RM64_IMMB, R::RSP, 40)
+            || leave.instruction() != leave_small.instruction()
+            || tail.instruction().mnemonic() != Mnemonic::JMP
+            || tail.instruction().near_branch_target() != free
+            || ret.instruction().mnemonic() != Mnemonic::RET
+            || fail.call_target() != Some(failure)
+            || trap.instruction().mnemonic() != Mnemonic::INT3
         {
             continue;
         }
         let equivalent = cleanup.iter().all(|cleanup| {
             let part = &instructions[cleanup.range.clone()];
-            part[15].near_branch_target() == free
-                && part[11].near_branch_target() == invalid
+            part[15].call_target() == free
+                && part[11].instruction().near_branch_target() == Some(invalid)
                 && [
                     (4, 5),
                     (5, 6),
@@ -372,11 +341,9 @@ fn destructor(
                     (14, 15),
                 ]
                 .iter()
-                .all(|&(inline, shared)| same(part[inline], body[shared]))
-                && matches!(body[7].code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
-                && body[7].near_branch_target() == leave.ip()
-                && matches!(body[12].code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
-                && body[12].near_branch_target() == fail.ip()
+                .all(|&(inline, shared)| part[inline].instruction() == body[shared].instruction())
+                && jump(&body[7], Mnemonic::JB, leave.ip())
+                && jump(&body[12], Mnemonic::JNB, fail.ip())
         });
         if equivalent {
             found.push(function.start);

@@ -1,8 +1,8 @@
 use std::{cell::Cell, ops::Range};
 
 use niceasm::x86::{
-    Access, Bitness::Bits64, Decoder, FlowKind, Instruction, Mnemonic, Operand, Record, Register,
-    RegisterClass, RegisterInput,
+    Access, Bitness::Bits64, Block, BlockLayout, Decoder, EntryMap, FlowKind, Instruction,
+    Mnemonic, Operand, Record, Register, RegisterClass, RegisterInput, Target,
 };
 
 use super::{
@@ -10,7 +10,7 @@ use super::{
     constants::{Constants, Literals},
     flow::Flow,
 };
-use crate::Result;
+use crate::{Result, feature::Edit};
 
 pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'a>> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
@@ -101,6 +101,34 @@ pub fn literal(body: &[Record], index: usize, register: Register) -> Result<u64>
         return Ok(target);
     }
     Err("参数不是静态地址".into())
+}
+
+pub fn target(labels: &EntryMap, address: u64) -> Target {
+    labels
+        .targets(address)
+        .next()
+        .unwrap_or(Target::Address(address))
+}
+
+pub fn emit(code: &mut Block, labels: &EntryMap, op: &Record) {
+    let inst = op.instruction();
+    if let Some(address) = inst.near_branch_target() {
+        code.branch(inst.assembly(Bits64), target(labels, address));
+    } else {
+        code.push(op);
+    }
+}
+
+pub fn reencode(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    labels: &EntryMap,
+    (bytes, layout): (Vec<u8>, BlockLayout),
+) -> Result<Vec<Edit>> {
+    image.relocated(function, bytes, |ip| match target(labels, ip) {
+        Target::Label(label, 0) => layout.label_ip(label),
+        _ => None,
+    })
 }
 
 #[derive(Default)]

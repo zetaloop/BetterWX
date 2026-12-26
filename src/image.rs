@@ -1405,7 +1405,29 @@ impl<'a> Image<'a> {
             InstructionBlock::new(instructions, function.start),
             BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
         )?;
-        let bytes = result.code_buffer;
+        let mut locations = BTreeMap::new();
+        for (instruction, offset) in instructions.iter().zip(result.new_instruction_offsets) {
+            if offset == u32::MAX {
+                return Err("指令展开后无法对应原异常状态".into());
+            }
+            if locations
+                .insert(instruction.ip(), function.start + u64::from(offset))
+                .is_some()
+            {
+                return Err("待重排指令的位置重复".into());
+            }
+        }
+        self.relocated(function, result.code_buffer, |ip| {
+            locations.get(&ip).copied()
+        })
+    }
+
+    fn relocated(
+        &self,
+        function: &Range<u64>,
+        bytes: Vec<u8>,
+        address: impl Fn(u64) -> Option<u64>,
+    ) -> Result<Vec<Edit>> {
         let length = usize::try_from(function.end - function.start)?;
         if bytes.len() > length {
             return Err(format!(
@@ -1419,19 +1441,14 @@ impl<'a> Image<'a> {
         if bytes.get(..prologue) != Some(self.data(function.start, prologue)?) {
             return Err("重排后的函数序言与展开信息不符".into());
         }
-        let mut locations = BTreeMap::new();
-        for (instruction, offset) in instructions.iter().zip(result.new_instruction_offsets) {
-            if offset == u32::MAX {
-                return Err("指令展开后无法对应原异常状态".into());
+        let end = function.start + bytes.len() as u64;
+        let mapped = |ip| {
+            if ip == function.end {
+                Some(end)
+            } else {
+                address(ip)
             }
-            if locations
-                .insert(instruction.ip(), function.start + u64::from(offset))
-                .is_some()
-            {
-                return Err("待重排指令的位置重复".into());
-            }
-        }
-        locations.insert(function.end, function.start + bytes.len() as u64);
+        };
         let offset = self.offset(function.start)?;
         let mut edits = vec![Edit {
             range: offset..offset + bytes.len(),
@@ -1443,9 +1460,7 @@ impl<'a> Image<'a> {
                     if !function.contains(&state.instruction) && state.instruction != function.end {
                         continue;
                     }
-                    let address = *locations
-                        .get(&state.instruction)
-                        .ok_or("找不到异常状态对应的指令")?;
+                    let address = mapped(state.instruction).ok_or("找不到异常状态对应的指令")?;
                     if address != state.instruction {
                         edits.push(Edit {
                             range: state.offset..state.offset + 4,
@@ -1456,16 +1471,12 @@ impl<'a> Image<'a> {
             }
             object::BinaryFormat::MachO => {
                 for site in self.exception_sites(function.start)? {
-                    let start = *locations
-                        .get(&site.range.start)
-                        .ok_or("找不到异常调用范围起点")?;
-                    let end = *locations
-                        .get(&site.range.end)
-                        .ok_or("找不到异常调用范围终点")?;
+                    let start = mapped(site.range.start).ok_or("找不到异常调用范围起点")?;
+                    let end = mapped(site.range.end).ok_or("找不到异常调用范围终点")?;
                     let landing = if site.landing == 0 {
                         0
                     } else {
-                        *locations.get(&site.landing).ok_or("找不到异常清理入口")?
+                        mapped(site.landing).ok_or("找不到异常清理入口")?
                     };
                     if (start..end) != site.range || landing != site.landing {
                         edits.push(site.edit(function.start, start..end, landing)?);
