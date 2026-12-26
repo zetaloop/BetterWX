@@ -3,19 +3,21 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{
-    BlockEncoderOptions, Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
-    code_asm::{
-        AsmMemoryOperand, AsmRegister64, CodeAssembler, CodeLabel, al, byte_ptr, dword_ptr, eax,
-        ecx, edi, edx, ptr, qword_ptr, r8, r8d, r9, r9d, r14, rax, rbx, rcx, rdi, rdx, rsi, rsp,
-        word_ptr, xmm0, xmm1,
+use niceasm::{
+    x86,
+    x86::{
+        Bitness::Bits64, Block, BlockLayout, Code, Decoder, Instruction, Label, Mnemonic,
+        Modifiers, Record, Register as R, Repeat,
     },
 };
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{
+        Image, References, Symbols, functions,
+        x64::{self, Op},
+    },
     progress::Progress,
     xlog,
 };
@@ -185,25 +187,16 @@ fn wide(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn relative(address: u64) -> AsmMemoryOperand {
-    qword_ptr(Register::RIP) + address
+fn calls(body: &[Record]) -> BTreeSet<u64> {
+    body.iter().filter_map(Op::call_target).collect()
 }
 
-fn calls(instructions: &[Instruction]) -> BTreeSet<u64> {
-    instructions
-        .iter()
-        .filter(|instruction| instruction.code() == Code::Call_rel32_64)
-        .map(Instruction::near_branch_target)
-        .collect()
-}
-
-fn references(instructions: &[Instruction]) -> BTreeSet<u64> {
-    instructions
-        .iter()
-        .filter(|instruction| {
-            instruction.is_ip_rel_memory_operand() && instruction.mnemonic() == Mnemonic::Lea
+fn references(body: &[Record]) -> BTreeSet<u64> {
+    body.iter()
+        .filter_map(|op| {
+            let i = op.instruction();
+            (i.mnemonic() == Mnemonic::LEA).then_some(i.ip_relative_memory_address()?)
         })
-        .map(Instruction::ip_rel_memory_address)
         .collect()
 }
 
@@ -211,49 +204,27 @@ fn pointed(image: &Image<'_>, address: u64) -> Result<u64> {
     Ok(u64::from_le_bytes(image.data(address, 8)?.try_into()?))
 }
 
-fn body(image: &Image<'_>, address: u64) -> Result<Vec<Instruction>> {
+fn body(image: &Image<'_>, address: u64) -> Result<Vec<Record>> {
     match image.function(address)? {
-        Some(function) => image.instructions(&function),
+        Some(function) => x64::instructions(image, &function),
         None => Ok(Vec::new()),
     }
 }
 
-fn tail(instructions: &[Instruction]) -> bool {
-    instructions.iter().any(|instruction| {
-        instruction.code() == Code::Jmp_rm64 && instruction.op0_kind() == OpKind::Register
+fn tail(body: &[Record]) -> bool {
+    body.iter().any(|op| {
+        op.instruction().mnemonic() == Mnemonic::JMP && op.instruction().register(0).is_some()
     })
 }
 
-fn argument(instructions: &[Instruction], index: usize, register: Register) -> Option<Instruction> {
-    instructions[..index]
-        .iter()
-        .rev()
-        .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-        .find(|instruction| {
-            instruction.op0_kind() == OpKind::Register && instruction.op0_register() == register
-        })
-        .copied()
-}
-
-fn pointer_argument(instructions: &[Instruction], index: usize, register: Register) -> Option<u64> {
-    argument(instructions, index, register)
-        .filter(|instruction| {
-            instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand()
-        })
-        .map(|instruction| instruction.ip_rel_memory_address())
-}
-
-fn zero_argument(instructions: &[Instruction], index: usize, register: Register) -> bool {
-    argument(instructions, index, register).is_some_and(|instruction| {
-        instruction.mnemonic() == Mnemonic::Xor && instruction.op1_register() == register
+fn zero_argument(body: &[Record], index: usize, register: R) -> bool {
+    x64::argument(body, index, register).is_ok_and(|op| {
+        let i = op.instruction();
+        i.mnemonic() == Mnemonic::XOR && i.operands().eq([register.into(); 2])
     })
 }
 
-fn methods(
-    image: &Image<'_>,
-    instructions: &[Instruction],
-    slot: u64,
-) -> Result<BTreeMap<u64, u64>> {
+fn methods(image: &Image<'_>, instructions: &[Record], slot: u64) -> Result<BTreeMap<u64, u64>> {
     let mut result = BTreeMap::new();
     for table in references(instructions) {
         let Ok(address) = pointed(image, table + slot * 8) else {
@@ -274,11 +245,11 @@ fn strings(
     symbols: &Symbols,
     references: &References,
     name: &str,
-    matches: impl Fn(&[Instruction]) -> bool,
+    matches: impl Fn(&[Record]) -> bool,
 ) -> Result<u64> {
     let mut found = Vec::new();
     for function in functions(name, symbols, references).values().cloned() {
-        if matches(&image.instructions(&function)?) {
+        if matches(&x64::instructions(image, &function)?) {
             found.push(function.start);
         }
     }
@@ -290,26 +261,22 @@ fn native(
     symbols: &Symbols,
     found: &BTreeMap<&str, Range<u64>>,
     refs: &References,
-) -> Result<(Native, Range<u64>, Range<u64>, Instruction)> {
+) -> Result<(Native, Range<u64>, Range<u64>, Record)> {
     let factory = strings(image, symbols, refs, FACTORY, tail)?;
     let string = strings(image, symbols, refs, STRING, |instructions| {
-        instructions.iter().any(|instruction| {
-            instruction.code() == Code::Mov_rm8_imm8
-                && instruction.memory_displacement64() == 16
-                && instruction.immediate8() == 0
+        instructions.iter().any(|op| {
+            op.instruction().code() == Code::MOV_RM8_IMMB
+                && op.memory().is_some_and(|m| m.displacement == 16)
+                && op.instruction().immediate(1) == Some(0)
         })
     })?;
     let string_body = body(image, string)?;
     let loader = unique(
-        string_body
-            .iter()
-            .enumerate()
-            .filter(|(index, instruction)| {
-                instruction.code() == Code::Call_rel32_64
-                    && pointer_argument(&string_body, *index, Register::RCX)
-                        .is_some_and(|address| symbols[STRING].contains(&address))
+        x64::calls(&string_body)
+            .filter_map(|(index, target)| {
+                let address = x64::literal(&string_body, index, R::RCX).ok()?;
+                symbols[STRING].contains(&address).then_some(target)
             })
-            .map(|(_, instruction)| instruction.near_branch_target())
             .collect(),
         "HSTRING API 加载函数",
     )?;
@@ -317,54 +284,50 @@ fn native(
         tail(instructions) && calls(instructions).contains(&loader)
     })?;
     let read_string = strings(image, symbols, refs, STRING_BUFFER, |instructions| {
-        instructions.iter().any(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.op0_register() == Register::RCX
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_displacement64() == 8
+        instructions.iter().any(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op.instruction().register(0) == Some(R::RCX)
+                && op
+                    .memory()
+                    .is_some_and(|m| m.base == R::RCX && m.displacement == 8)
         })
     })?;
     let mut utf8 = Vec::new();
     for function in refs.get(string).into_iter().flatten() {
-        if image.instructions(function)?.iter().any(|instruction| {
-            instruction.code() == Code::Cmp_rm64_imm8 && instruction.immediate8() == 8
+        if x64::instructions(image, function)?.iter().any(|op| {
+            op.instruction().code() == Code::CMP_RM64_IMMB
+                && op.instruction().immediate(1) == Some(8)
         }) {
             utf8.push(function.start);
         }
     }
     let utf8 = unique(utf8, "UTF-8 HSTRING 构造函数")?;
-    let create = image.instructions(&found[CREATE])?;
+    let create = x64::instructions(image, &found[CREATE])?;
     let mut allocators = BTreeSet::new();
-    for (index, instruction) in create.iter().enumerate() {
-        if instruction.code() == Code::Call_rel32_64
-            && argument(&create, index, Register::ECX).is_some_and(|argument| {
-                argument.code() == Code::Mov_r32_imm32 && argument.immediate32() > 16
-            })
-        {
-            allocators.insert(instruction.near_branch_target());
+    for (index, target) in x64::calls(&create) {
+        if x64::argument(&create, index, R::ECX).is_ok_and(|op| {
+            let i = op.instruction();
+            i.code() == Code::MOV_GPR32_IMM32 && i.immediate(1).is_some_and(|n| n > 16)
+        }) {
+            allocators.insert(target);
         }
     }
     let allocate = unique(allocators.into_iter().collect(), "原生对象分配函数")?;
 
-    let deleted = image.instructions(&found[DELETED])?;
+    let deleted = x64::instructions(image, &found[DELETED])?;
     let mut bindings = Vec::new();
     let mut posts = Vec::new();
-    for (index, instruction) in deleted.iter().enumerate() {
-        if instruction.code() != Code::Call_rel32_64 {
-            continue;
-        }
-        if let (Some(invoke), Some(destroy)) = (
-            pointer_argument(&deleted, index, Register::RDX),
-            pointer_argument(&deleted, index, Register::R8),
+    for (index, target) in x64::calls(&deleted) {
+        if let (Ok(invoke), Ok(destroy)) = (
+            x64::literal(&deleted, index, R::RDX),
+            x64::literal(&deleted, index, R::R8),
         ) && image.function(invoke)?.is_some()
             && image.function(destroy)?.is_some()
         {
-            bindings.push((instruction.near_branch_target(), invoke));
+            bindings.push((target, invoke));
         }
-        if zero_argument(&deleted, index, Register::R8D)
-            && zero_argument(&deleted, index, Register::R9D)
-        {
-            posts.push(instruction.near_branch_target());
+        if zero_argument(&deleted, index, R::R8D) && zero_argument(&deleted, index, R::R9D) {
+            posts.push(target);
         }
     }
     let (bind, publish) = unique(bindings, "GUI 任务构造函数")?;
@@ -372,40 +335,36 @@ fn native(
     let publish = body(image, publish)?;
     let subject = unique(
         publish
-            .windows(2)
-            .filter(|part| {
-                part.iter()
-                    .all(|instruction| instruction.code() == Code::Mov_r64_rm64)
-                    && part[0].op0_register() == Register::RAX
-                    && part[1].op0_register() == Register::RAX
-                    && part[1].memory_base() == Register::RAX
-                    && part[1].memory_displacement64() > 16
+            .array_windows()
+            .filter_map(|[first, second]| {
+                let m = second.memory()?;
+                ([first, second].into_iter().all(|op| {
+                    op.instruction().code() == Code::MOV_GPR64_RM64
+                        && op.instruction().register(0) == Some(R::RAX)
+                }) && m.base == R::RAX
+                    && m.displacement > 16)
+                    .then_some(m.displacement)
             })
-            .map(|part| part[1].memory_displacement64())
             .collect(),
         "会话清空事件",
     )?;
-    let subscriptions = image.instructions(&found[MESSAGES])?;
+    let subscriptions = x64::instructions(image, &found[MESSAGES])?;
     let callbacks = methods(image, &subscriptions, 2)?;
-    let publisher = unique(
-        subscriptions
-            .iter()
-            .position(|instruction| {
-                instruction.code() == Code::Mov_r64_rm64
-                    && !matches!(instruction.memory_base(), Register::RSP | Register::RBP)
-                    && instruction.memory_displacement64() == subject
-            })
-            .into_iter()
-            .collect(),
-        "会话清空事件订阅",
-    )?;
+    let publisher = subscriptions
+        .iter()
+        .position(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op.memory().is_some_and(|m| {
+                    !matches!(m.base, R::RSP | R::RBP) && m.displacement == subject
+                })
+        })
+        .ok_or("找不到会话清空事件订阅")?;
     let clear = subscriptions[publisher..]
         .iter()
-        .find_map(|instruction| {
-            instruction
-                .is_ip_rel_memory_operand()
-                .then(|| callbacks.get(&instruction.ip_rel_memory_address()).copied())
-                .flatten()
+        .find_map(|op| {
+            callbacks
+                .get(&op.instruction().ip_relative_memory_address()?)
+                .copied()
         })
         .ok_or("找不到会话清空回调")?;
     let clear = image.function(clear)?.ok_or("找不到会话清空函数")?;
@@ -419,29 +378,27 @@ fn native(
     let message = unique(message, "新消息通知回调")?;
     let update = message
         .iter()
-        .position(|instruction| {
-            instruction.code() == Code::Call_rel32_64
-                && instruction.near_branch_target() == found[UPDATE].start
-        })
+        .position(|op| op.call_target() == Some(found[UPDATE].start))
         .ok_or("找不到会话更新调用")?;
-    let alert_call = *message[update + 1..]
-        .iter()
-        .find(|instruction| instruction.code() == Code::Call_rel32_64)
+    let (alert_call, alert_target) = message
+        .into_iter()
+        .skip(update + 1)
+        .find_map(|op| {
+            let target = op.call_target()?;
+            Some((op, target))
+        })
         .ok_or("找不到原消息提醒调用")?;
-    let alert = image.instructions(
+    let alert = x64::instructions(
+        image,
         &image
-            .function(alert_call.near_branch_target())?
+            .function(alert_target)?
             .ok_or("找不到原消息提醒函数")?,
     )?;
-    let alert_calls: Vec<_> = alert
-        .iter()
-        .filter(|instruction| instruction.code() == Code::Call_rel32_64)
-        .map(Instruction::near_branch_target)
-        .collect();
+    let alert_calls = alert.iter().filter_map(Op::call_target).collect::<Vec<_>>();
     let settings = *alert_calls.first().ok_or("找不到通知设置")?;
     let muted = *alert_calls.get(1).ok_or("找不到全局通知开关")?;
 
-    let window = image.instructions(&found[WINDOW])?;
+    let window = x64::instructions(image, &found[WINDOW])?;
     let mut click = Vec::new();
     for address in methods(image, &window, 0)?.into_values() {
         if calls(&body(image, address)?).contains(&found[ROUTER].start) {
@@ -450,35 +407,38 @@ fn native(
     }
     let click = unique(click, "通知条目点击函数")?;
     let mut destroy_string = Vec::new();
-    for address in calls(&image.instructions(&clear)?) {
+    for address in calls(&x64::instructions(image, &clear)?) {
         let instructions = body(image, address)?;
-        if instructions.first().is_some_and(|instruction| {
-            instruction.mnemonic() == Mnemonic::Sub && instruction.op0_register() == Register::RSP
-        }) && instructions.iter().any(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_displacement64() == 24
+        if instructions.first().is_some_and(|op| {
+            op.instruction().mnemonic() == Mnemonic::SUB
+                && op.instruction().register(0) == Some(R::RSP)
+        }) && instructions.iter().any(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op
+                    .memory()
+                    .is_some_and(|m| m.base == R::RCX && m.displacement == 24)
         }) && instructions
             .iter()
-            .any(|instruction| instruction.code() == Code::Jmp_rel32_64)
+            .any(|op| op.instruction().code() == Code::JMP_RELBRD)
         {
             destroy_string.push(address);
         }
     }
     let destroy_string = unique(destroy_string, "字符串析构函数")?;
-    let mut compare = Vec::new();
-    for part in image.instructions(&found[ADD])?.windows(3) {
-        if part[0].code() == Code::Call_rel32_64
-            && part[1].code() == Code::Test_rm32_r32
-            && part[1].op0_register() == Register::EAX
-            && part[2].mnemonic() == Mnemonic::Sete
-        {
-            compare.push(part[0].near_branch_target());
-        }
-    }
-    let compare = unique(compare, "会话名称比较函数")?;
-    let summary_calls = calls(&image.instructions(&found[SUMMARY])?);
-    let preview_calls = calls(&image.instructions(&found[PREVIEW])?);
+    let compare = unique(
+        x64::instructions(image, &found[ADD])?
+            .array_windows()
+            .filter_map(|[op, test, set]| {
+                (test.instruction().code() == Code::TEST_RM32_GPR32
+                    && test.instruction().register(0) == Some(R::EAX)
+                    && set.instruction().mnemonic() == Mnemonic::SETZ)
+                    .then_some(op.call_target()?)
+            })
+            .collect(),
+        "会话名称比较函数",
+    )?;
+    let summary_calls = calls(&x64::instructions(image, &found[SUMMARY])?);
+    let preview_calls = calls(&x64::instructions(image, &found[PREVIEW])?);
     let mut summary = Vec::new();
     for &address in summary_calls.intersection(&preview_calls) {
         if references(&body(image, address)?)
@@ -492,14 +452,15 @@ fn native(
 
     let mut delegate = Vec::new();
     for function in functions(CAPTURE, symbols, refs).values() {
-        for (table, address) in methods(image, &image.instructions(function)?, 3)? {
+        for (table, address) in methods(image, &x64::instructions(image, function)?, 3)? {
             let instructions = body(image, address)?;
-            if instructions.iter().any(|instruction| {
-                instruction.code() == Code::Call_rm64 && instruction.memory_displacement64() == 24
-            }) && instructions.iter().any(|instruction| {
-                instruction.code() == Code::Mov_r64_rm64
-                    && instruction.memory_displacement64() == 16
-                    && instruction.op0_register() == Register::RCX
+            if instructions.iter().any(|op| {
+                op.instruction().code() == Code::CALL_NEAR_RM64
+                    && op.memory().is_some_and(|m| m.displacement == 24)
+            }) && instructions.iter().any(|op| {
+                op.instruction().code() == Code::MOV_GPR64_RM64
+                    && op.memory().is_some_and(|m| m.displacement == 16)
+                    && op.instruction().register(0) == Some(R::RCX)
             }) {
                 delegate.push(table);
             }
@@ -513,89 +474,84 @@ fn native(
     let module = unique(
         body(image, pointed(image, delegate + 16)?)?
             .iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Mov_r64_rm64
-                    && instruction.op0_register() == Register::RCX
-                    && instruction.is_ip_rel_memory_operand()
+            .filter_map(|op| {
+                let i = op.instruction();
+                (i.code() == Code::MOV_GPR64_RM64 && i.register(0) == Some(R::RCX))
+                    .then_some(i.ip_relative_memory_address()?)
             })
-            .map(Instruction::ip_rel_memory_address)
             .collect(),
         "WinRT 模块引用",
     )?;
-    let task = image.instructions(&found[TASK])?;
+    let task = x64::instructions(image, &found[TASK])?;
     let mut invoke = Vec::new();
-    for (index, instruction) in task.iter().enumerate() {
-        if instruction.code() == Code::Call_rel32_64
-            && instruction.near_branch_target() == bind
-            && let Some(address) = pointer_argument(&task, index, Register::RDX)
+    for (index, target) in x64::calls(&task) {
+        if target != bind {
+            continue;
+        }
+        let Ok(address) = x64::literal(&task, index, R::RDX) else {
+            continue;
+        };
+        let mut decoder = Decoder::new(Bits64, image.data(address, 16)?, address);
+        if let (Ok(load), Ok(add), Ok(jump)) =
+            (decoder.decode(), decoder.decode(), decoder.decode_record())
+            && load.mnemonic() == Mnemonic::MOV
+            && load.operands().eq([R::RAX.into(), R::RCX.into()])
+            && add.mnemonic() == Mnemonic::ADD
+            && add.register(0) == Some(R::RCX)
+            && add.immediate(1) == Some(0x28)
+            && jump.instruction().mnemonic() == Mnemonic::JMP
+            && jump
+                .memory()
+                .is_some_and(|m| m.base == R::RAX && m.displacement == 0x20)
         {
-            let instructions: Vec<_> =
-                Decoder::new(64, image.data(address, 16)?, DecoderOptions::NONE)
-                    .into_iter()
-                    .take(3)
-                    .collect();
-            if instructions.len() == 3
-                && instructions[0].mnemonic() == Mnemonic::Mov
-                && instructions[0].op0_register() == Register::RAX
-                && instructions[0].op1_register() == Register::RCX
-                && instructions[1].mnemonic() == Mnemonic::Add
-                && instructions[1].op0_register() == Register::RCX
-                && instructions[1].immediate8() == 0x28
-                && instructions[2].code() == Code::Jmp_rm64
-                && instructions[2].memory_base() == Register::RAX
-                && instructions[2].memory_displacement64() == 0x20
-            {
-                invoke.push(address);
-            }
+            invoke.push(address);
         }
     }
     let invoke = unique(invoke, "任务执行器")?;
     let mut locations = BTreeSet::new();
-    for (index, instruction) in subscriptions.iter().enumerate() {
-        if instruction.code() == Code::Call_rel32_64
-            && pointer_argument(&subscriptions, index, Register::RDX)
-                .is_some_and(|address| symbols[MESSAGES].contains(&address))
-            && let Some(source) = pointer_argument(&subscriptions, index, Register::R8)
+    for (index, target) in x64::calls(&subscriptions) {
+        if x64::literal(&subscriptions, index, R::RDX).is_ok_and(|a| symbols[MESSAGES].contains(&a))
+            && let Ok(source) = x64::literal(&subscriptions, index, R::R8)
         {
-            locations.insert((instruction.near_branch_target(), source));
+            locations.insert((target, source));
         }
     }
     let (location, source) = unique(locations.into_iter().collect(), "任务来源信息")?;
-    let timer = image.instructions(&found[TIMER])?;
+    let timer = x64::instructions(image, &found[TIMER])?;
     let state = unique(
         timer
             .iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Cmp_rm64_imm8
-                    && instruction.memory_base() == Register::RCX
-                    && instruction.immediate8() == 0
+            .filter_map(|op| {
+                let i = op.instruction();
+                let mem = op.memory()?;
+                (i.code() == Code::CMP_RM64_IMMB && mem.base == R::RCX && i.immediate(1) == Some(0))
+                    .then_some(mem.displacement)
             })
-            .map(|instruction| instruction.memory_displacement64() as i64)
             .collect(),
         "通知组件状态字段",
     )?;
     let mut sessions = BTreeSet::new();
     let mut exposed = BTreeSet::new();
-    for part in alert.windows(3) {
-        if part[0].code() == Code::Mov_r64_rm64
-            && part[0].op0_register() == Register::RCX
-            && part[0].memory_displacement64() == 0
-            && part[1].code() == Code::Call_rel32_64
-            && part[2].code() == Code::Test_rm8_r8
-            && part[2].op0_register() == Register::AL
+    for [load, call, test] in alert.array_windows() {
+        if load.instruction().code() == Code::MOV_GPR64_RM64
+            && load.instruction().register(0) == Some(R::RCX)
+            && load.memory().is_some_and(|m| m.displacement == 0)
+            && let Some(address) = call.call_target()
+            && test.instruction().code() == Code::TEST_RM8_GPR8
+            && test.instruction().register(0) == Some(R::AL)
         {
-            exposed.insert(part[1].near_branch_target());
+            exposed.insert(address);
         }
     }
-    for part in alert.windows(2) {
-        if part[0].code() == Code::Mov_r64_rm64
-            && part[1].code() == Code::Mov_r64_rm64
-            && part[0].memory_base() == part[1].memory_base()
-            && part[0].memory_base() != Register::RSP
-            && part[0].memory_base() != Register::RBP
-            && part[0].memory_displacement64() + 8 == part[1].memory_displacement64()
+    for [a, b] in alert.array_windows() {
+        if a.instruction().code() == Code::MOV_GPR64_RM64
+            && b.instruction().code() == Code::MOV_GPR64_RM64
+            && let (Some(left), Some(right)) = (a.memory(), b.memory())
+            && left.base == right.base
+            && !matches!(left.base, R::RSP | R::RBP)
+            && left.displacement + 8 == right.displacement
         {
-            sessions.insert(part[0].memory_displacement64() as i64);
+            sessions.insert(left.displacement);
         }
     }
     let sessions = unique(sessions.into_iter().collect(), "未读会话列表")?;
@@ -607,56 +563,62 @@ fn native(
             if !calls(&setter).contains(&found[HEAD].start) {
                 continue;
             }
-            for instruction in &setter {
-                if instruction.code() == Code::Cmp_rm64_imm8
-                    && instruction.memory_base() == Register::RAX
-                    && instruction.memory_displacement64() >= 24
-                    && instruction.immediate8() == 16
+            for op in &setter {
+                if op.instruction().code() == Code::CMP_RM64_IMMB
+                    && op.instruction().immediate(1) == Some(16)
+                    && let Some(m) = op.memory()
+                    && m.base == R::RAX
+                    && m.displacement >= 24
                 {
-                    titles.insert(instruction.memory_displacement64() as i64 - 24);
+                    titles.insert(m.displacement - 24);
                 }
             }
         }
     }
     let title = unique(titles.into_iter().collect(), "通知会话名称")?;
-    let paths = image.instructions(&found[PATHS])?;
-    let mut path = Vec::new();
-    for (index, instruction) in paths.iter().enumerate() {
-        if instruction.code() == Code::Call_rel32_64
-            && paths[..index]
-                .iter()
-                .rev()
-                .take_while(|instruction| instruction.code() != Code::Call_rel32_64)
-                .any(|instruction| {
-                    instruction.code() == Code::Mov_r32_imm32
-                        && instruction.op0_register() == Register::ECX
-                        && instruction.immediate32() == 6
-                })
-        {
-            path.push(instruction.near_branch_target());
-        }
-    }
-    let path = unique(path, "程序路径查询")?;
+    let paths = x64::instructions(image, &found[PATHS])?;
+    let path = unique(
+        x64::calls(&paths)
+            .filter_map(|(index, target)| {
+                paths[..index]
+                    .iter()
+                    .rev()
+                    .take_while(|op| op.call_target().is_none())
+                    .any(|op| {
+                        let i = op.instruction();
+                        i.code() == Code::MOV_GPR32_IMM32
+                            && i.register(0) == Some(R::ECX)
+                            && i.immediate(1) == Some(6)
+                    })
+                    .then_some(target)
+            })
+            .collect(),
+        "程序路径查询",
+    )?;
     let deallocate = unique(
         body(image, destroy_string)?
             .iter()
-            .filter(|instruction| instruction.code() == Code::Jmp_rel32_64)
-            .map(Instruction::near_branch_target)
+            .filter_map(|op| {
+                let i = op.instruction();
+                (i.mnemonic() == Mnemonic::JMP).then_some(i.near_branch_target()?)
+            })
             .collect(),
         "字符串内存释放函数",
     )?;
     let mut destroy_path = Vec::new();
     for address in calls(&paths) {
         let instructions = body(image, address)?;
-        if instructions.iter().any(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_displacement64() == 24
-        }) && instructions.iter().any(|instruction| {
-            instruction.code() == Code::Cmp_rm64_imm8 && instruction.immediate8() == 8
-        }) && instructions.iter().any(|instruction| {
-            instruction.code() == Code::Jmp_rel32_64
-                && instruction.near_branch_target() == deallocate
+        if instructions.iter().any(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op
+                    .memory()
+                    .is_some_and(|m| m.base == R::RCX && m.displacement == 24)
+        }) && instructions.iter().any(|op| {
+            op.instruction().code() == Code::CMP_RM64_IMMB
+                && op.instruction().immediate(1) == Some(8)
+        }) && instructions.iter().any(|op| {
+            op.instruction().code() == Code::JMP_RELBRD
+                && op.instruction().near_branch_target() == Some(deallocate)
         }) {
             destroy_path.push(address);
         }
@@ -665,20 +627,19 @@ fn native(
     let imports = image.imports()?;
     let mut open = Vec::new();
     for function in functions("RegOpenKeyExW", &imports, refs).values().cloned() {
-        let instructions = image.instructions(&function)?;
-        let imported: BTreeSet<_> = instructions
+        let instructions = x64::instructions(image, &function)?;
+        let imported = instructions
             .iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Call_rm64 && instruction.is_ip_rel_memory_operand()
+            .filter_map(|op| {
+                let i = op.instruction();
+                (i.code() == Code::CALL_NEAR_RM64).then_some(i.ip_relative_memory_address()?)
             })
-            .map(Instruction::ip_rel_memory_address)
-            .collect();
+            .collect::<BTreeSet<_>>();
         if imported.contains(&imports["RegCloseKey"][0])
             && !imported.contains(&imports["RegCreateKeyExW"][0])
-            && instructions.iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::And
-                    && instruction.op1_kind() == OpKind::Immediate32
-                    && instruction.immediate32() == 0x300
+            && instructions.iter().any(|op| {
+                op.instruction().mnemonic() == Mnemonic::AND
+                    && op.instruction().immediate(1) == Some(0x300)
             })
         {
             open.push(function.start);
@@ -690,10 +651,10 @@ fn native(
         .values()
         .cloned()
     {
-        if image.instructions(&function)?.iter().any(|instruction| {
-            instruction.code() == Code::Call_rm64
-                && instruction.is_ip_rel_memory_operand()
-                && instruction.ip_rel_memory_address() == imports["ExpandEnvironmentStringsW"][0]
+        if x64::instructions(image, &function)?.iter().any(|op| {
+            op.instruction().code() == Code::CALL_NEAR_RM64
+                && op.instruction().ip_relative_memory_address()
+                    == Some(imports["ExpandEnvironmentStringsW"][0])
         }) {
             read.push(function.start);
         }
@@ -704,12 +665,12 @@ fn native(
         .values()
         .cloned()
     {
-        let instructions = image.instructions(&function)?;
+        let instructions = x64::instructions(image, &function)?;
         if calls(&instructions).len() == 1
-            && instructions.iter().any(|instruction| {
-                instruction.code() == Code::Mov_r32_imm32
-                    && instruction.op0_register() == Register::R9D
-                    && instruction.immediate32() == 1
+            && instructions.iter().any(|op| {
+                op.instruction().code() == Code::MOV_GPR32_IMM32
+                    && op.instruction().register(0) == Some(R::R9D)
+                    && op.instruction().immediate(1) == Some(1)
             })
         {
             write.push(function.start);
@@ -737,7 +698,7 @@ fn native(
             location,
             source,
             summary,
-            alert: alert_call.near_branch_target(),
+            alert: alert_target,
             settings,
             muted,
             exposed,
@@ -760,52 +721,68 @@ fn native(
     ))
 }
 
-fn begin(code: &mut CodeAssembler, saved: &[AsmRegister64], stack: i32) -> Result<Vec<u8>> {
-    let mut operations = Vec::new();
-    for &saved in saved {
-        code.push(saved)?;
-        let offset = u8::try_from(code.assemble(0)?.len())?;
-        let register = Register::from(saved) as u8 - Register::RAX as u8;
-        operations.push(vec![offset, register << 4]);
-    }
-    code.sub(rsp, stack)?;
-    let offset = u8::try_from(code.assemble(0)?.len())?;
-    if stack <= 128 {
-        operations.push(vec![offset, (((stack / 8 - 1) as u8) << 4) | 2]);
-    } else {
-        let size = u16::try_from(stack / 8)?.to_le_bytes();
-        operations.push(vec![offset, 1, size[0], size[1]]);
-    }
-    let count = operations.iter().map(Vec::len).sum::<usize>() / 2;
-    let mut unwind = vec![1, offset, u8::try_from(count)?, 0];
-    unwind.extend(operations.into_iter().rev().flatten());
-    unwind.resize(unwind.len().next_multiple_of(4), 0);
-    Ok(unwind)
+struct Frame {
+    saved: Vec<(R, Label)>,
+    stack: i32,
+    prologue: Label,
 }
 
-fn end(code: &mut CodeAssembler, saved: &[AsmRegister64], stack: i32) -> Result<()> {
-    code.add(rsp, stack)?;
-    for &saved in saved.iter().rev() {
-        code.pop(saved)?;
+impl Frame {
+    fn begin(code: &mut Block, registers: &[R], stack: i32) -> Self {
+        let mut saved = Vec::new();
+        for &reg in registers {
+            x86!(code; push {reg};);
+            saved.push((reg, code.here()));
+        }
+        x86!(code; sub rsp, {stack};);
+        Self {
+            saved,
+            stack,
+            prologue: code.here(),
+        }
     }
-    code.ret()?;
-    Ok(())
+
+    fn end(&self, code: &mut Block) {
+        x86!(code; add rsp, {self.stack};);
+        for &(reg, _) in self.saved.iter().rev() {
+            x86!(code; pop {reg};);
+        }
+        x86!(code; ret;);
+    }
+
+    fn unwind(&self, layout: &BlockLayout) -> Result<Vec<u8>> {
+        let offset = |label| -> Result<u8> {
+            Ok(u8::try_from(
+                layout.label_offset(label).ok_or("找不到通知函数序言")?,
+            )?)
+        };
+        let prologue = offset(self.prologue)?;
+        let slots = self.saved.len() + if self.stack <= 128 { 1 } else { 2 };
+        let mut unwind = vec![1, prologue, u8::try_from(slots)?, 0, prologue];
+        if self.stack <= 128 {
+            unwind.push((((self.stack / 8 - 1) as u8) << 4) | 2);
+        } else {
+            unwind.push(1);
+            unwind.extend(u16::try_from(self.stack / 8)?.to_le_bytes());
+        }
+        for &(reg, label) in self.saved.iter().rev() {
+            unwind.extend([offset(label)?, (reg.index() as u8) << 4]);
+        }
+        unwind.resize(unwind.len().next_multiple_of(4), 0);
+        Ok(unwind)
+    }
 }
 
 fn finish(
     image: &Image<'_>,
     function: &Range<u64>,
-    mut code: CodeAssembler,
+    mut code: Block,
     constants: Constants,
-    unwind: &[u8],
+    frame: Frame,
 ) -> Result<Vec<Edit>> {
-    finish_bytes(
-        image,
-        function,
-        code.assemble(function.start)?,
-        constants,
-        unwind,
-    )
+    frame.end(&mut code);
+    let (bytes, layout) = code.encode(function.start)?;
+    finish_bytes(image, function, bytes, constants, &frame.unwind(&layout)?)
 }
 
 fn finish_bytes(
@@ -836,8 +813,8 @@ fn finish_bytes(
     Ok(edits)
 }
 
-fn patch(image: &Image<'_>, range: Range<u64>, code: &mut CodeAssembler) -> Result<Edit> {
-    let mut bytes = code.assemble(range.start)?;
+fn patch(image: &Image<'_>, range: Range<u64>, code: Block) -> Result<Edit> {
+    let (mut bytes, _) = code.encode(range.start)?;
     let size = usize::try_from(range.end - range.start)?;
     if bytes.len() > size {
         return Err(format!("RVA {:#x} 的指令空间不足", range.start - image.base()).into());
@@ -850,68 +827,67 @@ fn patch(image: &Image<'_>, range: Range<u64>, code: &mut CodeAssembler) -> Resu
     })
 }
 
-fn redirect(image: &Image<'_>, instruction: &Instruction, target: u64) -> Result<Edit> {
-    let mut code = CodeAssembler::new(64)?;
-    code.call(target)?;
-    patch(image, instruction.ip()..instruction.next_ip(), &mut code)
+fn redirect(image: &Image<'_>, op: &Record, target: u64) -> Result<Edit> {
+    let mut code = Block::new(Bits64);
+    code.call(target);
+    patch(image, op.ip()..op.end(), code)
 }
 
-fn com(code: &mut CodeAssembler, method: i32) -> Result<()> {
-    code.mov(rax, qword_ptr(rcx))?;
-    code.call(qword_ptr(rax + method * 8))?;
-    Ok(())
+fn com(code: &mut Block, method: i32) {
+    x86!(code; mov rax, [rcx]; call qword [rax + {method * 8}];);
 }
 
-fn release(code: &mut CodeAssembler, offset: i32) -> Result<()> {
-    let mut done = code.create_label();
-    code.mov(rcx, qword_ptr(rsp + offset))?;
-    code.test(rcx, rcx)?;
-    code.jz(done)?;
-    com(code, 2)?;
-    code.set_label(&mut done)?;
-    Ok(())
+fn release(code: &mut Block, offset: i32) {
+    let done = code.label();
+    x86!(code; mov rcx, [rsp + {offset}]; test rcx, rcx; jz @{done};);
+    com(code, 2);
+    code.place(done);
 }
 
-fn hresult(code: &mut CodeAssembler, failure: CodeLabel) -> Result<()> {
-    code.test(eax, eax)?;
-    code.js(failure)?;
-    Ok(())
+fn hresult(code: &mut Block, failure: Label) {
+    x86!(code; test eax, eax; js @{failure};);
 }
 
 impl Native {
-    fn buffer(&self, code: &mut CodeAssembler, constants: &mut Constants, slot: i32) -> Result<()> {
+    fn buffer(&self, code: &mut Block, constants: &mut Constants, slot: i32) {
         let name = constants.push(STRING_BUFFER.bytes().chain([0]).collect());
-        code.lea(rcx, relative(name))?;
-        code.call(self.loader)?;
-        code.mov(rcx, qword_ptr(rsp + slot))?;
-        code.xor(edx, edx)?;
-        code.call(rax)?;
-        Ok(())
+        x86!(code;
+            lea rcx, [rip + @{name}];
+            call @{self.loader};
+            mov rcx, [rsp + {slot}];
+            xor edx, edx;
+            call rax;
+        );
     }
+
     fn system(
         &self,
-        code: &mut CodeAssembler,
+        code: &mut Block,
         constants: &mut Constants,
         library: &str,
         name: &str,
     ) -> Result<()> {
         let library = constants.push(wide(library));
-        code.lea(rcx, relative(library))?;
-        code.call(relative(self.import("GetModuleHandleW")?))?;
-        self.proc(code, constants, rax, name)
+        x86!(code;
+            lea rcx, [rip + @{library}];
+            call qword [rip + @{self.import("GetModuleHandleW")?}];
+        );
+        self.proc(code, constants, R::RAX, name)
     }
 
-    fn group(&self, code: &mut CodeAssembler, output: i32, view: i32) -> Result<()> {
-        code.movzx(eax, byte_ptr(Register::RIP) + self.account)?;
-        code.mov(dword_ptr(rsp + view + 16), eax)?;
-        code.lea(rax, ptr(rsp + view + 16))?;
-        code.mov(qword_ptr(rsp + view), rax)?;
-        code.mov(qword_ptr(rsp + view + 8), 1)?;
-        code.lea(rcx, ptr(rsp + output))?;
-        code.lea(rdx, ptr(rsp + view))?;
-        code.call(self.string)?;
-        Ok(())
+    fn group(&self, code: &mut Block, output: i32, view: i32) {
+        x86!(code;
+            movzx eax, byte [rip + @{self.account}];
+            mov [rsp + {view + 16}], eax;
+            lea rax, [rsp + {view + 16}];
+            mov [rsp + {view}], rax;
+            mov qword [rsp + {view + 8}], 1;
+            lea rcx, [rsp + {output}];
+            lea rdx, [rsp + {view}];
+            call @{self.string};
+        );
     }
+
     fn import(&self, name: &str) -> Result<u64> {
         self.imports
             .get(name)
@@ -922,89 +898,84 @@ impl Native {
 
     fn proc(
         &self,
-        code: &mut CodeAssembler,
+        code: &mut Block,
         constants: &mut Constants,
-        module: AsmRegister64,
+        module: R,
         name: &str,
     ) -> Result<()> {
         let name = constants.push(name.bytes().chain([0]).collect());
-        code.mov(rcx, module)?;
-        code.lea(rdx, relative(name))?;
-        code.call(relative(self.import("GetProcAddress")?))?;
+        x86!(code;
+            mov rcx, {module};
+            lea rdx, [rip + @{name}];
+            call qword [rip + @{self.import("GetProcAddress")?}];
+        );
         Ok(())
     }
 
     fn literal(
         &self,
-        code: &mut CodeAssembler,
+        code: &mut Block,
         constants: &mut Constants,
         value: &str,
         output: i32,
         view: i32,
-    ) -> Result<u64> {
+    ) -> u64 {
         let value_address = constants.push(wide(value));
-        code.lea(rax, relative(value_address))?;
-        code.mov(qword_ptr(rsp + view), rax)?;
-        code.mov(
-            qword_ptr(rsp + view + 8),
-            value.encode_utf16().count() as i32,
-        )?;
-        code.lea(rcx, ptr(rsp + output))?;
-        code.lea(rdx, ptr(rsp + view))?;
-        code.call(self.string)?;
-        Ok(value_address)
+        x86!(code;
+            lea rax, [rip + @{value_address}];
+            mov [rsp + {view}], rax;
+            mov qword [rsp + {view + 8}], {value.encode_utf16().count() as i32};
+            lea rcx, [rsp + {output}];
+            lea rdx, [rsp + {view}];
+            call @{self.string};
+        );
+        value_address
     }
 
-    fn text(
-        &self,
-        code: &mut CodeAssembler,
-        source: AsmRegister64,
-        output: i32,
-        view: i32,
-    ) -> Result<()> {
-        code.mov(r8, qword_ptr(source + 16))?;
-        code.mov(rax, source)?;
-        code.cmp(qword_ptr(source + 24), 16)?;
-        code.cmovae(rax, qword_ptr(source))?;
-        code.mov(qword_ptr(rsp + view), rax)?;
-        code.mov(qword_ptr(rsp + view + 8), r8)?;
-        code.lea(rcx, ptr(rsp + output))?;
-        code.lea(rdx, ptr(rsp + view))?;
-        code.call(self.utf8)?;
-        Ok(())
+    fn text(&self, code: &mut Block, source: R, output: i32, view: i32) {
+        x86!(code;
+            mov r8, [{source} + 16];
+            mov rax, {source};
+            cmp qword [{source} + 24], 16;
+            cmovnb rax, [{source}];
+            mov [rsp + {view}], rax;
+            mov [rsp + {view + 8}], r8;
+            lea rcx, [rsp + {output}];
+            lea rdx, [rsp + {view}];
+            call @{self.utf8};
+        );
     }
 
     fn activate(
         &self,
-        code: &mut CodeAssembler,
+        code: &mut Block,
         constants: &mut Constants,
         class: &str,
         iid: &[u8; 16],
         slots: [i32; 3],
-    ) -> Result<(u64, u64)> {
+    ) -> (u64, u64) {
         let [output, string, view] = slots;
-        let class = self.literal(code, constants, class, string, view)?;
+        let class = self.literal(code, constants, class, string, view);
         let iid = constants.push(iid.to_vec());
-        code.mov(rcx, qword_ptr(rsp + string + 8))?;
-        code.lea(rdx, relative(iid))?;
-        code.lea(r8, ptr(rsp + output))?;
-        code.call(self.factory)?;
-        code.mov(edi, eax)?;
-        code.mov(rcx, qword_ptr(rsp + string + 8))?;
-        code.call(self.delete_string)?;
-        code.mov(eax, edi)?;
-        Ok((class, iid))
+        x86!(code;
+            mov rcx, [rsp + {string + 8}];
+            lea rdx, [rip + @{iid}];
+            lea r8, [rsp + {output}];
+            call @{self.factory};
+            mov edi, eax;
+            mov rcx, [rsp + {string + 8}];
+            call @{self.delete_string};
+            mov eax, edi;
+        );
+        (class, iid)
     }
 
-    fn trace(
-        &self,
-        code: &mut CodeAssembler,
-        constants: &mut Constants,
-        message: &str,
-    ) -> Result<()> {
+    fn trace(&self, code: &mut Block, constants: &mut Constants, message: &str) -> Result<()> {
         let message = constants.push(message.bytes().chain([0]).collect());
-        code.lea(rcx, relative(message))?;
-        code.call(relative(self.import("OutputDebugStringA")?))?;
+        x86!(code;
+            lea rcx, [rip + @{message}];
+            call qword [rip + @{self.import("OutputDebugStringA")?}];
+        );
         Ok(())
     }
 }
@@ -1063,71 +1034,70 @@ fn runtime(
     native: &Native,
     (header, once, text): (u64, u64, &[u8]),
 ) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0x30)?;
-    let mut ready = code.create_label();
-    let mut error = code.create_label();
-    let mut failed = code.create_label();
-    let mut retry = code.create_label();
-    let mut done = code.create_label();
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI], 0x30);
+    let ready = code.label();
+    let error = code.label();
+    let failed = code.label();
+    let retry = code.label();
+    let done = code.label();
     let library = constants.push(wide(BOOTSTRAP));
-    code.lea(rbx, relative(once))?;
-    code.mov(rcx, rbx)?;
-    code.xor(edx, edx)?;
-    code.lea(r8, ptr(rsp + 0x20))?;
-    code.xor(r9d, r9d)?;
-    code.call(relative(native.import("InitOnceBeginInitialize")?))?;
-    code.mov(edi, 0x8000_4005u32)?;
-    code.test(eax, eax)?;
-    code.jz(done)?;
-    code.cmp(dword_ptr(rsp + 0x20), 0)?;
-    code.je(ready)?;
-    code.lea(rcx, relative(library))?;
-    code.xor(edx, edx)?;
-    code.mov(r8d, 0xa00)?; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-    code.call(relative(native.import("LoadLibraryExW")?))?;
-    code.mov(rsi, rax)?;
-    code.test(rax, rax)?;
-    code.jz(error)?;
-    native.proc(&mut code, &mut constants, rsi, "MddBootstrapInitialize2")?;
-    code.test(rax, rax)?;
-    code.jz(error)?;
-    code.mov(ecx, 0x0002_0000)?;
-    code.xor(edx, edx)?;
-    code.xor(r8d, r8d)?;
-    code.xor(r9d, r9d)?;
-    code.call(rax)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, failed)?;
+    x86!(code;
+        lea rbx, [rip + @{once}];
+        mov rcx, rbx;
+        xor edx, edx;
+        lea r8, [rsp + 0x20];
+        xor r9d, r9d;
+        call qword [rip + @{native.import("InitOnceBeginInitialize")?}];
+        mov edi, 0x8000_4005;
+        test eax, eax;
+        jz @{done};
+        cmp dword [rsp + 0x20], 0;
+        jz @{ready};
+        lea rcx, [rip + @{library}];
+        xor edx, edx;
+        mov r8d, 0xa00; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        call qword [rip + @{native.import("LoadLibraryExW")?}];
+        mov rsi, rax;
+        test rax, rax;
+        jz @{error};
+    );
+    native.proc(&mut code, &mut constants, R::RSI, "MddBootstrapInitialize2")?;
+    x86!(code;
+        test rax, rax;
+        jz @{error};
+        mov ecx, 0x0002_0000;
+        xor edx, edx;
+        xor r8d, r8d;
+        xor r9d, r9d;
+        call rax;
+        mov edi, eax;
+    );
+    hresult(&mut code, failed);
     // The SDK and queued actions live until process exit, across notification service instances.
-    code.mov(rcx, rbx)?;
-    code.xor(edx, edx)?;
-    code.mov(r8, rsi)?;
-    code.call(relative(native.import("InitOnceComplete")?))?;
-    code.set_label(&mut ready)?;
-    code.xor(edi, edi)?;
-    code.jmp(done)?;
-    code.set_label(&mut error)?;
-    code.call(relative(native.import("GetLastError")?))?;
-    code.mov(edi, eax)?;
-    code.or(edi, 0x8007_0000u32 as i32)?;
-    code.set_label(&mut failed)?;
-    code.test(rsi, rsi)?;
-    code.jz(retry)?;
-    code.mov(rcx, rsi)?;
-    code.call(relative(native.import("FreeLibrary")?))?;
-    code.set_label(&mut retry)?;
-    code.mov(rcx, rbx)?;
-    code.mov(edx, 4)?; // INIT_ONCE_INIT_FAILED
-    code.xor(r8d, r8d)?;
-    code.call(relative(native.import("InitOnceComplete")?))?;
-    code.set_label(&mut done)?;
-    code.mov(eax, edi)?;
-    end(&mut code, &saved, 0x30)?;
+    x86!(code;
+        mov rcx, rbx;
+        xor edx, edx;
+        mov r8, rsi;
+        call qword [rip + @{native.import("InitOnceComplete")?}];
+        @{ready}: xor edi, edi;
+        jmp @{done};
+        @{error}: call qword [rip + @{native.import("GetLastError")?}];
+        mov edi, eax;
+        or edi, 0x8007_0000;
+        @{failed}: test rsi, rsi;
+        jz @{retry};
+        mov rcx, rsi;
+        call qword [rip + @{native.import("FreeLibrary")?}];
+        @{retry}: mov rcx, rbx;
+        mov edx, 4; // INIT_ONCE_INIT_FAILED
+        xor r8d, r8d;
+        call qword [rip + @{native.import("InitOnceComplete")?}];
+        @{done}: mov eax, edi;
+    );
     let name = constants.push(text.to_vec());
-    let mut edits = finish(image, function, code, constants, &unwind)?;
+    let mut edits = finish(image, function, code, constants, frame)?;
     let offset = image.offset(header + 16)?;
     edits.push(Edit {
         range: offset..offset + 8,
@@ -1142,65 +1112,63 @@ fn runtime(
 }
 
 fn window(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rdi];
-    let unwind = begin(&mut code, &saved, 0x58)?;
-    let mut done = code.create_label();
-    let mut path = code.create_label();
-    let mut next = code.create_label();
-    let mut identified = code.create_label();
-    code.mov(rbx, rcx)?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RDI], 0x58);
+    let done = code.label();
+    let path = code.label();
+    let next = code.label();
+    let identified = code.label();
+    x86!(code; mov rbx, rcx; mov qword [rsp + 0x20], 0;);
     for (name, iid, offset) in [
         (BUILDER, &FACTORY_IID, 24),
         ("Windows.Foundation.Uri", &URI_IID, 32),
     ] {
-        native.activate(&mut code, &mut constants, name, iid, [0x20, 0x28, 0x40])?;
-        hresult(&mut code, done)?;
-        code.mov(rax, qword_ptr(rsp + 0x20))?;
-        code.mov(qword_ptr(rbx + offset), rax)?;
-        code.mov(qword_ptr(rsp + 0x20), 0)?;
+        native.activate(&mut code, &mut constants, name, iid, [0x20, 0x28, 0x40]);
+        hresult(&mut code, done);
+        x86!(code;
+            mov rax, [rsp + 0x20];
+            mov [rbx + {offset}], rax;
+            mov qword [rsp + 0x20], 0;
+        );
     }
-    code.mov(ecx, 1)?;
-    code.lea(rdx, ptr(rbx + 40))?;
-    code.call(native.registry.path)?;
-    code.mov(edi, 0x8000_4005u32)?;
-    code.test(al, al)?;
-    code.jz(done)?;
-    code.lea(rax, ptr(rbx + 40))?;
-    code.cmp(qword_ptr(rbx + 64), 8)?;
-    code.cmovae(rax, qword_ptr(rbx + 40))?;
-    code.mov(r8, rax)?;
-    code.mov(r9d, dword_ptr(rbx + 64))?;
-    code.inc(r9d)?;
-    code.mov(rcx, -1i64)?;
-    code.xor(edx, edx)?;
-    code.call(relative(native.import("K32GetModuleFileNameExW")?))?;
-    code.test(eax, eax)?;
-    code.jz(done)?;
-    code.cmp(rax, qword_ptr(rbx + 64))?;
-    code.ja(done)?;
-    code.mov(qword_ptr(rbx + 56), rax)?;
-    code.lea(rax, ptr(rbx + 40))?;
-    code.cmp(qword_ptr(rbx + 64), 8)?;
-    code.cmovae(rax, qword_ptr(rbx + 40))?;
-    code.set_label(&mut path)?;
-    code.cmp(word_ptr(rax), 0)?;
-    code.je(identified)?;
-    code.cmp(word_ptr(rax), i32::from(b'\\'))?;
-    code.jne(next)?;
-    code.mov(word_ptr(rax), i32::from(b'.'))?;
-    code.set_label(&mut next)?;
-    code.add(rax, 2)?;
-    code.jmp(path)?;
-    code.set_label(&mut identified)?;
-    code.xor(edi, edi)?;
-    code.set_label(&mut done)?;
-    release(&mut code, 0x20)?;
-    code.mov(eax, edi)?;
-    end(&mut code, &saved, 0x58)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code;
+        mov ecx, 1;
+        lea rdx, [rbx + 40];
+        call @{native.registry.path};
+        mov edi, 0x8000_4005;
+        test al, al;
+        jz @{done};
+        lea rax, [rbx + 40];
+        cmp qword [rbx + 64], 8;
+        cmovnb rax, [rbx + 40];
+        mov r8, rax;
+        mov r9d, [rbx + 64];
+        inc r9d;
+        mov rcx, -1;
+        xor edx, edx;
+        call qword [rip + @{native.import("K32GetModuleFileNameExW")?}];
+        test eax, eax;
+        jz @{done};
+        cmp rax, [rbx + 64];
+        jnbe @{done};
+        mov [rbx + 56], rax;
+        lea rax, [rbx + 40];
+        cmp qword [rbx + 64], 8;
+        cmovnb rax, [rbx + 40];
+        @{path}: cmp word [rax], 0;
+        jz @{identified};
+        cmp word [rax], {b'\\'};
+        jnz @{next};
+        mov word [rax], {b'.'};
+        @{next}: add rax, 2;
+        jmp @{path};
+        @{identified}: xor edi, edi;
+        @{done}:;
+    );
+    release(&mut code, 0x20);
+    x86!(code; mov eax, edi;);
+    finish(image, function, code, constants, frame)
 }
 
 fn create(
@@ -1209,112 +1177,118 @@ fn create(
     native: &Native,
     click: u64,
 ) -> Result<(Vec<Edit>, [u64; 2])> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(found[CREATE].end);
-    let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0x80)?;
-    let mut cleanup = code.create_label();
-    let mut done = code.create_label();
-    let mut module = code.create_label();
-    code.mov(rbx, rcx)?;
-    code.call(found[LOAD].start)?;
-    code.cmp(qword_ptr(rbx + native.state), 0)?;
-    code.jne(done)?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
-    code.mov(qword_ptr(rsp + 0x28), 0)?;
-    code.mov(ecx, 120)?;
-    code.call(native.allocate)?;
-    code.mov(rsi, rax)?;
-    code.mov(rdi, rsi)?;
-    code.xor(eax, eax)?;
-    code.mov(ecx, 15)?;
-    code.rep().stosq()?;
-    code.mov(qword_ptr(rsi + 64), 7)?;
-    code.mov(qword_ptr(rbx + native.state), rsi)?;
-    code.call(found[TIMER].start)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI], 0x80);
+    let cleanup = code.label();
+    let done = code.label();
+    let module = code.label();
+    x86!(code;
+        mov rbx, rcx;
+        call @{found[LOAD].start};
+        cmp qword [rbx + {native.state}], 0;
+        jnz @{done};
+        mov qword [rsp + 0x20], 0;
+        mov qword [rsp + 0x28], 0;
+        mov ecx, 120;
+        call @{native.allocate};
+        mov rsi, rax;
+        mov rdi, rsi;
+        xor eax, eax;
+        mov ecx, 15;
+        stosq => Modifiers { repeat: Repeat::Rep, ..Modifiers::new() };
+        mov qword [rsi + 64], 7;
+        mov [rbx + {native.state}], rsi;
+        call @{found[TIMER].start};
+        mov edi, eax;
+    );
+    hresult(&mut code, cleanup);
     let (class, iid) = native.activate(
         &mut code,
         &mut constants,
         MANAGER,
         &MANAGER_IID,
         [0x20, 0x30, 0x50],
-    )?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x20))?;
-    code.mov(rdx, rsi)?;
-    com(&mut code, 6)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, rsi)?;
-    code.call(found[WINDOW].start)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(ecx, 32)?;
-    code.call(native.allocate)?;
-    code.mov(qword_ptr(rsp + 0x28), rax)?;
-    code.lea(rdx, relative(native.delegate))?;
-    code.mov(qword_ptr(rax), rdx)?;
-    code.mov(dword_ptr(rax + 8), 0)?;
-    code.mov(dword_ptr(rax + 12), 1)?;
-    code.mov(qword_ptr(rax + 16), 0)?;
-    code.lea(rdx, relative(click))?;
-    code.mov(qword_ptr(rax + 24), rdx)?;
-    code.mov(rcx, relative(native.module))?;
-    code.test(rcx, rcx)?;
-    code.jz(module)?;
-    com(&mut code, 1)?;
-    code.set_label(&mut module)?;
-    code.mov(rcx, qword_ptr(rsi))?;
-    code.mov(rdx, qword_ptr(rsp + 0x28))?;
-    code.lea(r8, ptr(rsi + 8))?;
-    com(&mut code, 9)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rsi))?;
-    com(&mut code, 6)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, rsi)?;
-    code.call(found[DISPLAY].start)?;
-    code.mov(edi, eax)?;
-    code.test(edi, edi)?;
-    code.jle(cleanup)?;
+    );
+    hresult(&mut code, cleanup);
+    x86!(code; mov rcx, [rsp + 0x20]; mov rdx, rsi;);
+    com(&mut code, 6);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rcx, rsi;
+        call @{found[WINDOW].start};
+        mov edi, eax;
+    );
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov ecx, 32;
+        call @{native.allocate};
+        mov [rsp + 0x28], rax;
+        lea rdx, [rip + @{native.delegate}];
+        mov [rax], rdx;
+        mov dword [rax + 8], 0;
+        mov dword [rax + 12], 1;
+        mov qword [rax + 16], 0;
+        lea rdx, [rip + @{click}];
+        mov [rax + 24], rdx;
+        mov rcx, [rip + @{native.module}];
+        test rcx, rcx;
+        jz @{module};
+    );
+    com(&mut code, 1);
+    x86!(code;
+        @{module}: mov rcx, [rsi];
+        mov rdx, [rsp + 0x28];
+        lea r8, [rsi + 8];
+    );
+    com(&mut code, 9);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code; mov rcx, [rsi];);
+    com(&mut code, 6);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rcx, rsi;
+        call @{found[DISPLAY].start};
+        mov edi, eax;
+        test edi, edi;
+        jle @{cleanup};
+    );
     native.trace(
         &mut code,
         &mut constants,
         "Notification title registration failed.\n",
     )?;
-    code.set_label(&mut cleanup)?;
-    release(&mut code, 0x28)?;
-    release(&mut code, 0x20)?;
-    code.test(edi, edi)?;
-    code.jns(done)?;
-    code.mov(rcx, rbx)?;
-    code.call(found[CLOSE].start)?;
+    code.place(cleanup);
+    release(&mut code, 0x28);
+    release(&mut code, 0x20);
+    x86!(code;
+        test edi, edi;
+        jns @{done};
+        mov rcx, rbx;
+        call @{found[CLOSE].start};
+    );
     native.trace(
         &mut code,
         &mut constants,
         "AppNotificationManager initialization failed.\n",
     )?;
-    code.set_label(&mut done)?;
-    end(&mut code, &saved, 0x80)?;
+    code.place(done);
     Ok((
-        finish(image, &found[CREATE], code, constants, &unwind)?,
+        finish(image, &found[CREATE], code, constants, frame)?,
         [class, iid],
     ))
 }
 
 fn registration(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0xe8)?;
-    let mut cleanup = code.create_label();
-    let mut named = code.create_label();
-    code.mov(rsi, rcx)?;
-    code.xor(edi, edi)?;
+    let frame = Frame::begin(&mut code, &[R::RSI, R::RDI], 0xe8);
+    let cleanup = code.label();
+    let named = code.label();
+    x86!(code; mov rsi, rcx; xor edi, edi;);
     let names = [
         r"Software\Classes\AppUserModelId",
         "NotificationGUID",
@@ -1322,173 +1296,187 @@ fn registration(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Re
         "微信",
     ]
     .map(|name| constants.push(wide(name)));
-    code.lea(rcx, ptr(rsi + 72))?;
-    code.call(relative(native.import("CoCreateGuid")?))?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.lea(rcx, ptr(rsi + 72))?;
-    code.lea(rdx, ptr(rsp + 0x60))?;
-    code.mov(r8d, 39)?;
-    code.call(relative(native.import("StringFromGUID2")?))?;
-    code.lea(rax, ptr(rsp + 0x60))?;
-    code.mov(qword_ptr(rsp + 0xb0), rax)?;
-    code.mov(qword_ptr(rsp + 0xb8), 38)?;
-    code.lea(rcx, ptr(rsp + 0xc0))?;
-    code.lea(rdx, ptr(rsp + 0xb0))?;
-    code.call(native.string)?;
-    code.mov(rax, qword_ptr(rsp + 0xc8))?;
-    code.mov(qword_ptr(rsi + 96), rax)?;
+    x86!(code;
+        lea rcx, [rsi + 72];
+        call qword [rip + @{native.import("CoCreateGuid")?}];
+        mov edi, eax;
+    );
+    hresult(&mut code, cleanup);
+    x86!(code;
+        lea rcx, [rsi + 72];
+        lea rdx, [rsp + 0x60];
+        mov r8d, 39;
+        call qword [rip + @{native.import("StringFromGUID2")?}];
+        lea rax, [rsp + 0x60];
+        mov [rsp + 0xb0], rax;
+        mov qword [rsp + 0xb8], 38;
+        lea rcx, [rsp + 0xc0];
+        lea rdx, [rsp + 0xb0];
+        call @{native.string};
+        mov rax, [rsp + 0xc8];
+        mov [rsi + 96], rax;
+    );
     let automation = constants.push(wide("oleaut32.dll"));
-    code.lea(rcx, relative(automation))?;
-    code.call(relative(native.import("LoadLibraryW")?))?;
-    code.mov(qword_ptr(rsi + 104), rax)?;
-    code.mov(edi, 0x8000_4005u32)?;
-    code.test(rax, rax)?;
-    code.jz(cleanup)?;
-    native.proc(&mut code, &mut constants, rax, "RevokeActiveObject")?;
-    code.mov(qword_ptr(rsi + 112), rax)?;
-    native.group(&mut code, 0x48, 0xb0)?;
-    code.mov(rax, qword_ptr(rsp + 0x50))?;
-    code.mov(qword_ptr(rsi + 16), rax)?;
-    code.xor(edi, edi)?;
-    code.mov(rax, qword_ptr(rsi + 104))?;
-    native.proc(&mut code, &mut constants, rax, "RegisterActiveObject")?;
-    code.mov(rcx, qword_ptr(rsi))?;
-    code.lea(rdx, ptr(rsi + 72))?;
-    code.xor(r8d, r8d)?;
-    code.lea(r9, ptr(rsi + 88))?;
-    code.call(rax)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.xorps(xmm0, xmm0)?;
+    x86!(code;
+        lea rcx, [rip + @{automation}];
+        call qword [rip + @{native.import("LoadLibraryW")?}];
+        mov [rsi + 104], rax;
+        mov edi, 0x8000_4005;
+        test rax, rax;
+        jz @{cleanup};
+    );
+    native.proc(&mut code, &mut constants, R::RAX, "RevokeActiveObject")?;
+    x86!(code; mov [rsi + 112], rax;);
+    native.group(&mut code, 0x48, 0xb0);
+    x86!(code;
+        mov rax, [rsp + 0x50];
+        mov [rsi + 16], rax;
+        xor edi, edi;
+        mov rax, [rsi + 104];
+    );
+    native.proc(&mut code, &mut constants, R::RAX, "RegisterActiveObject")?;
+    x86!(code;
+        mov rcx, [rsi];
+        lea rdx, [rsi + 72];
+        xor r8d, r8d;
+        lea r9, [rsi + 88];
+        call rax;
+        mov edi, eax;
+    );
+    hresult(&mut code, cleanup);
+    x86!(code; xorps xmm0, xmm0;);
     for offset in [0x30, 0x40, 0x50, 0x60, 0x70] {
-        code.movups(ptr(rsp + offset), xmm0)?;
+        x86!(code; movups [rsp + {offset}], xmm0;);
     }
-    code.mov(qword_ptr(rsp + 0x78), 7)?;
-    code.lea(rcx, ptr(rsp + 0x30))?;
-    code.mov(rdx, -0x7fff_ffffi64)?;
-    code.lea(r8, relative(names[0]))?;
-    code.mov(r9d, 0x20019)?;
-    code.call(native.registry.open)?;
-    code.mov(edi, eax)?;
-    code.test(edi, edi)?;
-    code.jnz(named)?;
-    code.lea(rcx, ptr(rsp + 0x48))?;
-    code.mov(rdx, qword_ptr(rsp + 0x30))?;
-    code.lea(r8, ptr(rsi + 40))?;
-    code.cmp(qword_ptr(rsi + 64), 8)?;
-    code.cmovae(r8, qword_ptr(rsi + 40))?;
-    code.mov(r9d, 0x20019)?;
-    code.call(native.registry.open)?;
-    code.mov(edi, eax)?;
-    code.test(edi, edi)?;
-    code.jnz(named)?;
-    code.lea(rcx, ptr(rsp + 0x48))?;
-    code.lea(rdx, relative(names[1]))?;
-    code.lea(r8, ptr(rsp + 0x60))?;
-    code.call(native.registry.read)?;
-    code.mov(edi, eax)?;
-    code.test(edi, edi)?;
-    code.jnz(named)?;
-    code.lea(rcx, ptr(rsp + 0x48))?;
-    code.mov(rdx, qword_ptr(rsp + 0x30))?;
-    code.lea(r8, ptr(rsp + 0x60))?;
-    code.cmp(qword_ptr(rsp + 0x78), 8)?;
-    code.cmovae(r8, qword_ptr(rsp + 0x60))?;
-    code.mov(r9d, 2)?;
-    code.call(native.registry.open)?;
-    code.mov(edi, eax)?;
-    code.test(edi, edi)?;
-    code.jnz(named)?;
-    code.lea(rcx, ptr(rsp + 0x48))?;
-    code.lea(rdx, relative(names[2]))?;
-    code.lea(r8, relative(names[3]))?;
-    code.call(native.registry.write)?;
-    code.mov(edi, eax)?;
-    code.set_label(&mut named)?;
-    code.lea(rcx, ptr(rsp + 0x60))?;
-    code.call(native.registry.destroy_path)?;
+    x86!(code;
+        mov qword [rsp + 0x78], 7;
+        lea rcx, [rsp + 0x30];
+        mov rdx, -0x7fff_ffff;
+        lea r8, [rip + @{names[0]}];
+        mov r9d, 0x20019;
+        call @{native.registry.open};
+        mov edi, eax;
+        test edi, edi;
+        jnz @{named};
+        lea rcx, [rsp + 0x48];
+        mov rdx, [rsp + 0x30];
+        lea r8, [rsi + 40];
+        cmp qword [rsi + 64], 8;
+        cmovnb r8, [rsi + 40];
+        mov r9d, 0x20019;
+        call @{native.registry.open};
+        mov edi, eax;
+        test edi, edi;
+        jnz @{named};
+        lea rcx, [rsp + 0x48];
+        lea rdx, [rip + @{names[1]}];
+        lea r8, [rsp + 0x60];
+        call @{native.registry.read};
+        mov edi, eax;
+        test edi, edi;
+        jnz @{named};
+        lea rcx, [rsp + 0x48];
+        mov rdx, [rsp + 0x30];
+        lea r8, [rsp + 0x60];
+        cmp qword [rsp + 0x78], 8;
+        cmovnb r8, [rsp + 0x60];
+        mov r9d, 2;
+        call @{native.registry.open};
+        mov edi, eax;
+        test edi, edi;
+        jnz @{named};
+        lea rcx, [rsp + 0x48];
+        lea rdx, [rip + @{names[2]}];
+        lea r8, [rip + @{names[3]}];
+        call @{native.registry.write};
+        mov edi, eax;
+        @{named}: lea rcx, [rsp + 0x60];
+        call @{native.registry.destroy_path};
+    );
     for offset in [0x48, 0x30] {
-        let mut closed = code.create_label();
-        code.mov(rcx, qword_ptr(rsp + offset))?;
-        code.test(rcx, rcx)?;
-        code.jz(closed)?;
-        code.call(relative(native.import("RegCloseKey")?))?;
-        code.set_label(&mut closed)?;
+        let closed = code.label();
+        x86!(code;
+            mov rcx, [rsp + {offset}];
+            test rcx, rcx;
+            jz @{closed};
+            call qword [rip + @{native.import("RegCloseKey")?}];
+            @{closed}:;
+        );
     }
-    code.test(edi, edi)?;
-    code.jz(cleanup)?;
-    code.mov(edi, 1)?;
-    code.set_label(&mut cleanup)?;
-    code.mov(eax, edi)?;
-    end(&mut code, &saved, 0xe8)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code;
+        test edi, edi;
+        jz @{cleanup};
+        mov edi, 1;
+        @{cleanup}: mov eax, edi;
+    );
+    finish(image, function, code, constants, frame)
 }
 
 fn close(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let constants = Constants::new(function.end);
-    let saved = [rbx];
-    let unwind = begin(&mut code, &saved, 0x70)?;
-    let mut done = code.create_label();
-    let mut package = code.create_label();
-    let mut revoked = code.create_label();
-    let mut unloaded = code.create_label();
-    let mut cleared = code.create_label();
-    code.mov(rbx, qword_ptr(rcx + native.state))?;
-    code.test(rbx, rbx)?;
-    code.jz(done)?;
-    code.mov(qword_ptr(rcx + native.state), 0)?;
-    code.cmp(dword_ptr(rbx + 88), 0)?;
-    code.je(revoked)?;
-    code.mov(ecx, dword_ptr(rbx + 88))?;
-    code.xor(edx, edx)?;
-    code.call(qword_ptr(rbx + 112))?;
-    code.set_label(&mut revoked)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    code.test(rcx, rcx)?;
-    code.jz(package)?;
-    code.cmp(qword_ptr(rbx + 16), 0)?;
-    code.je(cleared)?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    code.mov(rdx, qword_ptr(rbx + 16))?;
-    code.lea(r8, ptr(rsp + 0x20))?;
-    com(&mut code, 18)?;
-    release(&mut code, 0x20)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    code.set_label(&mut cleared)?;
-    code.mov(rdx, qword_ptr(rbx + 8))?;
-    com(&mut code, 10)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    com(&mut code, 7)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    com(&mut code, 2)?;
-    code.set_label(&mut package)?;
-    code.mov(rcx, qword_ptr(rbx + 96))?;
-    code.call(native.delete_string)?;
-    code.mov(rcx, qword_ptr(rbx + 16))?;
-    code.call(native.delete_string)?;
+    let frame = Frame::begin(&mut code, &[R::RBX], 0x70);
+    let done = code.label();
+    let package = code.label();
+    let revoked = code.label();
+    let unloaded = code.label();
+    let cleared = code.label();
+    x86!(code;
+        mov rbx, [rcx + {native.state}];
+        test rbx, rbx;
+        jz @{done};
+        mov qword [rcx + {native.state}], 0;
+        cmp dword [rbx + 88], 0;
+        jz @{revoked};
+        mov ecx, [rbx + 88];
+        xor edx, edx;
+        call qword [rbx + 112];
+        @{revoked}: mov rcx, [rbx];
+        test rcx, rcx;
+        jz @{package};
+        cmp qword [rbx + 16], 0;
+        jz @{cleared};
+        mov qword [rsp + 0x20], 0;
+        mov rcx, [rbx];
+        mov rdx, [rbx + 16];
+        lea r8, [rsp + 0x20];
+    );
+    com(&mut code, 18);
+    release(&mut code, 0x20);
+    x86!(code; mov rcx, [rbx]; @{cleared}: mov rdx, [rbx + 8];);
+    com(&mut code, 10);
+    x86!(code; mov rcx, [rbx];);
+    com(&mut code, 7);
+    x86!(code; mov rcx, [rbx];);
+    com(&mut code, 2);
+    x86!(code;
+        @{package}: mov rcx, [rbx + 96];
+        call @{native.delete_string};
+        mov rcx, [rbx + 16];
+        call @{native.delete_string};
+    );
     for offset in [32, 24] {
-        let mut released = code.create_label();
-        code.mov(rcx, qword_ptr(rbx + offset))?;
-        code.test(rcx, rcx)?;
-        code.jz(released)?;
-        com(&mut code, 2)?;
-        code.set_label(&mut released)?;
+        let released = code.label();
+        x86!(code;
+            mov rcx, [rbx + {offset}];
+            test rcx, rcx;
+            jz @{released};
+        );
+        com(&mut code, 2);
+        code.place(released);
     }
-    code.lea(rcx, ptr(rbx + 40))?;
-    code.call(native.registry.destroy_path)?;
-    code.mov(rcx, qword_ptr(rbx + 104))?;
-    code.test(rcx, rcx)?;
-    code.jz(unloaded)?;
-    code.call(relative(native.import("FreeLibrary")?))?;
-    code.set_label(&mut unloaded)?;
-    code.mov(rcx, rbx)?;
-    code.call(native.free)?;
-    code.set_label(&mut done)?;
-    end(&mut code, &saved, 0x70)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code;
+        lea rcx, [rbx + 40];
+        call @{native.registry.destroy_path};
+        mov rcx, [rbx + 104];
+        test rcx, rcx;
+        jz @{unloaded};
+        call qword [rip + @{native.import("FreeLibrary")?}];
+        @{unloaded}: mov rcx, rbx;
+        call @{native.free};
+        @{done}:;
+    );
+    finish(image, function, code, constants, frame)
 }
 
 fn clear(
@@ -1497,70 +1485,70 @@ fn clear(
     native: &Native,
     manager: [u64; 2],
 ) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0xb0)?;
-    let mut cleanup = code.create_label();
-    let mut done = code.create_label();
-    code.mov(rbx, rdx)?;
-    code.xorps(xmm0, xmm0)?;
-    code.movups(ptr(rsp + 0x20), xmm0)?;
-    code.movq(qword_ptr(rsp + 0x30), xmm0)?;
-    code.movq(qword_ptr(rsp + 0x40), xmm0)?;
-    code.movq(qword_ptr(rsp + 0x90), xmm0)?;
-    code.lea(rax, relative(manager[0]))?;
-    code.mov(qword_ptr(rsp + 0x68), rax)?;
-    code.mov(qword_ptr(rsp + 0x70), MANAGER.encode_utf16().count() as i32)?;
-    code.lea(rcx, ptr(rsp + 0x50))?;
-    code.lea(rdx, ptr(rsp + 0x68))?;
-    code.call(native.string)?;
-    code.mov(rcx, qword_ptr(rsp + 0x58))?;
-    code.lea(rdx, relative(manager[1]))?;
-    code.lea(r8, ptr(rsp + 0x20))?;
-    code.call(native.factory)?;
-    code.mov(edi, eax)?;
-    code.mov(rcx, qword_ptr(rsp + 0x58))?;
-    code.call(native.delete_string)?;
-    code.test(edi, edi)?;
-    code.js(cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x20))?;
-    code.lea(rdx, ptr(rsp + 0x28))?;
-    com(&mut code, 6)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    native.text(&mut code, rbx, 0x38, 0x68)?;
-    native.group(&mut code, 0x88, 0x68)?;
-    code.mov(rcx, qword_ptr(rsp + 0x28))?;
-    code.mov(rdx, qword_ptr(rsp + 0x40))?;
-    code.mov(r8, qword_ptr(rsp + 0x90))?;
-    code.lea(r9, ptr(rsp + 0x30))?;
-    com(&mut code, 17)?;
-    code.mov(edi, eax)?;
-    code.set_label(&mut cleanup)?;
-    release(&mut code, 0x30)?;
-    release(&mut code, 0x28)?;
-    release(&mut code, 0x20)?;
-    code.mov(rcx, qword_ptr(rsp + 0x40))?;
-    code.call(native.delete_string)?;
-    code.mov(rcx, qword_ptr(rsp + 0x90))?;
-    code.call(native.delete_string)?;
-    code.test(edi, edi)?;
-    code.jns(done)?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI], 0xb0);
+    let cleanup = code.label();
+    let done = code.label();
+    x86!(code;
+        mov rbx, rdx;
+        xorps xmm0, xmm0;
+        movups [rsp + 0x20], xmm0;
+        movq qword [rsp + 0x30], xmm0;
+        movq qword [rsp + 0x40], xmm0;
+        movq qword [rsp + 0x90], xmm0;
+        lea rax, [rip + @{manager[0]}];
+        mov [rsp + 0x68], rax;
+        mov qword [rsp + 0x70], {MANAGER.encode_utf16().count() as i32};
+        lea rcx, [rsp + 0x50];
+        lea rdx, [rsp + 0x68];
+        call @{native.string};
+        mov rcx, [rsp + 0x58];
+        lea rdx, [rip + @{manager[1]}];
+        lea r8, [rsp + 0x20];
+        call @{native.factory};
+        mov edi, eax;
+        mov rcx, [rsp + 0x58];
+        call @{native.delete_string};
+        test edi, edi;
+        js @{cleanup};
+        mov rcx, [rsp + 0x20];
+        lea rdx, [rsp + 0x28];
+    );
+    com(&mut code, 6);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    native.text(&mut code, R::RBX, 0x38, 0x68);
+    native.group(&mut code, 0x88, 0x68);
+    x86!(code;
+        mov rcx, [rsp + 0x28];
+        mov rdx, [rsp + 0x40];
+        mov r8, [rsp + 0x90];
+        lea r9, [rsp + 0x30];
+    );
+    com(&mut code, 17);
+    x86!(code; mov edi, eax; @{cleanup}:;);
+    release(&mut code, 0x30);
+    release(&mut code, 0x28);
+    release(&mut code, 0x20);
+    x86!(code;
+        mov rcx, [rsp + 0x40];
+        call @{native.delete_string};
+        mov rcx, [rsp + 0x90];
+        call @{native.delete_string};
+        test edi, edi;
+        jns @{done};
+    );
     native.trace(&mut code, &mut constants, "Notification cleanup failed.\n")?;
-    code.set_label(&mut done)?;
-    code.mov(eax, edi)?;
-    end(&mut code, &saved, 0xb0)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code; @{done}: mov eax, edi;);
+    finish(image, function, code, constants, frame)
 }
 
-fn fluent(code: &mut CodeAssembler, method: i32, cleanup: CodeLabel) -> Result<()> {
-    com(code, method)?;
-    code.mov(edi, eax)?;
-    release(code, 0x20)?;
-    code.test(edi, edi)?;
-    code.js(cleanup)?;
-    Ok(())
+fn fluent(code: &mut Block, method: i32, cleanup: Label) {
+    com(code, method);
+    x86!(code; mov edi, eax;);
+    release(code, 0x20);
+    x86!(code; test edi, edi; js @{cleanup};);
 }
 
 fn show(
@@ -1569,174 +1557,184 @@ fn show(
     native: &Native,
     mut common: Vec<Edit>,
 ) -> Result<Vec<Mode>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rsi, rdi, r14];
-    let unwind = begin(&mut code, &saved, 0x118)?;
-    let mut next = code.create_label();
-    let mut advance = code.create_label();
-    let mut matched = code.create_label();
-    let mut cleanup = code.create_label();
-    let mut build = code.create_label();
-    let mut after_crop = code.create_label();
-    let mut done = code.create_label();
-    code.mov(rbx, rcx)?;
-    code.mov(rsi, rdx)?;
-    code.call(native.alert)?;
-    code.cmp(qword_ptr(rbx + native.state), 0)?;
-    code.je(done)?;
-    code.call(native.settings)?;
-    code.mov(rcx, rax)?;
-    code.call(native.muted)?;
-    code.test(al, al)?;
-    code.jnz(done)?;
-    code.mov(r14, qword_ptr(rbx + native.sessions))?;
-    code.set_label(&mut next)?;
-    code.cmp(r14, qword_ptr(rbx + native.sessions + 8))?;
-    code.je(done)?;
-    code.mov(rdi, qword_ptr(r14))?;
-    code.mov(r8, qword_ptr(rsi + 16))?;
-    code.cmp(r8, qword_ptr(rdi + 16))?;
-    code.jne(advance)?;
-    code.mov(rcx, rdi)?;
-    code.cmp(qword_ptr(rdi + 24), 16)?;
-    code.cmovae(rcx, qword_ptr(rdi))?;
-    code.mov(rdx, rsi)?;
-    code.cmp(qword_ptr(rsi + 24), 16)?;
-    code.cmovae(rdx, qword_ptr(rsi))?;
-    code.call(native.compare)?;
-    code.test(eax, eax)?;
-    code.je(matched)?;
-    code.set_label(&mut advance)?;
-    code.add(r14, 16)?;
-    code.jmp(next)?;
-    code.set_label(&mut matched)?;
-    code.mov(rcx, rdi)?;
-    code.call(native.exposed)?;
-    code.test(al, al)?;
-    code.jz(done)?;
-    code.lea(rdi, ptr(rsp + 0x20))?;
-    code.xor(eax, eax)?;
-    code.mov(ecx, 0x1e)?;
-    code.rep().stosq()?;
-    code.mov(rcx, rsi)?;
-    code.lea(rdx, ptr(rsp + 0xd0))?;
-    code.call(native.summary)?;
-    native.text(&mut code, rsi, 0x48, 0xc0)?;
-    code.lea(r14, ptr(rsi + native.title))?;
-    native.text(&mut code, r14, 0x60, 0xc0)?;
-    code.lea(r14, ptr(rsp + 0xd0))?;
-    native.text(&mut code, r14, 0x78, 0xc0)?;
-    native.literal(&mut code, &mut constants, "session", 0x90, 0xc0)?;
-    code.mov(rcx, qword_ptr(rbx + native.state))?;
-    code.mov(rcx, qword_ptr(rcx + 24))?;
-    code.lea(rdx, ptr(rsp + 0x30))?;
-    com(&mut code, 6)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI, R::R14], 0x118);
+    let next = code.label();
+    let advance = code.label();
+    let matched = code.label();
+    let cleanup = code.label();
+    let build = code.label();
+    let after_crop = code.label();
+    let done = code.label();
+    x86!(code;
+        mov rbx, rcx;
+        mov rsi, rdx;
+        call @{native.alert};
+        cmp qword [rbx + {native.state}], 0;
+        jz @{done};
+        call @{native.settings};
+        mov rcx, rax;
+        call @{native.muted};
+        test al, al;
+        jnz @{done};
+        mov r14, [rbx + {native.sessions}];
+        @{next}: cmp r14, [rbx + {native.sessions + 8}];
+        jz @{done};
+        mov rdi, [r14];
+        mov r8, [rsi + 16];
+        cmp r8, [rdi + 16];
+        jnz @{advance};
+        mov rcx, rdi;
+        cmp qword [rdi + 24], 16;
+        cmovnb rcx, [rdi];
+        mov rdx, rsi;
+        cmp qword [rsi + 24], 16;
+        cmovnb rdx, [rsi];
+        call @{native.compare};
+        test eax, eax;
+        jz @{matched};
+        @{advance}: add r14, 16;
+        jmp @{next};
+        @{matched}: mov rcx, rdi;
+        call @{native.exposed};
+        test al, al;
+        jz @{done};
+        lea rdi, [rsp + 0x20];
+        xor eax, eax;
+        mov ecx, 0x1e;
+        stosq => Modifiers { repeat: Repeat::Rep, ..Modifiers::new() };
+        mov rcx, rsi;
+        lea rdx, [rsp + 0xd0];
+        call @{native.summary};
+    );
+    native.text(&mut code, R::RSI, 0x48, 0xc0);
+    x86!(code; lea r14, [rsi + {native.title}];);
+    native.text(&mut code, R::R14, 0x60, 0xc0);
+    x86!(code; lea r14, [rsp + 0xd0];);
+    native.text(&mut code, R::R14, 0x78, 0xc0);
+    native.literal(&mut code, &mut constants, "session", 0x90, 0xc0);
+    x86!(code;
+        mov rcx, [rbx + {native.state}];
+        mov rcx, [rcx + 24];
+        lea rdx, [rsp + 0x30];
+    );
+    com(&mut code, 6);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
     let iid = constants.push(BUILDER_IID.to_vec());
-    code.mov(rcx, qword_ptr(rsp + 0x30))?;
-    code.lea(rdx, relative(iid))?;
-    code.lea(r8, ptr(rsp + 0x38))?;
-    com(&mut code, 0)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x98))?;
-    code.mov(r8, qword_ptr(rsp + 0x50))?;
-    code.lea(r9, ptr(rsp + 0x20))?;
-    fluent(&mut code, 6, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x98))?;
-    code.call(native.delete_string)?;
-    native.literal(&mut code, &mut constants, "source", 0x90, 0xc0)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x98))?;
-    code.mov(rax, qword_ptr(rbx + native.state))?;
-    code.mov(r8, qword_ptr(rax + 96))?;
-    code.lea(r9, ptr(rsp + 0x20))?;
-    fluent(&mut code, 6, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rax, qword_ptr(rbx + native.state))?;
-    code.mov(rdx, qword_ptr(rax + 16))?;
-    code.lea(r8, ptr(rsp + 0x20))?;
-    fluent(&mut code, 34, cleanup)?;
+    x86!(code;
+        mov rcx, [rsp + 0x30];
+        lea rdx, [rip + @{iid}];
+        lea r8, [rsp + 0x38];
+    );
+    com(&mut code, 0);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x98];
+        mov r8, [rsp + 0x50];
+        lea r9, [rsp + 0x20];
+    );
+    fluent(&mut code, 6, cleanup);
+    x86!(code; mov rcx, [rsp + 0x98]; call @{native.delete_string};);
+    native.literal(&mut code, &mut constants, "source", 0x90, 0xc0);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x98];
+        mov rax, [rbx + {native.state}];
+        mov r8, [rax + 96];
+        lea r9, [rsp + 0x20];
+    );
+    fluent(&mut code, 6, cleanup);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rax, [rbx + {native.state}];
+        mov rdx, [rax + 16];
+        lea r8, [rsp + 0x20];
+    );
+    fluent(&mut code, 34, cleanup);
     for offset in [0x68, 0x80] {
-        code.mov(rcx, qword_ptr(rsp + 0x38))?;
-        code.mov(rdx, qword_ptr(rsp + offset))?;
-        code.lea(r8, ptr(rsp + 0x20))?;
-        fluent(&mut code, 10, cleanup)?;
+        x86!(code;
+            mov rcx, [rsp + 0x38];
+            mov rdx, [rsp + {offset}];
+            lea r8, [rsp + 0x20];
+        );
+        fluent(&mut code, 10, cleanup);
     }
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.lea(rdx, ptr(rsp + 0x20))?;
-    fluent(&mut code, 26, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x50))?;
-    code.lea(r8, ptr(rsp + 0x20))?;
-    fluent(&mut code, 33, cleanup)?;
-    code.lea(rdx, ptr(rsp + 0xf0))?;
-    code.mov(r8, rsi)?;
-    code.call(native.avatar)?;
-    code.cmp(qword_ptr(rsp + 0x100), 0)?;
-    code.je(build)?;
-    code.lea(r14, ptr(rsp + 0xf0))?;
-    native.text(&mut code, r14, 0xa8, 0xc0)?;
-    code.mov(rcx, qword_ptr(rbx + native.state))?;
-    code.mov(rcx, qword_ptr(rcx + 32))?;
-    code.mov(rdx, qword_ptr(rsp + 0xb0))?;
-    code.lea(r8, ptr(rsp + 0x28))?;
-    com(&mut code, 6)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x28))?;
-    code.mov(r8d, 0)?;
-    code.set_label(&mut after_crop)?;
-    code.lea(r9, ptr(rsp + 0x20))?;
-    fluent(&mut code, 18, cleanup)?;
-    code.set_label(&mut build)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.lea(rdx, ptr(rsp + 0x40))?;
-    com(&mut code, 32)?;
-    code.mov(edi, eax)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rbx + native.state))?;
-    code.mov(rcx, qword_ptr(rcx))?;
-    code.mov(rdx, qword_ptr(rsp + 0x40))?;
-    com(&mut code, 11)?;
-    code.mov(edi, eax)?;
-    code.set_label(&mut cleanup)?;
+    x86!(code; mov rcx, [rsp + 0x38]; lea rdx, [rsp + 0x20];);
+    fluent(&mut code, 26, cleanup);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x50];
+        lea r8, [rsp + 0x20];
+    );
+    fluent(&mut code, 33, cleanup);
+    x86!(code;
+        lea rdx, [rsp + 0xf0];
+        mov r8, rsi;
+        call @{native.avatar};
+        cmp qword [rsp + 0x100], 0;
+        jz @{build};
+        lea r14, [rsp + 0xf0];
+    );
+    native.text(&mut code, R::R14, 0xa8, 0xc0);
+    x86!(code;
+        mov rcx, [rbx + {native.state}];
+        mov rcx, [rcx + 32];
+        mov rdx, [rsp + 0xb0];
+        lea r8, [rsp + 0x28];
+    );
+    com(&mut code, 6);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x28];
+        mov r8d, 0;
+        @{after_crop}: lea r9, [rsp + 0x20];
+    );
+    fluent(&mut code, 18, cleanup);
+    x86!(code; @{build}: mov rcx, [rsp + 0x38]; lea rdx, [rsp + 0x40];);
+    com(&mut code, 32);
+    x86!(code; mov edi, eax;);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rcx, [rbx + {native.state}];
+        mov rcx, [rcx];
+        mov rdx, [rsp + 0x40];
+    );
+    com(&mut code, 11);
+    x86!(code; mov edi, eax; @{cleanup}:;);
     for offset in [0x40, 0x38, 0x30, 0x28] {
-        release(&mut code, offset)?;
+        release(&mut code, offset);
     }
     for offset in [0xb0, 0x98, 0x80, 0x68, 0x50] {
-        code.mov(rcx, qword_ptr(rsp + offset))?;
-        code.call(native.delete_string)?;
+        x86!(code; mov rcx, [rsp + {offset}]; call @{native.delete_string};);
     }
     for offset in [0xf0, 0xd0] {
-        code.lea(rcx, ptr(rsp + offset))?;
-        code.call(native.destroy_string)?;
+        x86!(code; lea rcx, [rsp + {offset}]; call @{native.destroy_string};);
     }
-    code.test(edi, edi)?;
-    code.jns(done)?;
+    x86!(code; test edi, edi; jns @{done};);
     native.trace(
         &mut code,
         &mut constants,
         "AppNotificationManager::Show failed.\n",
     )?;
-    code.set_label(&mut done)?;
-    end(&mut code, &saved, 0x118)?;
-    let encoded = code.assemble_options(
-        function.start,
-        BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-    )?;
-    let end = (encoded.label_ip(&after_crop)? - function.start) as usize;
+    code.place(done);
+    frame.end(&mut code);
+    let (bytes, layout) = code.encode(function.start)?;
+    let end = layout
+        .label_offset(after_crop)
+        .ok_or("找不到头像裁剪参数")?;
     let body = common.len();
     common.extend(finish_bytes(
         image,
         function,
-        encoded.inner.code_buffer,
+        bytes,
         constants,
-        &unwind,
+        &frame.unwind(&layout)?,
     )?);
     Ok(MODES
         .iter()
@@ -1762,21 +1760,23 @@ pub fn avatar_mode(
         .zip(circle.edits.get(target)?)
         .find(|(a, b)| a.range == b.range && a.bytes != b.bytes)?;
     let bytes = current.get(show.range.clone())?;
-    let body: Vec<_> = Decoder::new(64, &bytes, DecoderOptions::NONE)
-        .into_iter()
-        .take_while(|op| op.mnemonic() != Mnemonic::Ret)
-        .collect();
+    let body = Decoder::new(Bits64, &bytes, 0)
+        .records()
+        .map_while(std::result::Result::ok)
+        .take_while(|op| op.instruction().mnemonic() != Mnemonic::RET)
+        .collect::<Vec<_>>();
     // SetAppLogoOverride's crop argument also identifies a display function built with a different layout.
     let mut choices = body.iter().enumerate().filter_map(|(i, op)| {
-        if op.code() != Code::Call_rm64
-            || op.memory_base() != Register::RAX
-            || op.memory_displacement64() != 18 * 8
+        let mem = op.memory()?;
+        if op.instruction().code() != Code::CALL_NEAR_RM64
+            || mem.base != R::RAX
+            || mem.displacement != 18 * 8
         {
             return None;
         }
-        let crop = crate::image::argument(&body, i, Register::R8).ok()?;
-        (crop.code() == Code::Mov_r32_imm32 && crop.immediate32() < 2)
-            .then(|| crop.immediate32() as usize)
+        let crop = x64::argument(&body, i, R::R8).ok()?.instruction();
+        let value = crop.immediate(1)?;
+        (crop.code() == Code::MOV_GPR32_IMM32 && value < 2).then_some(value as usize)
     });
     choices.next().filter(|_| choices.next().is_none())
 }
@@ -1788,57 +1788,56 @@ fn click(
     route: u64,
     destroy: u64,
 ) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rsi, rdi];
-    let unwind = begin(&mut code, &saved, 0x50)?;
-    code.mov(rsi, r8)?;
-    code.mov(rdi, rdx)?;
-    code.mov(ecx, 0x38)?;
-    code.call(native.allocate)?;
-    code.mov(rbx, rax)?;
-    code.mov(rcx, rbx)?;
-    code.lea(rdx, relative(native.invoke))?;
-    code.lea(r8, relative(destroy))?;
-    code.call(native.bind)?;
-    code.lea(rax, relative(route))?;
-    code.mov(qword_ptr(rbx + 0x20), rax)?;
-    code.mov(qword_ptr(rbx + 0x28), rsi)?;
-    code.mov(qword_ptr(rbx + 0x30), rdi)?;
-    code.mov(rcx, rsi)?;
-    com(&mut code, 1)?;
-    code.mov(rcx, rdi)?;
-    com(&mut code, 1)?;
-    code.mov(qword_ptr(rsp + 0x20), rbx)?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI], 0x50);
+    x86!(code;
+        mov rsi, r8;
+        mov rdi, rdx;
+        mov ecx, 0x38;
+        call @{native.allocate};
+        mov rbx, rax;
+        mov rcx, rbx;
+        lea rdx, [rip + @{native.invoke}];
+        lea r8, [rip + @{destroy}];
+        call @{native.bind};
+        lea rax, [rip + @{route}];
+        mov [rbx + 0x20], rax;
+        mov [rbx + 0x28], rsi;
+        mov [rbx + 0x30], rdi;
+        mov rcx, rsi;
+    );
+    com(&mut code, 1);
+    x86!(code; mov rcx, rdi;);
+    com(&mut code, 1);
+    x86!(code; mov [rsp + 0x20], rbx;);
     let name = constants.push(b"NotificationInvoked\0".to_vec());
-    code.lea(rcx, ptr(rsp + 0x30))?;
-    code.lea(rdx, relative(name))?;
-    code.lea(r8, relative(native.source))?;
-    code.xor(r9d, r9d)?;
-    code.call(native.location)?;
-    code.lea(rcx, ptr(rsp + 0x30))?;
-    code.lea(rdx, ptr(rsp + 0x20))?;
-    code.xor(r8d, r8d)?;
-    code.xor(r9d, r9d)?;
-    code.call(native.post)?;
-    code.xor(eax, eax)?;
-    end(&mut code, &saved, 0x50)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code;
+        lea rcx, [rsp + 0x30];
+        lea rdx, [rip + @{name}];
+        lea r8, [rip + @{native.source}];
+        xor r9d, r9d;
+        call @{native.location};
+        lea rcx, [rsp + 0x30];
+        lea rdx, [rsp + 0x20];
+        xor r8d, r8d;
+        xor r9d, r9d;
+        call @{native.post};
+        xor eax, eax;
+    );
+    finish(image, function, code, constants, frame)
 }
 
 fn destroy(image: &Image<'_>, function: &Range<u64>, native: &Native) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
-    let saved = [rbx];
-    let unwind = begin(&mut code, &saved, 0x20)?;
-    code.mov(rbx, rcx)?;
+    let mut code = Block::new(Bits64);
+    let frame = Frame::begin(&mut code, &[R::RBX], 0x20);
+    x86!(code; mov rbx, rcx;);
     for offset in [0x28, 0x30] {
-        code.mov(rcx, qword_ptr(rbx + offset))?;
-        com(&mut code, 2)?;
+        x86!(code; mov rcx, [rbx + {offset}];);
+        com(&mut code, 2);
     }
-    code.mov(rcx, rbx)?;
-    code.call(native.free)?;
-    end(&mut code, &saved, 0x20)?;
-    finish(image, function, code, Constants::new(function.end), &unwind)
+    x86!(code; mov rcx, rbx; call @{native.free};);
+    finish(image, function, code, Constants::new(function.end), frame)
 }
 
 fn route(
@@ -1847,162 +1846,174 @@ fn route(
     native: &Native,
     router: u64,
 ) -> Result<Vec<Edit>> {
-    let mut code = CodeAssembler::new(64)?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(function.end);
-    let saved = [rbx, rsi, rdi, r14];
-    let unwind = begin(&mut code, &saved, 0x148)?;
-    let mut cleanup = code.create_label();
-    let mut local = code.create_label();
-    let mut done = code.create_label();
-    code.mov(rbx, rcx)?;
-    code.lea(rdi, ptr(rsp + 0x30))?;
-    code.xor(eax, eax)?;
-    code.mov(ecx, 0x23)?;
-    code.rep().stosq()?;
+    let frame = Frame::begin(&mut code, &[R::RBX, R::RSI, R::RDI, R::R14], 0x148);
+    let cleanup = code.label();
+    let local = code.label();
+    let done = code.label();
+    x86!(code;
+        mov rbx, rcx;
+        lea rdi, [rsp + 0x30];
+        xor eax, eax;
+        mov ecx, 0x23;
+        stosq => Modifiers { repeat: Repeat::Rep, ..Modifiers::new() };
+    );
     let arguments = constants.push(ARGUMENTS_IID.to_vec());
-    code.mov(rcx, qword_ptr(rbx))?;
-    code.lea(rdx, relative(arguments))?;
-    code.lea(r8, ptr(rsp + 0x30))?;
-    com(&mut code, 0)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rsp + 0x30))?;
-    code.lea(rdx, ptr(rsp + 0x38))?;
-    com(&mut code, 6)?;
-    hresult(&mut code, cleanup)?;
-    native.literal(&mut code, &mut constants, "source", 0x48, 0x60)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x50))?;
-    code.lea(r8, ptr(rsp + 0x40))?;
-    com(&mut code, 6)?;
-    hresult(&mut code, cleanup)?;
-    native.buffer(&mut code, &mut constants, 0x40)?;
-    code.mov(r14, rax)?;
+    x86!(code;
+        mov rcx, [rbx];
+        lea rdx, [rip + @{arguments}];
+        lea r8, [rsp + 0x30];
+    );
+    com(&mut code, 0);
+    hresult(&mut code, cleanup);
+    x86!(code; mov rcx, [rsp + 0x30]; lea rdx, [rsp + 0x38];);
+    com(&mut code, 6);
+    hresult(&mut code, cleanup);
+    native.literal(&mut code, &mut constants, "source", 0x48, 0x60);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x50];
+        lea r8, [rsp + 0x40];
+    );
+    com(&mut code, 6);
+    hresult(&mut code, cleanup);
+    native.buffer(&mut code, &mut constants, 0x40);
+    x86!(code; mov r14, rax;);
     native.system(&mut code, &mut constants, "ole32.dll", "CLSIDFromString")?;
-    code.mov(rcx, r14)?;
-    code.lea(rdx, ptr(rsp + 0x80))?;
-    code.call(rax)?;
-    hresult(&mut code, cleanup)?;
+    x86!(code;
+        mov rcx, r14;
+        lea rdx, [rsp + 0x80];
+        call rax;
+    );
+    hresult(&mut code, cleanup);
     let library = constants.push(wide("oleaut32.dll"));
-    code.lea(rcx, relative(library))?;
-    code.call(relative(native.import("LoadLibraryW")?))?;
-    code.mov(qword_ptr(rsp + 0xb0), rax)?;
-    code.test(rax, rax)?;
-    code.jz(cleanup)?;
-    native.proc(&mut code, &mut constants, rax, "GetActiveObject")?;
-    code.lea(rcx, ptr(rsp + 0x80))?;
-    code.xor(edx, edx)?;
-    code.lea(r8, ptr(rsp + 0x90))?;
-    code.call(rax)?;
-    hresult(&mut code, cleanup)?;
+    x86!(code;
+        lea rcx, [rip + @{library}];
+        call qword [rip + @{native.import("LoadLibraryW")?}];
+        mov [rsp + 0xb0], rax;
+        test rax, rax;
+        jz @{cleanup};
+    );
+    native.proc(&mut code, &mut constants, R::RAX, "GetActiveObject")?;
+    x86!(code;
+        lea rcx, [rsp + 0x80];
+        xor edx, edx;
+        lea r8, [rsp + 0x90];
+        call rax;
+    );
+    hresult(&mut code, cleanup);
     let unknown = constants.push(UNKNOWN_IID.to_vec());
-    code.mov(rcx, qword_ptr(rbx + 8))?;
-    code.lea(rdx, relative(unknown))?;
-    code.lea(r8, ptr(rsp + 0x98))?;
-    com(&mut code, 0)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rax, qword_ptr(rsp + 0x90))?;
-    code.cmp(rax, qword_ptr(rsp + 0x98))?;
-    code.je(local)?;
+    x86!(code;
+        mov rcx, [rbx + 8];
+        lea rdx, [rip + @{unknown}];
+        lea r8, [rsp + 0x98];
+    );
+    com(&mut code, 0);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rax, [rsp + 0x90];
+        cmp rax, [rsp + 0x98];
+        jz @{local};
+    );
     let activation = constants.push(ACTIVATION_IID.to_vec());
-    code.mov(rcx, qword_ptr(rsp + 0x90))?;
-    code.lea(rdx, relative(activation))?;
-    code.lea(r8, ptr(rsp + 0xa0))?;
-    com(&mut code, 0)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rcx, qword_ptr(rbx))?;
-    code.lea(rdx, ptr(rsp + 0xa8))?;
-    com(&mut code, 6)?;
-    hresult(&mut code, cleanup)?;
+    x86!(code;
+        mov rcx, [rsp + 0x90];
+        lea rdx, [rip + @{activation}];
+        lea r8, [rsp + 0xa0];
+    );
+    com(&mut code, 0);
+    hresult(&mut code, cleanup);
+    x86!(code; mov rcx, [rbx]; lea rdx, [rsp + 0xa8];);
+    com(&mut code, 6);
+    hresult(&mut code, cleanup);
     native.system(
         &mut code,
         &mut constants,
         "ole32.dll",
         "CoAllowSetForegroundWindow",
     )?;
-    code.mov(rcx, qword_ptr(rsp + 0xa0))?;
-    code.xor(edx, edx)?;
-    code.call(rax)?;
-    native.buffer(&mut code, &mut constants, 0xa8)?;
-    code.mov(r8, rax)?;
-    code.mov(rcx, qword_ptr(rsp + 0xa0))?;
+    x86!(code;
+        mov rcx, [rsp + 0xa0];
+        xor edx, edx;
+        call rax;
+    );
+    native.buffer(&mut code, &mut constants, 0xa8);
+    x86!(code; mov r8, rax; mov rcx, [rsp + 0xa0];);
     let empty = constants.push(wide(""));
-    code.lea(rdx, relative(empty))?;
-    code.xor(r9d, r9d)?;
-    code.mov(qword_ptr(rsp + 0x20), 0)?;
-    com(&mut code, 3)?;
-    code.jmp(cleanup)?;
-    code.set_label(&mut local)?;
+    x86!(code;
+        lea rdx, [rip + @{empty}];
+        xor r9d, r9d;
+        mov qword [rsp + 0x20], 0;
+    );
+    com(&mut code, 3);
+    x86!(code; jmp @{cleanup}; @{local}:;);
     for offset in [0x40, 0x50] {
-        code.mov(rcx, qword_ptr(rsp + offset))?;
-        code.call(native.delete_string)?;
-        code.mov(qword_ptr(rsp + offset), 0)?;
+        x86!(code;
+            mov rcx, [rsp + {offset}];
+            call @{native.delete_string};
+            mov qword [rsp + {offset}], 0;
+        );
     }
-    native.literal(&mut code, &mut constants, "session", 0x48, 0x60)?;
-    code.mov(rcx, qword_ptr(rsp + 0x38))?;
-    code.mov(rdx, qword_ptr(rsp + 0x50))?;
-    code.lea(r8, ptr(rsp + 0x40))?;
-    com(&mut code, 6)?;
-    hresult(&mut code, cleanup)?;
-    code.mov(rax, qword_ptr(rsp + 0x48))?;
-    code.mov(qword_ptr(rsp + 0xb8), rax)?;
-    code.mov(rax, qword_ptr(rsp + 0x40))?;
-    code.mov(qword_ptr(rsp + 0xc0), rax)?;
-    code.lea(rcx, ptr(rsp + 0xb8))?;
-    code.lea(rdx, ptr(rsp + 0xd0))?;
-    code.call(native.read_string)?;
-    code.mov(dword_ptr(rsp + 0xf0), 3)?;
-    code.mov(byte_ptr(rsp + 0xf4), 1)?;
-    code.lea(rcx, ptr(rsp + 0xd0))?;
-    code.call(router)?;
-    code.set_label(&mut cleanup)?;
-    code.lea(rcx, ptr(rsp + 0xd0))?;
-    code.call(native.destroy_string)?;
+    native.literal(&mut code, &mut constants, "session", 0x48, 0x60);
+    x86!(code;
+        mov rcx, [rsp + 0x38];
+        mov rdx, [rsp + 0x50];
+        lea r8, [rsp + 0x40];
+    );
+    com(&mut code, 6);
+    hresult(&mut code, cleanup);
+    x86!(code;
+        mov rax, [rsp + 0x48];
+        mov [rsp + 0xb8], rax;
+        mov rax, [rsp + 0x40];
+        mov [rsp + 0xc0], rax;
+        lea rcx, [rsp + 0xb8];
+        lea rdx, [rsp + 0xd0];
+        call @{native.read_string};
+        mov dword [rsp + 0xf0], 3;
+        mov byte [rsp + 0xf4], 1;
+        lea rcx, [rsp + 0xd0];
+        call @{router};
+        @{cleanup}: lea rcx, [rsp + 0xd0];
+        call @{native.destroy_string};
+    );
     for offset in [0xa0, 0x98, 0x90, 0x38, 0x30] {
-        release(&mut code, offset)?;
+        release(&mut code, offset);
     }
     for offset in [0xa8, 0x50, 0x40] {
-        code.mov(rcx, qword_ptr(rsp + offset))?;
-        code.call(native.delete_string)?;
+        x86!(code; mov rcx, [rsp + {offset}]; call @{native.delete_string};);
     }
-    code.mov(rcx, qword_ptr(rsp + 0xb0))?;
-    code.test(rcx, rcx)?;
-    code.jz(done)?;
-    code.call(relative(native.import("FreeLibrary")?))?;
-    code.set_label(&mut done)?;
-    end(&mut code, &saved, 0x148)?;
-    finish(image, function, code, constants, &unwind)
+    x86!(code;
+        mov rcx, [rsp + 0xb0];
+        test rcx, rcx;
+        jz @{done};
+        call qword [rip + @{native.import("FreeLibrary")?}];
+        @{done}:;
+    );
+    finish(image, function, code, constants, frame)
 }
 
 fn delegate(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let query = image
         .function(pointed(image, native.delegate)?)?
         .ok_or("找不到事件接口查询函数")?;
-    let original: Vec<_> = image
-        .instructions(&query)?
-        .iter()
-        .filter(|instruction| {
-            instruction.mnemonic() == Mnemonic::Xor && instruction.op1_kind() == OpKind::Immediate32
+    let original = x64::decoder(image, &query)?
+        .flatten()
+        .filter_map(|i| {
+            matches!(i.code(), Code::XOR_EAX_IMM32 | Code::XOR_RM32_IMM32)
+                .then_some(i.immediate(1)? as u32)
         })
-        .map(Instruction::immediate32)
-        .collect();
-    let original = original
-        .get(
-            original
-                .len()
-                .checked_sub(4)
-                .ok_or("找不到原事件接口 IID")?..,
-        )
-        .ok_or("找不到原事件接口 IID")?;
-    let mut code = CodeAssembler::new(64)?;
+        .collect::<Vec<_>>();
+    let original = original.last_chunk::<4>().ok_or("找不到原事件接口 IID")?;
+    let mut code = Block::new(Bits64);
     let mut constants = Constants::new(query.end);
-    let unwind = begin(&mut code, &[], 0x28)?;
-    let mut matched = code.create_label();
-    let mut done = code.create_label();
-    code.mov(qword_ptr(r8), 0)?;
-    code.movups(xmm0, ptr(rdx))?;
-    let unknown = vec![0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    let frame = Frame::begin(&mut code, &[], 0x28);
+    let matched = code.label();
+    let done = code.label();
+    x86!(code; mov qword [r8], 0; movups xmm0, [rdx];);
     for iid in [
-        unknown,
+        UNKNOWN_IID.to_vec(),
         original
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -2010,54 +2021,54 @@ fn delegate(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         HANDLER_IID.to_vec(),
     ] {
         let iid = constants.push(iid);
-        code.movups(xmm1, ptr(Register::RIP) + iid)?;
-        code.pcmpeqd(xmm1, xmm0)?;
-        code.movmskps(eax, xmm1)?;
-        code.cmp(al, 15)?;
-        code.je(matched)?;
+        x86!(code;
+            movups xmm1, [rip + @{iid}];
+            pcmpeqd xmm1, xmm0;
+            movmskps eax, xmm1;
+            cmp al, 15;
+            jz @{matched};
+        );
     }
-    code.mov(eax, 0x8000_4002u32)?;
-    code.jmp(done)?;
-    code.set_label(&mut matched)?;
-    code.mov(qword_ptr(r8), rcx)?;
-    com(&mut code, 1)?;
-    code.xor(eax, eax)?;
-    code.set_label(&mut done)?;
-    end(&mut code, &[], 0x28)?;
-    finish(image, &query, code, constants, &unwind)
+    x86!(code;
+        mov eax, 0x8000_4002;
+        jmp @{done};
+        @{matched}: mov [r8], rcx;
+    );
+    com(&mut code, 1);
+    x86!(code; xor eax, eax; @{done}:;);
+    finish(image, &query, code, constants, frame)
 }
 
-fn saved_argument(instructions: &[Instruction], argument: Register) -> Result<Register> {
+fn saved_argument(body: &[Record], argument: R) -> Result<R> {
     unique(
-        instructions
-            .iter()
-            .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-            .filter(|instruction| {
-                instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_kind() == OpKind::Register
-                    && instruction.op1_register() == argument
-                    && instruction.op0_register() != argument
+        body.iter()
+            .take_while(|op| !op.instruction().flow().is_call())
+            .filter_map(|op| {
+                let i = op.instruction();
+                let dest = i.register(0)?;
+                (i.mnemonic() == Mnemonic::MOV
+                    && i.register(1) == Some(argument)
+                    && dest != argument)
+                    .then_some(dest)
             })
-            .map(Instruction::op0_register)
             .collect(),
         "通知函数保存的参数",
     )
 }
 
-fn window_block(instructions: &[Instruction], offset: i64) -> Result<Range<u64>> {
-    let ranges: Vec<_> = instructions
-        .windows(3)
-        .filter(|part| {
-            part[0].code() == Code::Mov_r64_rm64
-                && part[0].op0_register() == Register::RCX
-                && part[0].memory_displacement64() as i64 == offset
-                && part[1].mnemonic() == Mnemonic::Test
-                && part[1].op0_register() == Register::RCX
-                && part[2].mnemonic() == Mnemonic::Je
+fn window_block(body: &[Record], offset: i64) -> Result<Range<u64>> {
+    let ranges = body
+        .array_windows()
+        .filter_map(|[load, test, branch]| {
+            (load.instruction().code() == Code::MOV_GPR64_RM64
+                && load.instruction().register(0) == Some(R::RCX)
+                && load.memory()?.displacement == offset
+                && test.instruction().mnemonic() == Mnemonic::TEST
+                && test.instruction().register(0) == Some(R::RCX)
+                && branch.instruction().mnemonic() == Mnemonic::JZ)
+                .then_some(load.ip()..branch.instruction().near_branch_target()?)
         })
-        .map(|part| part[0].ip()..part[2].near_branch_target())
-        .collect();
+        .collect::<Vec<_>>();
     unique(
         ranges
             .iter()
@@ -2109,20 +2120,19 @@ fn prepare(
             if caller.start == found[SHOW].start {
                 continue;
             }
-            for instruction in image.instructions(caller)? {
-                if !matches!(
-                    instruction.code(),
-                    Code::Call_rel32_64 | Code::Jmp_rel32_64 | Code::Jmp_rel8_64
-                ) || instruction.near_branch_target() != found[name].start
+            for op in x64::instructions(image, caller)? {
+                let inst = op.instruction();
+                if !matches!(inst.mnemonic(), Mnemonic::CALL | Mnemonic::JMP)
+                    || inst.near_branch_target() != Some(found[name].start)
                 {
                     continue;
                 }
-                let offset = image.offset(instruction.ip())?;
+                let offset = image.offset(op.ip())?;
                 if edits.iter().any(|edit| edit.range.contains(&offset)) {
                     continue;
                 }
-                let mut bytes = vec![0x90; instruction.len()];
-                if instruction.mnemonic() == Mnemonic::Jmp {
+                let mut bytes = vec![0x90; op.bytes().len()];
+                if inst.mnemonic() == Mnemonic::JMP {
                     bytes[0] = 0xc3;
                 }
                 edits.push(Edit {
@@ -2132,51 +2142,44 @@ fn prepare(
             }
         }
     }
-    let init = image.instructions(&found[INIT])?;
+    let init = x64::instructions(image, &found[INIT])?;
     let load = unique(
         init.iter()
-            .filter(|instruction| {
-                instruction.code() == Code::Call_rel32_64
-                    && instruction.near_branch_target() == found[LOAD].start
-            })
+            .filter(|op| op.call_target() == Some(found[LOAD].start))
             .collect(),
         "通知初始化调用",
     )?;
     edits.push(redirect(image, load, found[CREATE].start)?);
     edits.push(redirect(image, &alert_call, found[SHOW].start)?);
-    let destructor = image.instructions(&found[DESTROY])?;
-    let receiver = saved_argument(&destructor, Register::RCX)?;
-    let mut code = CodeAssembler::new(64)?;
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RCX,
-        receiver,
-    )?)?;
-    code.call(found[CLOSE].start)?;
+    let destructor = x64::instructions(image, &found[DESTROY])?;
+    let receiver = saved_argument(&destructor, R::RCX)?;
+    let mut code = Block::new(Bits64);
+    code.push(Instruction::new(
+        Code::MOV_GPR64_RM64,
+        &[R::RCX.into(), receiver.into()],
+    )?)
+    .call(found[CLOSE].start);
     edits.push(patch(
         image,
         window_block(&destructor, native.state - 8)?,
-        &mut code,
+        code,
     )?);
-    let update = image.instructions(&found[UPDATE])?;
-    let session = saved_argument(&update, Register::RDX)?;
+    let update = x64::instructions(image, &found[UPDATE])?;
+    let session = saved_argument(&update, R::RDX)?;
     let range = window_block(&update, native.state - 8)?;
-    let mut code = CodeAssembler::new(64)?;
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RCX,
-        session,
-    )?)?;
-    code.call(found[FILTER].start)?;
-    code.test(al, al)?;
-    code.jz(range.end)?;
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RDX,
-        session,
-    )?)?;
-    code.call(clear_function.start)?;
-    edits.push(patch(image, range, &mut code)?);
+    let mut code = Block::new(Bits64);
+    code.push(Instruction::new(
+        Code::MOV_GPR64_RM64,
+        &[R::RCX.into(), session.into()],
+    )?)
+    .call(found[FILTER].start);
+    x86!(code; test al, al; jz @{range.end};);
+    code.push(Instruction::new(
+        Code::MOV_GPR64_RM64,
+        &[R::RDX.into(), session.into()],
+    )?)
+    .call(clear_function.start);
+    edits.push(patch(image, range, code)?);
     for (name, address) in [
         ("通知显示", found[SHOW].start),
         ("通知点击", click_function.start),
