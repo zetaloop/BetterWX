@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::arm64;
+use crate::image::arm64::{self, Op};
 
 pub(super) fn prepare(
     image: &Image<'_>,
@@ -62,7 +62,7 @@ fn aarch64(
     target: u64,
 ) -> Result<Code> {
     use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use exarmo_aarch64::Mnemonic;
+    use niceasm::aarch64::Mnemonic;
     let body = arm64::instructions(image, function)?;
     let bad = "通知对象的原生取值不匹配";
     let i = (0..body.len())
@@ -71,44 +71,44 @@ fn aarch64(
         })
         .ok_or(bad)?;
     let owned_call = body.get(i + 2).ok_or(bad)?;
-    if body[i + 1].word != 0xaa1d03fd || owned_call.branch().target != Some(owned) {
+    if body[i + 1].word() != 0xaa1d03fd || owned_call.instruction().branch_target() != Some(owned) {
         return Err(bad.into());
     }
     let exit = body[..i]
         .iter()
         .rev()
-        .find(|op| op.word & 0xff00001f == 0x54000001)
-        .and_then(|op| op.branch().target)
+        .find(|op| op.word() & 0xff00001f == 0x54000001)
+        .and_then(|op| op.instruction().branch_target())
         .ok_or(bad)?;
     let j = body
-        .binary_search_by_key(&exit, |op| op.address)
+        .binary_search_by_key(&exit, |op| op.ip())
         .map_err(|_| bad)?;
     let release = body[j];
-    if release.mnemonic() != Mnemonic::Mov || release.register(0).is_none_or(|r| r.num() != 0) {
+    if release.mnemonic() != Mnemonic::MOV || release.reg(0) != Some(0) {
         return Err(bad.into());
     }
     let saved = release.register(1).ok_or(bad)?;
     let source = unique(
         body[..i].iter().filter_map(|op| {
-            (op.mnemonic() == Mnemonic::Mov && op.register(0) == Some(saved))
+            (op.mnemonic() == Mnemonic::MOV && op.register(0) == Some(saved))
                 .then(|| op.register(1))
                 .flatten()
-                .map(|r| r.num())
+                .map(|r| r.number())
                 .filter(|r| matches!(r, 3 | 4))
         }),
         "通知参数",
     )?;
-    let start = body[i].address;
+    let start = body[i].ip();
     let mut code = arm64::Assembler::new(start as usize);
     // Some implementations only retain the response, not the completion block.
     if source == 4 {
-        code.push_u32(release.word | 1);
+        code.push_u32(release.word() | 1);
     } else {
         dynasm!(code;.arch aarch64;mov x1,xzr);
     }
     dynasm!(code;.arch aarch64;bl extern target as usize;cbz x0,extern exit as usize);
     Ok((
-        start..owned_call.address + 4,
+        start..owned_call.ip() + 4,
         start,
         start + 8,
         code.finalize()?,

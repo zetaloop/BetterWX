@@ -3,9 +3,9 @@ use std::{
     ops::Range,
 };
 
-use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
-use exarmo_aarch64::{BranchKind, Instruction as Arm, Operand, Shift_Lsl0_Lsl12};
+use crate::image::arm64::Op;
 use iced_x86::{Code, Encoder, Instruction, Mnemonic, OpKind, Register};
+use niceasm::aarch64::{self, Mnemonic as Arm, Operand, Register as Reg};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
@@ -247,16 +247,6 @@ impl Analysis for Scan {
     }
 }
 
-fn label(instruction: &Arm, address: u64) -> Option<u64> {
-    instruction
-        .operands()
-        .iter()
-        .find_map(|operand| match operand {
-            Operand::Label { offset, pc } => Some(pc.target(address, *offset, 64)),
-            _ => None,
-        })
-}
-
 fn pointers(
     image: &Image<'_>,
     function: &Range<u64>,
@@ -333,72 +323,62 @@ fn pointers(
         Architecture::Aarch64 => {
             let body = arm64::instructions(image, function)?;
             for (index, call) in body.iter().enumerate() {
-                if call.branch().kind != BranchKind::DirectCall {
+                if call.call_target().is_none() {
                     continue;
                 }
                 let Ok(arg) = arm64::argument(&body, index, 0) else {
                     continue;
                 };
-                let (add, pointer, sized) = match body[arg].instruction {
-                    Arm::MovOrr64LogShift { Xd, Xm }
-                        if Xd.num() == 0 && arg + 1 == index && arg >= 2 =>
+                let (add, pointer, sized) = match body[arg].mnemonic() {
+                    Arm::MOV
+                        if arg + 1 == index
+                            && arg >= 2
+                            && body[arg].register(0) == Some(Reg::X0) =>
                     {
-                        (arg - 1, Xm.num(), false)
+                        (arg - 1, body[arg].register(1), false)
                     }
-                    Arm::Add64AddsubImm { Xd, .. } if Xd.num() == 0 && arg != 0 => (arg, 0, true),
+                    Arm::ADD if arg != 0 => (arg, Some(Reg::X0), true),
                     _ => continue,
                 };
-                let page = body[add - 1];
-                let (
-                    Arm::AdrpOnlyPcreladdr { Xd: register, .. },
-                    Arm::Add64AddsubImm {
-                        Xd,
-                        Xn,
-                        imm,
-                        shift: Shift_Lsl0_Lsl12::Lsl0,
-                    },
-                ) = (page.instruction, body[add].instruction)
-                else {
-                    continue;
-                };
-                if register.is_zr()
-                    || register.num() != Xn.num()
-                    || register.num() != Xd.num()
-                    || Xd.num() != pointer
+                let mut page = body[add - 1];
+                let mut offset = body[add];
+                if page.mnemonic() != Arm::ADRP
+                    || offset.mnemonic() != Arm::ADD
+                    || page.register(0) != pointer
+                    || offset.register(0) != pointer
+                    || offset.register(1) != pointer
                 {
                     continue;
                 }
-                let address = page.address;
-                let target =
-                    label(&page.instruction, address).ok_or("找不到时间格式地址")? + u64::from(imm);
+                let Some(Operand::Immediate(imm)) = offset.instruction().operand(2) else {
+                    continue;
+                };
+                let target = page.label().ok_or("找不到时间格式地址")? + imm;
                 let Some(&(replacement, size)) = replacements.get(&target) else {
                     continue;
                 };
-                let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
-                #[allow(clippy::useless_conversion)]
-                {
-                    dynasm!(code; .arch aarch64
-                        ; adrp X(register.num()), extern (replacement & !0xfff) as usize
-                        ; add XSP(Xd.num()), XSP(Xn.num()), (replacement & 0xfff) as u32
-                    );
-                }
-                edits.push(edit(image, address, code.finalize()?, step)?);
+                page.edit(|inst| inst.set_operand(1, Operand::Address(replacement & !0xfff)))?;
+                offset.edit(|inst| inst.set_operand(2, Operand::Immediate(replacement & 0xfff)))?;
+                let bytes = [page.word(), offset.word()]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                edits.push(edit(image, page.ip(), bytes, step)?);
                 if sized {
                     let length = body[arm64::argument(&body, index, 1)?];
-                    if length.mnemonic() != exarmo_aarch64::Mnemonic::Mov
-                        || !matches!(length.register(0), Some(exarmo_aarch64::Reg::W(_)))
-                        || !matches!(
-                            length.instruction.operands().get(1),
-                            Some(Operand::Imm { .. })
-                        )
-                        || arm64::value(&body, index, 1) != Some(u64::from(size))
+                    if length.mnemonic() != Arm::MOV
+                        || length.register(0) != Some(Reg::W1)
+                        || length.instruction().preferred().operand(1)
+                            != Some(Operand::Immediate(size.into()))
                     {
                         return Err("无法识别时间格式字符串长度".into());
                     }
-                    let mut code =
-                        VecAssembler::<Aarch64Relocation>::new(usize::try_from(length.address)?);
-                    dynasm!(code; .arch aarch64; mov w1, size + 3);
-                    edits.push(edit(image, length.address, code.finalize()?, step)?);
+                    let word = aarch64::assemble(
+                        Arm::MOV,
+                        &[Reg::W1.into(), (size + 3).into()],
+                        length.ip(),
+                    )?;
+                    edits.push(edit(image, length.ip(), word.to_le_bytes().to_vec(), step)?);
                 }
             }
         }
@@ -425,23 +405,13 @@ fn call(
             encode(image, call, step)
         }
         Architecture::Aarch64 => {
-            let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-            for (index, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                let Ok(instruction) = exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes))
-                else {
-                    continue;
-                };
-                let address = function.start + index as u64 * 4;
-                if instruction.branch().kind == BranchKind::DirectCall
-                    && label(&instruction, address) == Some(short)
-                {
-                    let mut code =
-                        VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
-                    dynasm!(code; .arch aarch64; bl extern target as usize);
-                    return edit(image, address, code.finalize()?, step);
-                }
-            }
-            Err("找不到时间格式调用".into())
+            let (address, _) = image
+                .calls(function)?
+                .into_iter()
+                .find(|&(_, t)| t == short)
+                .ok_or("找不到时间格式调用")?;
+            let word = aarch64::assemble(Arm::BL, &[Operand::Address(target)], address)?;
+            edit(image, address, word.to_le_bytes().to_vec(), step)
         }
         _ => Err("无法分析该架构的时间格式".into()),
     }

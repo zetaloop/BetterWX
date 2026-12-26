@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::arm64;
+use crate::image::arm64::{self, Op};
 use object::read::macho::{FatArch, MachOFatFile32};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,10 +31,10 @@ fn callbacks(
     }
     let mut stored = BTreeSet::new();
     if image.architecture() == object::Architecture::Aarch64 {
-        use exarmo_aarch64::{Mnemonic, Reg};
+        use niceasm::aarch64::{Mnemonic, RegisterClass};
         let body = arm64::instructions(image, function)?;
         for (i, op) in body.iter().enumerate() {
-            if !matches!(op.mnemonic(), Mnemonic::Str | Mnemonic::Stp) {
+            if !matches!(op.mnemonic(), Mnemonic::STR | Mnemonic::STP) {
                 continue;
             }
             let Some(memory) = op.memory() else { continue };
@@ -42,11 +42,11 @@ fn callbacks(
             {
                 continue;
             }
-            for n in 0..if op.mnemonic() == Mnemonic::Stp { 2 } else { 1 } {
+            for n in 0..if op.mnemonic() == Mnemonic::STP { 2 } else { 1 } {
                 if let Some(address) = op
                     .register(n)
-                    .filter(|r| matches!(r, Reg::X(_)))
-                    .and_then(|r| blocks::arm_address(image, &body[..i], r.num()))
+                    .filter(|r| r.class() == RegisterClass::X)
+                    .and_then(|r| blocks::arm_address(image, &body[..i], r.number()))
                 {
                     stored.insert(address);
                 }

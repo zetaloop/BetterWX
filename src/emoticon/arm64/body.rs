@@ -1,11 +1,12 @@
 use super::*;
-use crate::image::arm64::{Assembler, Op, instructions};
+use crate::image::arm64::{Assembler, instructions};
+use niceasm::aarch64::Record;
 use std::collections::BTreeMap;
 
 pub(super) struct Body<'a, 'b> {
     image: &'a Image<'b>,
     f: Range<u64>,
-    pub ops: Vec<Op>,
+    pub ops: Vec<Record>,
     changes: BTreeMap<usize, (usize, Vec<u32>)>,
 }
 impl<'a, 'b> Body<'a, 'b> {
@@ -45,7 +46,7 @@ impl<'a, 'b> Body<'a, 'b> {
         let mut raw = Vec::new();
         let mut i = 0;
         while i < self.ops.len() {
-            let a = self.ops[i].address;
+            let a = self.ops[i].ip();
             let pc = self.f.start + raw.len() as u64 * 4;
             map.insert(a, pc);
             if let Some((end, words)) = self.changes.get(&i) {
@@ -54,7 +55,7 @@ impl<'a, 'b> Body<'a, 'b> {
                 }
                 i = *end;
             } else {
-                raw.push((a, self.ops[i].word, None));
+                raw.push((a, self.ops[i].word(), None));
                 i += 1;
             }
         }

@@ -1,19 +1,11 @@
 use super::*;
 use crate::image::arm64::{Assembler, Op, instructions, patch, value};
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic};
+use niceasm::aarch64::{FlowKind, Mnemonic, Record};
 use std::collections::BTreeSet;
 
-fn direct(op: &Op) -> Option<u64> {
-    (op.branch().kind == BranchKind::DirectCall)
-        .then(|| op.branch().target)
-        .flatten()
-}
-fn reg(op: &Op, n: usize) -> Option<u8> {
-    op.register(n).map(|r| r.num())
-}
-fn position(body: &[Op], address: u64) -> Result<usize> {
-    body.binary_search_by_key(&address, |i| i.address)
+fn position(body: &[Record], address: u64) -> Result<usize> {
+    body.binary_search_by_key(&address, |i| i.ip())
         .map_err(|_| "找不到预览指令".into())
 }
 #[allow(clippy::useless_conversion)]
@@ -28,7 +20,7 @@ pub(super) fn preview(
     let at = unique(
         b.iter()
             .enumerate()
-            .filter_map(|(i, op)| (direct(op) == Some(loader)).then_some(i))
+            .filter_map(|(i, op)| (op.call_target() == Some(loader)).then_some(i))
             .collect(),
         "图片预览对象构造",
     )?;
@@ -36,24 +28,24 @@ pub(super) fn preview(
         .iter()
         .enumerate()
         .skip(at + 1)
-        .find_map(|(i, op)| Some((i, direct(op)?)))
+        .find_map(|(i, op)| Some((i, op.call_target()?)))
         .ok_or("找不到预览绑定")?;
     let ty = unique(
         b[..at]
             .iter()
             .enumerate()
             .filter_map(|(i, op)| {
-                let t = direct(op)?;
+                let t = op.call_target()?;
                 let r = image.function(t).ok()??;
                 let ib = instructions(image, &r).ok()?;
                 let mut fields = ib
                     .iter()
-                    .take_while(|op| direct(op).is_none())
+                    .take_while(|op| op.call_target().is_none())
                     .filter_map(|op| {
                         let slot = op.memory()?;
-                        (op.mnemonic() == Mnemonic::Str
-                            && op.word >> 22 == 0x2e4
-                            && reg(op, 0) == Some(1)
+                        (op.mnemonic() == Mnemonic::STR
+                            && op.word() >> 22 == 0x2e4
+                            && op.reg(0) == Some(1)
                             && slot.base == 0)
                             .then_some(slot.offset)
                     });
@@ -69,11 +61,11 @@ pub(super) fn preview(
         if !ib
             .iter()
             .enumerate()
-            .any(|(i, op)| direct(op) == Some(type_fn) && value(&ib, i, 1) == Some(3))
+            .any(|(i, op)| op.call_target() == Some(type_fn) && value(&ib, i, 1) == Some(3))
         {
             continue;
         }
-        for target in ib.iter().filter_map(direct) {
+        for target in ib.iter().filter_map(Op::call_target) {
             let Some(range) = image.function(target)? else {
                 continue;
             };
@@ -84,13 +76,13 @@ pub(super) fn preview(
             if method.first().is_some_and(|op| {
                 op.memory().is_some_and(|s| {
                     s.base == 1
-                        && ((op.mnemonic() == Mnemonic::Ldr && s.offset == 8)
-                            || (op.mnemonic() == Mnemonic::Ldp && s.offset == 0))
+                        && ((op.mnemonic() == Mnemonic::LDR && s.offset == 8)
+                            || (op.mnemonic() == Mnemonic::LDP && s.offset == 0))
                 })
             }) && method.windows(2).any(|w| {
-                w[0].mnemonic() == Mnemonic::Ldr
-                    && ((w[1].mnemonic() == Mnemonic::Str && w[1].word >> 22 == 0xf6)
-                        || w[1].mnemonic() == Mnemonic::Stp)
+                w[0].mnemonic() == Mnemonic::LDR
+                    && ((w[1].mnemonic() == Mnemonic::STR && w[1].word() >> 22 == 0xf6)
+                        || w[1].mnemonic() == Mnemonic::STP)
                     && w[0].memory().zip(w[1].memory()).is_some_and(|(a, b)| {
                         a.base == 0 && b.base == 0 && a.offset == b.offset + 8
                     })
@@ -130,10 +122,10 @@ pub(super) fn preview(
         .rev()
         .find_map(|(i, op)| {
             let s = op.memory()?;
-            (op.mnemonic() == Mnemonic::Ldr
-                && reg(op, 0) == Some(8)
+            (op.mnemonic() == Mnemonic::LDR
+                && op.reg(0) == Some(8)
                 && s.offset == 8
-                && b[i + 1].word == 0x71000d1f)
+                && b[i + 1].word() == 0x71000d1f)
                 .then_some((i, s.base))
         })
         .ok_or("找不到预览分类的消息字段")?;
@@ -141,21 +133,21 @@ pub(super) fn preview(
         .iter()
         .find_map(|op| {
             (op.mnemonic() == Mnemonic::B
-                && op.branch().kind == BranchKind::Direct
+                && op.instruction().flow().kind == FlowKind::DirectJump
                 && op.condition().is_none())
-            .then(|| op.branch().target)
+            .then(|| op.instruction().branch_target())
             .flatten()
         })
         .ok_or("找不到预览类型参数")?;
     let finish = position(&b, finish)?;
     if !b[begin..finish]
         .iter()
-        .any(|op| op.mnemonic() == Mnemonic::Ccmp)
-        || b[finish - 1].mnemonic() != Mnemonic::Cset
+        .any(|op| op.mnemonic() == Mnemonic::CCMP)
+        || b[finish - 1].mnemonic() != Mnemonic::CSET
     {
         return Err("预览类型计算不符".into());
     }
-    let mut c = Assembler::new(b[begin].address as usize);
+    let mut c = Assembler::new(b[begin].ip() as usize);
     dynasm!(c; .arch aarch64
         ; ldp w8, w9, [X(msg), 8]
         ; sub w10, w8, 43
@@ -171,53 +163,56 @@ pub(super) fn preview(
         ; mov w10, 3
         ; csel w1, w10, w1, eq
     );
-    let mut out = vec![patch(image, b[begin].address..b[finish].address, c)?];
+    let mut out = vec![patch(image, b[begin].ip()..b[finish].ip(), c)?];
     let (from, to) = (
         b[at + 1].memory().ok_or("缺少结果读取")?,
         b[at + 2].memory().ok_or("缺少结果保存")?,
     );
-    if b[at + 1].mnemonic() != Mnemonic::Ldr
-        || b[at + 2].mnemonic() != Mnemonic::Str
-        || reg(&b[at + 1], 0) != reg(&b[at + 2], 0)
+    if b[at + 1].mnemonic() != Mnemonic::LDR
+        || b[at + 2].mnemonic() != Mnemonic::STR
+        || b[at + 1].reg(0) != b[at + 2].reg(0)
         || from.base != 31
         || to.base != 31
-        || b[at + 3].mnemonic() != Mnemonic::Stp
+        || b[at + 3].mnemonic() != Mnemonic::STP
         || b[at + 3]
             .memory()
             .is_none_or(|s| s.base != 31 || s.offset != from.offset)
-        || reg(&b[at + 3], 0) != Some(31)
-        || reg(&b[at + 3], 1) != Some(31)
+        || b[at + 3].reg(0) != Some(31)
+        || b[at + 3].reg(1) != Some(31)
     {
         return Err("预览结果移动不符".into());
     }
     let outarg = crate::image::arm64::argument(&b, at, 8)?;
-    let mut c = Assembler::new(b[outarg].address as usize);
+    let mut c = Assembler::new(b[outarg].ip() as usize);
     to.address(&mut c, 8);
-    out.push(patch(image, b[outarg].address..b[outarg].address + 4, c)?);
+    out.push(patch(image, b[outarg].ip()..b[outarg].ip() + 4, c)?);
     out.push(patch(
         image,
-        b[at + 1].address..b[at + 3].address,
-        Assembler::new(b[at + 1].address as usize),
+        b[at + 1].ip()..b[at + 3].ip(),
+        Assembler::new(b[at + 1].ip() as usize),
     )?);
-    let item = reg(&b[bind - 1], 1).ok_or("缺少预览条目寄存器")?;
+    let item = b[bind - 1].reg(1).ok_or("缺少预览条目寄存器")?;
     let cleanup = unique(
         b.windows(2)
             .enumerate()
             .skip(bind)
             .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::Ldr
+                (w[0].mnemonic() == Mnemonic::LDR
                     && w[0]
                         .memory()
                         .is_some_and(|s| s.base == from.base && s.offset == from.offset + 8)
-                    && w[1].mnemonic() == Mnemonic::Cbz
-                    && reg(&w[0], 0) == reg(&w[1], 0))
+                    && w[1].mnemonic() == Mnemonic::CBZ
+                    && w[0].reg(0) == w[1].reg(0))
                 .then_some(i)
             })
             .collect(),
         "已移动结果的清理",
     )?;
-    let start = b[cleanup].address;
-    let end = b[cleanup + 1].branch().target.ok_or("找不到预览清理结束")?;
+    let start = b[cleanup].ip();
+    let end = b[cleanup + 1]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到预览清理结束")?;
     let build = start + 4;
     let bind_entry = start + 24;
     let mut c = Assembler::new(start as usize);
@@ -229,7 +224,7 @@ pub(super) fn preview(
         ; mov x0, X(msg
     );b extern info as usize;ldr w9,[x0,kind as u32];cmp w9,3;b.ne extern binding as usize;b extern setter as usize);
     out.push(patch(image, start..end, c)?);
-    for (pc, to) in [(b[at].address, build), (b[bind].address, bind_entry)] {
+    for (pc, to) in [(b[at].ip(), build), (b[bind].ip(), bind_entry)] {
         out.push(crate::image::arm64::call_patch(image, pc, to)?);
     }
     Ok(out)
@@ -267,7 +262,7 @@ pub(super) fn click(
         db.windows(2)
             .enumerate()
             .filter_map(|(i, w)| {
-                (w[0].word == 0x7100281f && w[1].word & 0xff00001f == 0x54000000).then_some(i)
+                (w[0].word() == 0x7100281f && w[1].word() & 0xff00001f == 0x54000000).then_some(i)
             })
             .collect(),
         "图片分派条件",
@@ -277,25 +272,26 @@ pub(super) fn click(
         .ok_or("预览分派缺少类型读取")?;
     let slot = first[1]
         .memory()
-        .filter(|_| first[0].mnemonic() == Mnemonic::Ldr && first[3].mnemonic() == Mnemonic::Blr)
+        .filter(|_| first[0].mnemonic() == Mnemonic::LDR && first[3].mnemonic() == Mnemonic::BLR)
         .ok_or("预览类型虚调用")?
         .offset;
     let getter = pointed(image, vt + slot as u64)?;
     let code = instructions(image, &image.function(getter)?.ok_or("预览类型读取")?)?;
     let kind = unique(
         code.iter()
-            .filter(|op| {
-                op.mnemonic() == Mnemonic::Ldr && op.register(0).is_some_and(|r| r.num() == 0)
-            })
+            .filter(|op| op.mnemonic() == Mnemonic::LDR && op.reg(0) == Some(0))
             .filter_map(|op| op.memory().filter(|s| s.base == 0).map(|s| s.offset))
             .collect(),
         "聊天项显示类型",
     )?;
-    let accepted = db[ref_button + 1].branch().target.ok_or("图片分派目标")?;
-    let start = first[0].address;
+    let accepted = db[ref_button + 1]
+        .instruction()
+        .branch_target()
+        .ok_or("图片分派目标")?;
+    let start = first[0].ip();
     if !db
         .windows(2)
-        .any(|w| w[0].word == 0x7100681f && w[1].branch().target == Some(start))
+        .any(|w| w[0].word() == 0x7100681f && w[1].instruction().branch_target() == Some(start))
     {
         return Err("预览类型没有沿用上一判断结果".into());
     }
@@ -304,7 +300,7 @@ pub(super) fn click(
         ; cmp w0, 22
         ; b.eq extern accepted as usize
     );
-    out.push(patch(image, start..db[ref_button].address, c)?);
+    out.push(patch(image, start..db[ref_button].ip(), c)?);
     let range = image.function(handler)?.ok_or("找不到图片点击函数")?;
     let b = instructions(image, &range)?;
     let dispatch = unique(
@@ -321,20 +317,20 @@ pub(super) fn click(
             .enumerate()
             .filter_map(|(i, w)| {
                 (w[0].memory().is_some_and(|s| s.offset == dispatch as i64)
-                    && w[0].mnemonic() == Mnemonic::Ldr
-                    && w[3].mnemonic() == Mnemonic::Blr
+                    && w[0].mnemonic() == Mnemonic::LDR
+                    && w[3].mnemonic() == Mnemonic::BLR
                     && w[0].register(0) == w[3].register(0)
-                    && w[1].mnemonic() == Mnemonic::Mov
-                    && w[1].register(0).is_some_and(|r| r.num() == 1))
+                    && w[1].mnemonic() == Mnemonic::MOV
+                    && w[1].reg(0) == Some(1))
                 .then_some(i + 3)
             })
             .collect(),
         "点击预览分派",
     )?;
-    let this = b[i - 2].register(1).ok_or("聊天项接收者")?.num();
+    let this = b[i - 2].reg(1).ok_or("聊天项接收者")?;
     let report = b[i + 1..]
         .iter()
-        .position(|op| op.branch().kind == BranchKind::DirectCall)
+        .position(|op| op.call_target().is_some())
         .ok_or("找不到图片查看记录")?
         + i
         + 1;
@@ -342,27 +338,33 @@ pub(super) fn click(
     if ctor.iter().any(|op| {
         !matches!(
             op.mnemonic(),
-            Mnemonic::Mov
-                | Mnemonic::Movk
-                | Mnemonic::Strb
-                | Mnemonic::Str
-                | Mnemonic::Ldr
-                | Mnemonic::Stur
-                | Mnemonic::Add
-                | Mnemonic::Sub
+            Mnemonic::MOV
+                | Mnemonic::MOVK
+                | Mnemonic::STRB
+                | Mnemonic::STR
+                | Mnemonic::LDR
+                | Mnemonic::STUR
+                | Mnemonic::ADD
+                | Mnemonic::SUB
         )
     }) {
         return Err("图片点击参数包含相对寻址".into());
     }
     let string = crate::image::arm64::pointer(&b, report, 0)?;
-    let after = b[report + 2].branch().target.ok_or("缺少图片记录清理")?;
+    let after = b[report + 2]
+        .instruction()
+        .branch_target()
+        .ok_or("缺少图片记录清理")?;
     let k = (after - range.start) as usize / 4;
-    let release = b[k - 1].branch().target.ok_or("缺少图片记录释放")?;
-    if b[report + 1].mnemonic() != Mnemonic::Ldrsb
+    let release = b[k - 1]
+        .instruction()
+        .branch_target()
+        .ok_or("缺少图片记录释放")?;
+    if b[report + 1].mnemonic() != Mnemonic::LDRSB
         || b[report + 1]
             .memory()
             .is_none_or(|s| s.base != string.base || s.offset != string.offset + 23)
-        || b[report + 2].mnemonic() != Mnemonic::Tbz
+        || b[report + 2].mnemonic() != Mnemonic::TBZ
     {
         return Err("图片查看记录并非字符串清理".into());
     }
@@ -376,7 +378,7 @@ pub(super) fn click(
         }
         let ib = instructions(image, &r)?;
         if ib.first().is_some_and(|op| {
-            op.mnemonic() == Mnemonic::Ldrsb
+            op.mnemonic() == Mnemonic::LDRSB
                 && op.memory().is_some_and(|s| s.base == 0 && s.offset == 23)
         }) && image.calls(&r)?.iter().map(|(_, a)| *a).eq([release])
         {
@@ -386,15 +388,15 @@ pub(super) fn click(
     let drop = unique(drops.into_iter().collect(), "原生字符串析构")?;
     let ep = b[..i]
         .iter()
-        .filter(|op| op.mnemonic() == Mnemonic::Tbnz)
-        .filter_map(|op| op.branch().target)
+        .filter(|op| op.mnemonic() == Mnemonic::TBNZ)
+        .filter_map(|op| op.instruction().branch_target())
         .find(|t| {
             *t > after
                 && b.get((t - range.start) as usize / 4)
-                    .is_some_and(|op| op.mnemonic() == Mnemonic::Ldur)
+                    .is_some_and(|op| op.mnemonic() == Mnemonic::LDUR)
         })
         .ok_or("找不到点击返回检查")?;
-    let start = b[i + 1].address;
+    let start = b[i + 1].ip();
     let mut c = Assembler::new(start as usize);
     dynasm!(c; .arch aarch64
         ; ldr w8, [X(this), kind as u32]
@@ -402,9 +404,12 @@ pub(super) fn click(
         ; b.eq extern ep as usize
     );
     for op in ctor {
-        c.push_u32(op.word);
+        c.push_u32(op.word());
     }
-    let target = b[report].branch().target.ok_or("找不到图片查看记录")?;
+    let target = b[report]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到图片查看记录")?;
     dynasm!(c; .arch aarch64; bl extern target as usize);
     string.address(&mut c, 0);
     dynasm!(c; .arch aarch64; bl extern drop as usize);
@@ -412,7 +417,7 @@ pub(super) fn click(
     let sites = image.exception_sites(range.start)?;
     let s = sites
         .iter()
-        .position(|s| s.range.contains(&b[report].address) && s.landing != 0)
+        .position(|s| s.range.contains(&b[report].ip()) && s.landing != 0)
         .ok_or("找不到图片记录异常范围")?;
     let (log, rest) = (&sites[s], sites.get(s + 1).ok_or("找不到点击清理异常范围")?);
     if rest.range.start != log.range.end

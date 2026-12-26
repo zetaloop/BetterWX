@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use exarmo_aarch64::{BranchKind, Mnemonic, Operand, Reg};
+use super::arm64::Op;
+use niceasm::aarch64::{Mnemonic, Record, RegisterClass};
 
 use super::{Image, Symbols, arm64};
 use crate::Result;
@@ -177,12 +178,8 @@ pub fn import(imports: &Symbols, stubs: &Range<u64>, name: &str, stub: bool) -> 
     }
 }
 
-pub fn arm_selector(image: &Image<'_>, body: &[arm64::Op], index: usize, send: u64) -> Option<u64> {
-    let call = body.get(index)?.branch();
-    if call.kind != BranchKind::DirectCall {
-        return None;
-    }
-    let target = call.target?;
+pub fn arm_selector(image: &Image<'_>, body: &[Record], index: usize, send: u64) -> Option<u64> {
+    let target = body.get(index)?.call_target()?;
     if target == send {
         return arm_pointer(&body[..index], 1);
     }
@@ -200,29 +197,26 @@ pub fn arm_selector(image: &Image<'_>, body: &[arm64::Op], index: usize, send: u
     )
 }
 
-pub fn arm_pointer(body: &[arm64::Op], register: u8) -> Option<u64> {
+pub fn arm_pointer(body: &[Record], register: u8) -> Option<u64> {
     let index = arm64::argument(body, body.len(), register).ok()?;
     let load = body[index];
-    if load.mnemonic() == Mnemonic::Mov
-        && matches!(load.register(0), Some(Reg::X(_)))
-        && matches!(load.register(1), Some(Reg::X(_)))
+    if load.mnemonic() == Mnemonic::MOV
+        && load
+            .register(0)
+            .is_some_and(|r| r.class() == RegisterClass::X)
+        && load
+            .register(1)
+            .is_some_and(|r| r.class() == RegisterClass::X)
     {
-        return arm_pointer(&body[..index], load.register(1)?.num());
+        return arm_pointer(&body[..index], load.reg(1)?);
     }
-    if load.mnemonic() != Mnemonic::Ldr {
+    if load.mnemonic() != Mnemonic::LDR {
         return None;
     }
     let slot = load.memory()?;
     let page = body[arm64::argument(body, index, slot.base).ok()?];
-    if page.mnemonic() != Mnemonic::Adrp {
+    if page.mnemonic() != Mnemonic::ADRP {
         return None;
     }
-    page.instruction.operands().iter().find_map(|operand| {
-        if let Operand::Label { offset, pc } = operand {
-            pc.target(page.address, *offset, 64)
-                .checked_add_signed(slot.offset)
-        } else {
-            None
-        }
-    })
+    page.label()?.checked_add_signed(slot.offset)
 }

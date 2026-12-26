@@ -245,52 +245,50 @@ impl Dispatch<'_> {
         root: &Range<u64>,
         site: u64,
     ) -> Result<(Range<u64>, Vec<u8>, Vec<u8>)> {
-        use crate::image::arm64::{Assembler, instructions, value};
+        use crate::image::arm64::{Assembler, Op, instructions, value};
         use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-        use exarmo_aarch64::{BranchKind, Mnemonic};
+        use niceasm::aarch64::Mnemonic;
         let body = instructions(image, root)?;
         let i = ((site - root.start) / 4 + 1) as usize;
         let test = body[i];
-        if test.mnemonic() != Mnemonic::Tbz
-            || test.register(0).is_none_or(|r| r.num() != 0)
-            || test.word >> 19 & 31 != 0
+        if test.mnemonic() != Mnemonic::TBZ || test.reg(0) != Some(0) || test.word() >> 19 & 31 != 0
         {
             return Err("无法识别实例锁的成功与转发分支".into());
         }
-        let to = test.branch().target.ok_or("找不到启动参数转发")?;
+        let to = test
+            .instruction()
+            .branch_target()
+            .ok_or("找不到启动参数转发")?;
         let f = ((to - root.start) / 4) as usize;
         let [get, payload, send, result, exit] = body
             .get(f..)
             .and_then(|s| s.first_chunk::<5>())
             .ok_or("找不到启动参数处理")?;
-        if get.branch().kind != BranchKind::DirectCall
-            || payload.mnemonic() != Mnemonic::Mov
-            || payload.register(0).is_none_or(|r| r.num() != 1)
-            || payload.register(1).is_none_or(|r| r.num() != 19)
-            || send.branch().kind != BranchKind::DirectCall
-            || result.register(0).is_none_or(|r| r.num() != 20)
+        let get = get.call_target().ok_or("找不到启动参数读取调用")?;
+        let send = send.call_target().ok_or("找不到启动参数转发调用")?;
+        if payload.mnemonic() != Mnemonic::MOV
+            || payload.reg(0) != Some(1)
+            || payload.reg(1) != Some(19)
+            || result.reg(0) != Some(20)
             || value(&body, f + 4, 20) != Some(0)
             || exit.mnemonic() != Mnemonic::B
             || !body[..i].iter().any(|op| {
-                op.mnemonic() == Mnemonic::Stp
-                    && op.register(0).is_some_and(|r| r.num() == 22)
-                    && op.register(1).is_some_and(|r| r.num() == 21)
+                op.mnemonic() == Mnemonic::STP && op.reg(0) == Some(22) && op.reg(1) == Some(21)
             })
         {
             return Err("无法识别启动参数转发与返回值".into());
         }
         let end = exit
-            .branch()
-            .target
-            .filter(|a| (exit.address..root.end).contains(a))
+            .instruction()
+            .branch_target()
+            .filter(|a| (exit.ip()..root.end).contains(a))
             .ok_or("找不到启动分派收尾")?;
-        let address = test.address;
+        let address = test.ip();
         let mut c = Assembler::new(address as usize);
         let file = self.lock.file;
         let marker = self.marker;
         let field = u32::try_from(self.lock.descriptor)?;
-        let get = get.branch().target.unwrap();
-        let (initialize, post) = self.handoff(image, send.branch().target.unwrap())?;
+        let (initialize, post) = self.handoff(image, send)?;
         dynasm!(c;.arch aarch64
             ; tbnz w0,0,>accepted
             ; adrp x21,extern (file&!4095) as usize; add x21,x21,(file&4095) as u32

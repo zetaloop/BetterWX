@@ -1,8 +1,8 @@
 use super::body::Body;
 use super::*;
-use crate::image::arm64::{argument, instructions, pointer, value};
+use crate::image::arm64::{Op, argument, instructions, pointer, value};
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic};
+use niceasm::aarch64::Mnemonic;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn menu_api(
@@ -17,8 +17,7 @@ pub(super) fn menu_api(
         b.iter()
             .enumerate()
             .filter_map(|(i, op)| {
-                (op.branch().kind == BranchKind::DirectCall && value(&b, i, 1) == Some(0x3f0))
-                    .then_some(i)
+                (op.call_target().is_some() && value(&b, i, 1) == Some(0x3f0)).then_some(i)
             })
             .collect(),
         "文件复制菜单",
@@ -26,27 +25,26 @@ pub(super) fn menu_api(
     let role = b[..append]
         .iter()
         .rposition(|op| {
-            op.mnemonic() == Mnemonic::Str
-                && op.register(0).is_some_and(|r| r.num() == 8)
+            op.mnemonic() == Mnemonic::STR
+                && op.reg(0) == Some(8)
                 && op.memory().is_some_and(|s| s.base == 31)
         })
         .unwrap_or(append);
     let mut labels = Vec::new();
     for (i, w) in b[..role].windows(2).enumerate() {
-        if w[0].branch().kind == BranchKind::DirectCall
-            && w[1].mnemonic() == Mnemonic::Cbz
-            && w[1].word >> 31 == 1
-            && w[1].register(0).is_some_and(|r| r.num() == 0)
+        if let Some(target) = w[0].call_target()
+            && w[1].mnemonic() == Mnemonic::CBZ
+            && w[1].word() >> 31 == 1
+            && w[1].reg(0) == Some(0)
         {
-            labels.push((i, w[0].branch().target.unwrap()));
+            labels.push((i, target));
         }
     }
     let (text_i, text) = unique(labels, "复制菜单标题")?;
     let blocked = b[..text_i]
         .iter()
         .rev()
-        .find(|op| op.branch().kind == BranchKind::DirectCall)
-        .and_then(|op| op.branch().target)
+        .find_map(Op::call_target)
         .ok_or("缺少复制条件")?;
     if !image.addresses(file)?.contains(&table) {
         return Err("缺少文件菜单复制回调".into());
@@ -64,13 +62,10 @@ pub(super) fn menu_api(
     let rb = instructions(image, &image.function(reader)?.ok_or("缺少缓存读取")?)?;
     let mut flags: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for (i, op) in rb.iter().enumerate() {
-        if op.branch().kind == BranchKind::DirectCall
+        if let Some(target) = op.call_target()
             && let Some(v @ 0..=1) = value(&rb, i, 1)
         {
-            flags
-                .entry(op.branch().target.unwrap())
-                .or_default()
-                .insert(v);
+            flags.entry(target).or_default().insert(v);
         }
     }
     let cache = unique(
@@ -94,10 +89,10 @@ pub(super) fn menu_api(
             }
             let b = instructions(image, &r)?;
             if b.iter()
-                .filter(|op| op.branch().target == Some(cache))
+                .filter(|op| op.instruction().branch_target() == Some(cache))
                 .count()
                 == 1
-                && b.iter().any(|op| op.mnemonic() == Mnemonic::Blr)
+                && b.iter().any(|op| op.mnemonic() == Mnemonic::BLR)
             {
                 paths.insert(t);
             }
@@ -137,9 +132,9 @@ pub(super) fn menu(
     let context = calls
         .iter()
         .find(|(p, _)| {
-            *p > b[parent].address
+            *p > b[parent].ip()
                 && argument(b, idx(*p), 0).is_ok_and(|j| {
-                    b[j].mnemonic() == Mnemonic::Ldr
+                    b[j].mnemonic() == Mnemonic::LDR
                         && b[j].memory().is_some_and(|s| s.base == 20 && s.offset == 0)
                 })
         })
@@ -148,22 +143,26 @@ pub(super) fn menu(
     let end = argument(b, ci, 0)?;
     let first = b[..parent]
         .iter()
-        .rposition(|op| op.branch().target.is_some_and(|t| t > b[ci].address))
+        .rposition(|op| {
+            op.instruction()
+                .branch_target()
+                .is_some_and(|t| t > b[ci].ip())
+        })
         .ok_or("缺少菜单入口判断")?
         + 1;
-    let ep = idx(b[first - 1].branch().target.unwrap());
+    let ep = idx(b[first - 1].instruction().branch_target().unwrap());
     if b[first..parent]
         .iter()
-        .all(|op| op.mnemonic() != Mnemonic::Ldadd)
+        .all(|op| op.mnemonic() != Mnemonic::LDADD)
         || b[parent + 1..end]
             .iter()
-            .all(|op| op.mnemonic() != Mnemonic::Ldaddal)
+            .all(|op| op.mnemonic() != Mnemonic::LDADDAL)
     {
         return Err("继承菜单引用关系不符".into());
     }
     let entry = b[..first]
         .iter()
-        .position(|op| op.word == 0xaa0203f5)
+        .position(|op| op.word() == 0xaa0203f5)
         .ok_or("缺少继承菜单第三参数")?;
     let info = b[ci + 1]
         .memory()
@@ -171,11 +170,11 @@ pub(super) fn menu(
         .ok_or("贴图信息位置")?;
     let fav = calls
         .iter()
-        .find(|(p, _)| *p > b[ci].address)
+        .find(|(p, _)| *p > b[ci].ip())
         .ok_or("缺少收藏条件")?;
     let arg = argument(b, idx(fav.0), 0)?;
     let add = b[arg];
-    if add.mnemonic() != Mnemonic::Add || add.register(1).is_none_or(|r| r.num() != 19) {
+    if add.mnemonic() != Mnemonic::ADD || add.reg(1) != Some(19) {
         return Err("缺少收藏条件消息参数".into());
     }
     let append = unique(
@@ -194,7 +193,7 @@ pub(super) fn menu(
             .windows(2)
             .enumerate()
             .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::Mov
+                (w[0].mnemonic() == Mnemonic::MOV
                     && w[1].memory() == Some(role_slot)
                     && value(b, i + 1, 8) == Some(11))
                 .then_some(i)
@@ -207,9 +206,9 @@ pub(super) fn menu(
             .iter()
             .enumerate()
             .filter_map(|(i, op)| {
-                (op.mnemonic() == Mnemonic::Stp
+                (op.mnemonic() == Mnemonic::STP
                     && op.memory() == Some(callback)
-                    && op.register(0).is_some_and(|r| r.num() == 8))
+                    && op.reg(0) == Some(8))
                 .then_some(i + role)
             })
             .collect(),
@@ -220,20 +219,20 @@ pub(super) fn menu(
         .enumerate()
         .rev()
         .find(|(_, w)| {
-            w[0].branch().kind == BranchKind::DirectCall
-                && w[1].mnemonic() == Mnemonic::Cbz
-                && w[1].register(0).is_some_and(|r| r.num() == 0)
-                && w[1].word >> 31 == 1
+            w[0].call_target().is_some()
+                && w[1].mnemonic() == Mnemonic::CBZ
+                && w[1].reg(0) == Some(0)
+                && w[1].word() >> 31 == 1
         })
         .map(|(i, _)| i)
         .ok_or("缺少收藏菜单标题")?;
-    let fav_text = b[text].branch().target.unwrap();
-    let orig_fav = b[idx(fav.0)].address;
-    let orig_text = b[text].address;
+    let fav_text = b[text].instruction().branch_target().unwrap();
+    let orig_fav = b[idx(fav.0)].ip();
+    let orig_text = b[text].ip();
     let mut mark = out.code();
     dynasm!(mark; .arch aarch64; mov w22, 11);
     let mut avail = out.code();
-    avail.push_u32(add.word);
+    avail.push_u32(add.word());
     dynasm!(avail; .arch aarch64
         ; bl extern blocked as usize
         ; tbnz w0, 0, >favorite
@@ -254,7 +253,7 @@ pub(super) fn menu(
         ; favorite:
         ; mov w22, 11
     );
-    avail.push_u32(add.word);
+    avail.push_u32(add.word());
     let mut label = out.code();
     dynasm!(label; .arch aarch64
         ; cmp w22, 1
@@ -279,7 +278,7 @@ pub(super) fn menu(
         ; add x8, x8, (tab&0xfff)as u32
         ; done:
     );
-    closure.push_u32(b[table_store].word);
+    closure.push_u32(b[table_store].word());
     let mut act = out.code();
     dynasm!(act; .arch aarch64
         ; cmp w22, 1
@@ -293,24 +292,25 @@ pub(super) fn menu(
         ; b.ne >done
         ; mov w22, 11
     );
-    repeat.push_u32(add.word);
+    repeat.push_u32(add.word());
     dynasm!(repeat; .arch aarch64
         ; b extern orig_fav as usize
         ; done:
     );
-    repeat.push_u32(b[ep].word);
+    repeat.push_u32(b[ep].word());
     let mut removals = vec![];
     for (i, w) in b[..ep].windows(6).enumerate() {
-        if w[0].mnemonic() != Mnemonic::Ldrsb
-            || w[1].mnemonic() != Mnemonic::Tbz
-            || (w[1].branch().target != Some(w[5].address + 4)
+        if w[0].mnemonic() != Mnemonic::LDRSB
+            || w[1].mnemonic() != Mnemonic::TBZ
+            || (w[1].instruction().branch_target() != Some(w[5].ip() + 4)
                 && !b.get(i + 6).is_some_and(|j| {
-                    j.mnemonic() == Mnemonic::B && j.branch().target == w[1].branch().target
+                    j.mnemonic() == Mnemonic::B
+                        && j.instruction().branch_target() == w[1].instruction().branch_target()
                 }))
-            || w[2].mnemonic() != Mnemonic::Ldr
-            || w[3].mnemonic() != Mnemonic::Ldr
-            || w[4].mnemonic() != Mnemonic::And
-            || w[5].branch().kind != BranchKind::DirectCall
+            || w[2].mnemonic() != Mnemonic::LDR
+            || w[3].mnemonic() != Mnemonic::LDR
+            || w[4].mnemonic() != Mnemonic::AND
+            || w[5].call_target().is_none()
         {
             continue;
         }
@@ -326,15 +326,15 @@ pub(super) fn menu(
         removals.push((i, 6, c));
     }
     for (i, w) in b[..text].windows(9).enumerate() {
-        if w[0].mnemonic() != Mnemonic::Ldrsb
-            || w[1].mnemonic() != Mnemonic::Tbz
-            || w[1].branch().target != Some(w[8].address + 4)
-            || w[2].mnemonic() != Mnemonic::Ldr
-            || w[3].mnemonic() != Mnemonic::Ldr
-            || w[4].mnemonic() != Mnemonic::And
-            || w[5].word != 0xaa0003f4
-            || w[7].branch().kind != BranchKind::DirectCall
-            || w[8].word != 0xaa1403e0
+        if w[0].mnemonic() != Mnemonic::LDRSB
+            || w[1].mnemonic() != Mnemonic::TBZ
+            || w[1].instruction().branch_target() != Some(w[8].ip() + 4)
+            || w[2].mnemonic() != Mnemonic::LDR
+            || w[3].mnemonic() != Mnemonic::LDR
+            || w[4].mnemonic() != Mnemonic::AND
+            || w[5].word() != 0xaa0003f4
+            || w[7].call_target().is_none()
+            || w[8].word() != 0xaa1403e0
         {
             continue;
         }
@@ -343,10 +343,10 @@ pub(super) fn menu(
             continue;
         }
         let mut c = out.code();
-        c.push_u32(w[5].word);
+        c.push_u32(w[5].word());
         slot.address(&mut c, 0);
         dynasm!(c; .arch aarch64; bl extern drop as usize);
-        c.push_u32(w[8].word);
+        c.push_u32(w[8].word());
         removals.push((i, 9, c));
     }
     for (i, n, c) in removals {

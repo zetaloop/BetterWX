@@ -138,10 +138,10 @@ impl Scan {
             Architecture::Aarch64 => {
                 let body = arm64::instructions(image, function)?;
                 for (i, op) in body.iter().enumerate() {
-                    if op.branch().kind == exarmo_aarch64::BranchKind::DirectCall
+                    if op.instruction().flow().kind == niceasm::FlowKind::DirectCall
                         && let Some(version) = arm64::value(&body, i, 0)
                         && let [Ok(tree), Ok(names), Ok(data)] =
-                            [1, 2, 3].map(|p| image.literal(function, op.address, p))
+                            [1, 2, 3].map(|p| image.literal(function, op.ip(), p))
                     {
                         register(version, tree, names, data)?;
                     }

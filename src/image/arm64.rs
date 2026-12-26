@@ -1,10 +1,9 @@
 use std::ops::Range;
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
-
-use exarmo_aarch64::{
-    Branch, BranchKind, Cond, Instruction, Mnemonic, Operand, Reg, Shift_Lsl0_Lsl12, Writeback,
-    operands::Offset,
+use niceasm::aarch64::{
+    Code, Condition, Decoder, FlowKind, Mnemonic, Offset, Operand, Record, Register, RegisterClass,
+    Storage, Writeback,
 };
 
 use super::Image;
@@ -15,128 +14,129 @@ pub(super) use analysis::{Analysis, analyze, literal};
 
 pub type Assembler = VecAssembler<Aarch64Relocation>;
 
-#[derive(Clone, Copy)]
-pub struct Op {
-    pub address: u64,
-    pub word: u32,
-    pub instruction: Instruction,
+pub trait Op {
+    fn mnemonic(&self) -> Mnemonic;
+    fn register(&self, index: usize) -> Option<Register>;
+    fn reg(&self, index: usize) -> Option<u8> {
+        self.register(index).map(Register::number)
+    }
+    fn call_target(&self) -> Option<u64>;
+    fn label(&self) -> Option<u64>;
+    fn condition(&self) -> Option<Condition>;
+    fn memory(&self) -> Option<Slot>;
+    fn adjustment(&self) -> Option<Slot>;
+    fn writes(&self, register: u8) -> bool;
 }
 
-impl Op {
-    pub fn mnemonic(self) -> Mnemonic {
-        self.instruction.mnemonic()
+impl Op for Record {
+    fn mnemonic(&self) -> Mnemonic {
+        self.instruction().preferred().mnemonic()
     }
 
-    pub fn register(self, index: usize) -> Option<Reg> {
-        match self.instruction.operands().get(index) {
-            Some(Operand::Reg(operand)) => Some(operand.reg),
+    fn register(&self, index: usize) -> Option<Register> {
+        match self.instruction().preferred().operand(index)? {
+            Operand::Register(r) => Some(r.register),
             _ => None,
         }
     }
 
-    pub fn branch(self) -> Branch {
-        self.instruction.at(self.address).branch()
+    fn call_target(&self) -> Option<u64> {
+        let inst = self.instruction();
+        if inst.flow().kind == FlowKind::DirectCall {
+            inst.branch_target()
+        } else {
+            None
+        }
     }
 
-    pub fn condition(self) -> Option<Cond> {
-        self.instruction.operands().iter().find_map(|operand| {
-            if let Operand::Cond(condition) = operand {
-                Some(*condition)
-            } else {
-                None
-            }
+    fn label(&self) -> Option<u64> {
+        self.instruction().operands().find_map(|op| match op {
+            Operand::Address(address) => Some(address),
+            _ => None,
         })
     }
 
-    pub fn memory(self) -> Option<Slot> {
-        self.instruction.operands().iter().find_map(|operand| {
-            let Operand::Mem(memory) = operand else {
+    fn condition(&self) -> Option<Condition> {
+        self.instruction()
+            .preferred()
+            .operands()
+            .find_map(|op| match op {
+                Operand::Condition(c) => Some(c),
+                _ => None,
+            })
+    }
+
+    fn memory(&self) -> Option<Slot> {
+        self.instruction().operands().find_map(|op| {
+            let Operand::Memory(m) = op else { return None };
+            let Offset::Immediate(offset) = m.offset else {
                 return None;
             };
-            if memory.writeback != Writeback::None {
-                return None;
-            }
-            let offset = match memory.offset {
-                Offset::None => 0,
-                Offset::Imm {
-                    value,
-                    mul_vl: false,
-                } => value,
-                _ => return None,
-            };
-            Some(Slot {
-                base: memory.base.num(),
-                offset,
+            (m.writeback == Writeback::None).then_some(Slot {
+                base: m.base.register.number(),
+                offset: offset.signed(),
             })
         })
     }
 
-    pub fn writes(self, register: u8) -> bool {
-        let branch = self.branch();
-        if matches!(
-            branch.kind,
-            BranchKind::DirectCall | BranchKind::IndirectCall
-        ) {
+    fn adjustment(&self) -> Option<Slot> {
+        let inst = self.instruction();
+        let subtract = match inst.code() {
+            Code::ADD_64_ADDSUB_IMM => false,
+            Code::SUB_64_ADDSUB_IMM => true,
+            _ => return None,
+        };
+        let offset = match inst.operand(2)? {
+            Operand::Immediate(n) => n as i64,
+            Operand::ShiftedImmediate(n) => (n.value() << n.shift.get()) as i64,
+            _ => return None,
+        };
+        Some(Slot {
+            base: self.reg(1)?,
+            offset: if subtract { -offset } else { offset },
+        })
+    }
+
+    fn writes(&self, register: u8) -> bool {
+        let inst = self.instruction();
+        if inst.flow().is_call() {
             return register < 19 || register == 30;
         }
-        if branch.kind != BranchKind::None
-            || matches!(
-                self.mnemonic(),
-                Mnemonic::Cmp
-                    | Mnemonic::Cmn
-                    | Mnemonic::Tst
-                    | Mnemonic::Ccmp
-                    | Mnemonic::Ccmn
-                    | Mnemonic::Str
-                    | Mnemonic::Strb
-                    | Mnemonic::Strh
-                    | Mnemonic::Stur
-                    | Mnemonic::Sturb
-                    | Mnemonic::Sturh
-                    | Mnemonic::Stp
-                    | Mnemonic::Stnp
-                    | Mnemonic::Stlr
-                    | Mnemonic::Stlrb
-                    | Mnemonic::Stlrh
-            )
-        {
-            return false;
-        }
-        let matches = |operand| {
-            matches!(
-                operand,
-                Some(Reg::W(_) | Reg::X(_) | Reg::WX(_) | Reg::WSp(_) | Reg::XSp(_) | Reg::WXSp(_))
-            ) && operand.is_some_and(|operand| operand.num() == register)
-        };
-        matches(self.register(0)) || self.mnemonic() == Mnemonic::Ldp && matches(self.register(1))
+        let mut written = false;
+        inst.effects().registers(|access| {
+            if access.access.may_write()
+                && let Storage::Register(r) = access.storage
+            {
+                written |= r.class() == RegisterClass::X && r.number() == register;
+            }
+        });
+        written
     }
 }
 
-pub fn unused_saved(body: &[Op], live: Range<u64>) -> Result<u8> {
-    let stack_pair = |op: Op| {
-        matches!(op.register(0), Some(Reg::X(_)))
-            && matches!(op.register(1), Some(Reg::X(_)))
-            && matches!(op.instruction.operands().get(2), Some(Operand::Mem(m)) if m.base.num()==31)
+pub fn unused_saved(body: &[Record], live: Range<u64>) -> Result<u8> {
+    let stack_pair = |op: &Record| {
+        op.register(0)
+            .is_some_and(|r| r.class() == RegisterClass::X)
+            && op
+                .register(1)
+                .is_some_and(|r| r.class() == RegisterClass::X)
+            && matches!(op.instruction().operand(2),Some(Operand::Memory(m)) if m.base.register == Register::SP)
     };
     body.iter()
-        .take_while(|op| op.address < live.start)
-        .filter(|op| op.mnemonic() == Mnemonic::Stp && stack_pair(**op))
+        .take_while(|op| op.ip() < live.start)
+        .filter(|op| op.mnemonic() == Mnemonic::STP && stack_pair(op))
         .flat_map(|op| [op.register(0), op.register(1)])
         .flatten()
-        .map(|reg| reg.num())
-        .find(|&n| {
+        .find(|&reg| {
             let mut saved = 0;
             let mut restored = false;
-            (19..29).contains(&n)
-                && body.iter().all(|&op| {
-                    let used = op.instruction.operands().iter().any(|v| match v {
-                        Operand::Reg(r) => r.reg.num() == n,
-                        Operand::Mem(m) => {
-                            m.base.num() == n
-                                || matches!(m.offset, Offset::Reg { reg, .. } if reg.num()==n)
-                        }
-                        _ => false,
-                    });
+            (19..29).contains(&reg.number())
+                && body.iter().all(|op| {
+                    let mut used = false;
+                    op.instruction()
+                        .effects()
+                        .registers(|a| used |= a.storage == Storage::Register(reg));
                     if !used {
                         return true;
                     }
@@ -144,11 +144,11 @@ pub fn unused_saved(body: &[Op], live: Range<u64>) -> Result<u8> {
                         return false;
                     }
                     match op.mnemonic() {
-                        Mnemonic::Stp if op.address < live.start => {
+                        Mnemonic::STP if op.ip() < live.start => {
                             saved += 1;
                             true
                         }
-                        Mnemonic::Ldp if op.address >= live.end => {
+                        Mnemonic::LDP if op.ip() >= live.end => {
                             restored = true;
                             true
                         }
@@ -158,64 +158,51 @@ pub fn unused_saved(body: &[Op], live: Range<u64>) -> Result<u8> {
                 && saved == 1
                 && restored
         })
+        .map(Register::number)
         .ok_or_else(|| "找不到原函数已保存的空闲寄存器".into())
 }
 
-pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Op>> {
-    image
-        .data(function.start, (function.end - function.start) as usize)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, bytes)| {
-            let word = u32::from_le_bytes(*bytes);
-            Ok(Op {
-                address: function.start + index as u64 * 4,
-                word,
-                instruction: exarmo_aarch64::decode_word(word)?,
-            })
-        })
-        .collect()
+pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
+    let bytes = image.data(function.start, (function.end - function.start) as usize)?;
+    Ok(Decoder::new(bytes, function.start)
+        .records()
+        .collect::<std::result::Result<_, _>>()?)
 }
 
-pub fn argument(body: &[Op], index: usize, register: u8) -> Result<usize> {
-    let index = (0..index)
-        .rev()
-        .find(|&index| body[index].writes(register))
+pub fn argument(body: &[Record], index: usize, register: u8) -> Result<usize> {
+    let index = body[..index]
+        .iter()
+        .rposition(|op| op.writes(register))
         .ok_or_else(|| format!("找不到参数寄存器 X{register}"))?;
-    if body[index].branch().kind != BranchKind::None {
+    if body[index].instruction().flow().is_call() {
         return Err(format!("参数寄存器 X{register} 来自另一调用").into());
     }
     Ok(index)
 }
 
-pub fn value(body: &[Op], index: usize, register: u8) -> Option<u64> {
+pub fn value(body: &[Record], index: usize, register: u8) -> Option<u64> {
     let index = argument(body, index, register).ok()?;
-    let instruction = body[index];
-    let operands = instruction.instruction.operands();
-    match (instruction.mnemonic(), operands.get(1)) {
-        (Mnemonic::Mov, Some(Operand::Imm { value, modifier })) => {
-            Some((*value as u64) << modifier.and_then(|modifier| modifier.amount).unwrap_or(0))
-        }
-        (Mnemonic::Mov, Some(Operand::Reg(operand))) => match operand.reg {
-            Reg::W(reg) if reg.is_zr() => Some(0),
-            Reg::X(reg) if reg.is_zr() => Some(0),
-            _ => value(body, index, operand.reg.num()),
+    let op = body[index].instruction().preferred();
+    let n = match (op.mnemonic(), op.operand(1)?) {
+        (Mnemonic::MOV, Operand::Immediate(n)) => n,
+        (Mnemonic::MOV, Operand::Register(src)) => match src.register.root() {
+            None => 0,
+            Some(r) if r.class() == RegisterClass::X => value(body, index, r.number())?,
+            _ => return None,
         },
-        (
-            Mnemonic::Movk,
-            Some(Operand::Imm {
-                value: immediate,
-                modifier,
-            }),
-        ) => {
-            let shift = modifier.and_then(|modifier| modifier.amount).unwrap_or(0);
-            Some(
-                (value(body, index, register)? & !(0xffff << shift))
-                    | ((*immediate as u64) << shift),
-            )
+        (Mnemonic::MOVK, operand) => {
+            let (imm, shift) = match operand {
+                Operand::Immediate(n) => (n, 0),
+                Operand::ShiftedImmediate(n) => (n.value(), n.shift.get()),
+                _ => return None,
+            };
+            (value(body, index, register)? & !(0xffff << shift)) | (imm << shift)
         }
+        _ => return None,
+    };
+    match body[index].register(0)?.class() {
+        RegisterClass::W => Some(n & 0xffff_ffff),
+        RegisterClass::X => Some(n),
         _ => None,
     }
 }
@@ -262,7 +249,7 @@ impl Slot {
     }
 }
 
-pub fn pointer(body: &[Op], index: usize, register: u8) -> Result<Slot> {
+pub fn pointer(body: &[Record], index: usize, register: u8) -> Result<Slot> {
     if matches!(register, 29 | 31) {
         return Ok(Slot {
             base: register,
@@ -270,26 +257,18 @@ pub fn pointer(body: &[Op], index: usize, register: u8) -> Result<Slot> {
         });
     }
     let index = argument(body, index, register)?;
-    match body[index].instruction {
-        Instruction::Add64AddsubImm { Xn, imm, shift, .. }
-        | Instruction::Sub64AddsubImm { Xn, imm, shift, .. } => {
-            let offset = i64::from(imm)
-                << match shift {
-                    Shift_Lsl0_Lsl12::Lsl0 => 0,
-                    Shift_Lsl0_Lsl12::Lsl12 => 12,
-                };
-            Ok(
-                pointer(body, index, Xn.num())?.add(if body[index].mnemonic() == Mnemonic::Sub {
-                    -offset
-                } else {
-                    offset
-                }),
-            )
-        }
-        Instruction::MovAdd64AddsubImm { Xn, .. } => pointer(body, index, Xn.num()),
-        Instruction::MovOrr64LogShift { Xm, .. } => pointer(body, index, Xm.num()),
-        _ => Err("参数不是栈内对象".into()),
+    let op = body[index];
+    if let Some(slot) = op.adjustment() {
+        return Ok(pointer(body, index, slot.base)?.add(slot.offset));
     }
+    if op.mnemonic() == Mnemonic::MOV
+        && let Some(src) = op.register(1)
+        && src.class() == RegisterClass::X
+        && src != Register::XZR
+    {
+        return pointer(body, index, src.number());
+    }
+    Err("参数不是栈内对象".into())
 }
 
 pub fn patch(image: &Image<'_>, range: Range<u64>, mut code: Assembler) -> Result<Edit> {
@@ -319,15 +298,11 @@ pub fn call_patch(image: &Image<'_>, address: u64, target: u64) -> Result<Edit> 
 }
 
 pub fn assembly(bytes: &[u8], address: u64) -> String {
-    bytes
-        .chunks(4)
+    Decoder::new(bytes, address)
         .enumerate()
-        .map(|(index, bytes)| {
-            let address = address + index as u64 * 4;
-            exarmo_aarch64::decode_bytes(bytes).map_or_else(
-                |_| format!("{bytes:02X?}"),
-                |instruction| instruction.at(address).to_string(),
-            )
+        .map(|(i, op)| match op {
+            Ok(op) => op.to_string(),
+            Err(_) => format!("{:02X?}", &bytes[i * 4..bytes.len().min(i * 4 + 4)]),
         })
         .collect::<Vec<_>>()
         .join("; ")

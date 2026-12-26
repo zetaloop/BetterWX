@@ -1,18 +1,22 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic as Arm};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, Register,
     code_asm::{CodeAssembler, dword_ptr, eax, ptr, r14, r15, r15d, rax, rbp, rbx, rcx, rdi, rsi},
 };
+use niceasm::aarch64::{Mnemonic as Arm, Record};
 use object::Architecture;
 
 use super::{PREFIX, SOUNDS};
 use crate::{
     Result,
     feature::Edit,
-    image::{ExceptionSite, Image, References, Symbols, argument, arm64, functions},
+    image::{
+        ExceptionSite, Image, References, Symbols, argument,
+        arm64::{self, Op},
+        functions,
+    },
     progress::{Progress, Step},
 };
 
@@ -93,13 +97,15 @@ impl Api {
                     Architecture::Aarch64 => {
                         let b = arm64::instructions(image, &f)?;
                         b.first().is_some_and(|i| {
-                            i.mnemonic() == Arm::Ldrsb
+                            i.mnemonic() == Arm::LDRSB
                                 && i.memory()
                                     == Some(arm64::Slot {
                                         base: 0,
                                         offset: 23,
                                     })
-                        }) && b.iter().any(|i| i.branch().target == Some(delete))
+                        }) && b
+                            .iter()
+                            .any(|i| i.instruction().branch_target() == Some(delete))
                     }
                     _ => false,
                 };
@@ -185,9 +191,9 @@ impl Player {
                     .any(|i| i.code() == Code::Call_rm64 && i.memory_displacement64() == 16),
                 Architecture::Aarch64 => {
                     let b = arm64::instructions(image, &service)?;
-                    b.iter().any(|i| i.mnemonic() == Arm::Blr)
+                    b.iter().any(|i| i.mnemonic() == Arm::BLR)
                         && b.iter().any(|i| {
-                            i.mnemonic() == Arm::Ldr && i.memory().is_some_and(|s| s.offset == 16)
+                            i.mnemonic() == Arm::LDR && i.memory().is_some_and(|s| s.offset == 16)
                         })
                 }
                 _ => false,
@@ -437,37 +443,35 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
 }
 
 fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<Vec<Edit>> {
-    use arm64::{Assembler, Op, Slot};
+    use arm64::{Assembler, Slot};
     let b = arm64::instructions(image, &player.function)?;
-    let call =
-        |i: &Op, t| i.branch().kind == BranchKind::DirectCall && i.branch().target == Some(t);
     let ix = single(
         b.iter()
             .enumerate()
             .filter(|(_, op)| {
-                call(op, player.reader) && player.sites[1].range.contains(&op.address)
+                op.call_target() == Some(player.reader) && player.sites[1].range.contains(&op.ip())
             })
             .map(|(i, _)| i),
         "声音文件读取调用",
     )?;
     let path = arm64::pointer(&b, ix, 0)?;
     let data = arm64::pointer(&b, ix, 1)?;
-    let flag =
-        |op: &Op, object: Slot| op.mnemonic() == Arm::Ldrsb && op.memory() == Some(object.add(23));
-    let reg = |op: &Op, n| op.register(n).map(|r| r.num());
+    let flag = |op: &Record, object: Slot| {
+        op.mnemonic() == Arm::LDRSB && op.memory() == Some(object.add(23))
+    };
     let start = b[..ix]
         .iter()
         .rfind(|i| flag(i, Slot { base: 0, offset: 0 }))
         .ok_or("找不到输入路径复制")?
-        .address;
-    let prologue = &b[..b.partition_point(|i| i.address < start)];
+        .ip();
+    let prologue = &b[..b.partition_point(|i| i.ip() < start)];
     if ![(20, 0), (19, 8)].iter().all(|&(d, s)| {
         prologue
             .iter()
-            .any(|i| i.mnemonic() == Arm::Mov && reg(i, 0) == Some(d) && reg(i, 1) == Some(s))
+            .any(|i| i.mnemonic() == Arm::MOV && i.reg(0) == Some(d) && i.reg(1) == Some(s))
     }) || !prologue
         .iter()
-        .any(|i| i.mnemonic() == Arm::Stp && reg(i, 0) == Some(24) && reg(i, 1) == Some(23))
+        .any(|i| i.mnemonic() == Arm::STP && i.reg(0) == Some(24) && i.reg(1) == Some(23))
         || arm64::pointer(&b, ix, 21)? != path
     {
         return Err("无法识别声音路径的寄存器和清理对象".into());
@@ -476,19 +480,28 @@ fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
         return Err("找不到声音读取结果判断".into());
     };
     if !flag(test, path)
-        || branch.mnemonic() != Arm::Tbnz
-        || status.mnemonic() != Arm::Tbz
-        || reg(status, 0) != Some(0)
+        || branch.mnemonic() != Arm::TBNZ
+        || status.mnemonic() != Arm::TBZ
+        || status.reg(0) != Some(0)
     {
         return Err("无法识别 WAV 读取与清理分支".into());
     }
-    let raw = branch.branch().target.ok_or("找不到声音路径析构")?;
-    let failure = status.branch().target.ok_or("找不到声音读取失败处理")?;
-    let success = cont.address;
+    let raw = branch
+        .instruction()
+        .branch_target()
+        .ok_or("找不到声音路径析构")?;
+    let failure = status
+        .instruction()
+        .branch_target()
+        .ok_or("找不到声音读取失败处理")?;
+    let success = cont.ip();
     if !(start < success && success <= raw && raw < failure) {
         return Err("声音读取分支顺序无效".into());
     }
-    let resumes = b.iter().filter(|i| call(i, api.resume)).collect::<Vec<_>>();
+    let resumes = b
+        .iter()
+        .filter(|i| i.call_target() == Some(api.resume))
+        .collect::<Vec<_>>();
     let [.., first, last] = resumes.as_slice() else {
         return Err("找不到声音清理出口".into());
     };
@@ -499,21 +512,20 @@ fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     let tail = b
         .iter()
         .rev()
-        .find(|i| i.address < first.address && flag(i, out))
+        .find(|i| i.ip() < first.ip() && flag(i, out))
         .ok_or("找不到声音输出清理")?
-        .address..last.address + 4;
-    let body = &b[b.partition_point(|i| i.address < tail.start)
-        ..b.partition_point(|i| i.address < tail.end)];
+        .ip()..last.ip() + 4;
+    let body =
+        &b[b.partition_point(|i| i.ip() < tail.start)..b.partition_point(|i| i.ip() < tail.end)];
     if !body.iter().any(|i| flag(i, data))
         || body
             .iter()
-            .filter(|i| i.branch().kind == BranchKind::DirectCall)
-            .filter_map(|i| i.branch().target)
+            .filter_map(Op::call_target)
             .ne([api.resume, api.delete, api.delete, api.resume])
         || b.iter().any(|i| {
-            !tail.contains(&i.address)
-                && i.branch()
-                    .target
+            !tail.contains(&i.ip())
+                && i.instruction()
+                    .branch_target()
                     .is_some_and(|t| (tail.start + 1..tail.end).contains(&t))
         })
     {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::arm64::Op;
 use crate::image::{ExceptionSite, arm64};
 
 const MAKE: &str = "requestWithIdentifier:content:trigger:";
@@ -217,7 +218,7 @@ fn arm_queue(
     lookup: u64,
 ) -> Result<Vec<u8>> {
     use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use exarmo_aarch64::Mnemonic;
+    use niceasm::aarch64::Mnemonic;
     let b = arm64::instructions(image, f)?;
     let bad = "系统通知提交的寄存器来源不匹配";
     let original = |s: usize| {
@@ -232,35 +233,34 @@ fn arm_queue(
     let pair = b[..sites[0]]
         .iter()
         .find(|q| {
-            q.mnemonic() == Mnemonic::Ldp
-                && q.register(0).is_some_and(|r| r.num() == 2)
-                && q.register(1).is_some_and(|r| r.num() == 3)
+            q.mnemonic() == Mnemonic::LDP
+                && q.reg(0) == Some(2)
+                && q.reg(1) == Some(3)
                 && q.memory().is_some_and(|m| m.base == 0)
         })
         .ok_or(bad)?;
     let id = pair.memory().ok_or(bad)?.offset;
     let pro = b
         .iter()
-        .position(|q| q.mnemonic() == Mnemonic::Add && q.register(0).is_some_and(|r| r.num() == 29))
+        .position(|q| q.mnemonic() == Mnemonic::ADD && q.reg(0) == Some(29))
         .ok_or(bad)?
         + 1;
     if !(19..=22).all(|r| {
-        b[..pro].iter().any(|q| {
-            q.mnemonic() == Mnemonic::Stp
-                && (0..2).any(|i| q.register(i).is_some_and(|v| v.num() == r))
-        })
+        b[..pro]
+            .iter()
+            .any(|q| q.mnemonic() == Mnemonic::STP && (0..2).any(|i| q.reg(i) == Some(r)))
     }) {
         return Err(bad.into());
     }
     let ep = b[sites[2] + 1..]
         .iter()
-        .position(|q| q.mnemonic() == Mnemonic::Ldp)
+        .position(|q| q.mnemonic() == Mnemonic::LDP)
         .ok_or(bad)?
         + sites[2]
         + 1;
     let last = b[ep..]
         .iter()
-        .position(|q| q.mnemonic() != Mnemonic::Ldp && q.mnemonic() != Mnemonic::Add)
+        .position(|q| q.mnemonic() != Mnemonic::LDP && q.mnemonic() != Mnemonic::ADD)
         .ok_or(bad)?
         + ep;
     if b[last].mnemonic() != Mnemonic::B {
@@ -268,7 +268,7 @@ fn arm_queue(
     }
     let mut targets = [o.send; 5];
     for (n, &i) in sites.iter().enumerate() {
-        targets[n] = b[i].branch().target.ok_or(bad)?;
+        targets[n] = b[i].instruction().branch_target().ok_or(bad)?;
     }
     if let Ok((start, stubs)) = image.section("__objc_stubs") {
         for (i, stub) in stubs.as_chunks::<32>().0.iter().enumerate() {
@@ -290,7 +290,7 @@ fn arm_queue(
             }
         }
     }
-    let mut c = arm64::Assembler::new(b[pro].address as usize);
+    let mut c = arm64::Assembler::new(b[pro].ip() as usize);
     let mut classes = [0; 2];
     for s in 0..2 {
         if targets[s] != o.send {
@@ -298,8 +298,8 @@ fn arm_queue(
         }
         let i = sites[s];
         let arg = arm64::argument(&b, i, 0)?;
-        classes[s] = if b[arg].mnemonic() == Mnemonic::Mov {
-            objc::arm_pointer(&b[..arg], b[arg].register(1).ok_or(bad)?.num())
+        classes[s] = if b[arg].mnemonic() == Mnemonic::MOV {
+            objc::arm_pointer(&b[..arg], b[arg].reg(1).ok_or(bad)?)
         } else {
             objc::arm_pointer(&b[..i], 0)
         }
@@ -348,7 +348,7 @@ fn arm_queue(
     msg(&mut c, 2)?;
     dynasm!(c;.arch aarch64;done:);
     for op in &b[ep..last] {
-        c.push_u32(op.word);
+        c.push_u32(op.word());
     }
     dynasm!(c;.arch aarch64;ret);
     let mut code = image.data(f.start, pro * 4)?.to_vec();

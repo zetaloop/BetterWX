@@ -55,23 +55,21 @@ fn scan(_symbols: Symbols) -> Box<dyn Analysis> {
 
 fn setter(image: &Image<'_>, target: u64) -> Result<Option<u64>> {
     if image.architecture() == object::Architecture::Aarch64 {
-        use crate::image::arm64::instructions;
-        use exarmo_aarch64::{Mnemonic, Operand};
+        use crate::image::arm64::{Op, instructions};
+        use niceasm::aarch64::{Mnemonic, Register};
         let ops = instructions(image, &(target..target + 12))?;
         let [page, store, ret] = ops.as_slice() else {
             return Ok(None);
         };
-        if page.mnemonic() == Mnemonic::Adrp
-            && store.mnemonic() == Mnemonic::Strb
-            && store.register(0).is_some_and(|r| r.num() == 0)
-            && ret.word == 0xd65f03c0
+        if page.mnemonic() == Mnemonic::ADRP
+            && store.mnemonic() == Mnemonic::STRB
+            && store.register(0) == Some(Register::W0)
+            && ret.word() == 0xd65f03c0
             && let Some(mem) = store.memory()
-            && page.register(0).is_some_and(|r| r.num() == mem.base)
-            && let Some(Operand::Label { offset, pc }) = page.instruction.operands().get(1)
+            && page.reg(0) == Some(mem.base)
+            && let Some(address) = page.label()
         {
-            return Ok(pc
-                .target(page.address, *offset, 64)
-                .checked_add_signed(mem.offset));
+            return Ok(address.checked_add_signed(mem.offset));
         }
         return Ok(None);
     }

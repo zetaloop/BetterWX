@@ -1,28 +1,28 @@
 use super::*;
 use crate::image::arm64::{Assembler, Op, instructions};
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::Mnemonic;
+use niceasm::aarch64::{Mnemonic, Record};
 
-fn same_drop(native: &[Op], inline: &[Op], arg: Op) -> bool {
+fn same_drop(native: &[Record], inline: &[Record], arg: Record) -> bool {
     let nret = native
         .iter()
-        .position(|q| q.mnemonic() == Mnemonic::Ret)
+        .position(|q| q.mnemonic() == Mnemonic::RET)
         .unwrap_or(0);
     let normal = &native[..nret];
     let Some(start) = normal.iter().position(|q| {
-        q.mnemonic() == Mnemonic::Ldr && q.memory().is_some_and(|m| m.base == 0 && m.offset == 0)
+        q.mnemonic() == Mnemonic::LDR && q.memory().is_some_and(|m| m.base == 0 && m.offset == 0)
     }) else {
         return false;
     };
-    let Some(end) = normal.iter().rposition(|q| q.mnemonic() == Mnemonic::Bl) else {
+    let Some(end) = normal.iter().rposition(|q| q.mnemonic() == Mnemonic::BL) else {
         return false;
     };
     let Some(n) = native.get(start + 1..=end) else {
         return false;
     };
-    let off = i64::from((arg.word >> 10) & 4095);
+    let off = i64::from((arg.word() >> 10) & 4095);
     let i = if inline.first().is_some_and(|q| {
-        q.mnemonic() == Mnemonic::Ldr && q.memory().is_some_and(|m| m.base == 31 && m.offset == off)
+        q.mnemonic() == Mnemonic::LDR && q.memory().is_some_and(|m| m.base == 31 && m.offset == off)
     }) {
         &inline[1..]
     } else {
@@ -37,10 +37,10 @@ fn same_drop(native: &[Op], inline: &[Op], arg: Op) -> bool {
     let Some(saved) = start.checked_sub(1).and_then(|j| native[j].register(0)) else {
         return false;
     };
-    let norm = |q: Op, reg: u8, base: u8, disp: i64| {
-        let mut w = q.word;
-        if q.mnemonic() == Mnemonic::Ldr
-            && q.register(0).is_some_and(|r| r.num() == reg)
+    let norm = |q: Record, reg: u8, base: u8, disp: i64| {
+        let mut w = q.word();
+        if q.mnemonic() == Mnemonic::LDR
+            && q.reg(0) == Some(reg)
             && q.memory()
                 .is_some_and(|m| m.base == base && m.offset == disp)
         {
@@ -48,16 +48,17 @@ fn same_drop(native: &[Op], inline: &[Op], arg: Op) -> bool {
         } else if q.memory().is_some_and(|m| m.base == reg) {
             w = (w & !(31 << 5)) | 26 << 5;
         }
-        if q.mnemonic() == Mnemonic::Mov && q.register(1).is_some_and(|r| r.num() == reg) {
+        if q.mnemonic() == Mnemonic::MOV && q.reg(1) == Some(reg) {
             w = (w & !(31 << 16)) | 26 << 16;
         }
         w
     };
     n.iter().zip(i).all(|(&p, &q)| {
-        if p.mnemonic() == Mnemonic::Bl {
-            q.mnemonic() == Mnemonic::Bl && p.branch().target == q.branch().target
+        if p.mnemonic() == Mnemonic::BL {
+            q.mnemonic() == Mnemonic::BL
+                && p.instruction().branch_target() == q.instruction().branch_target()
         } else {
-            norm(p, np.num(), saved.num(), 0) == norm(q, ip.base, 31, off)
+            norm(p, np.number(), saved.number(), 0) == norm(q, ip.base, 31, off)
         }
     })
 }
@@ -75,18 +76,18 @@ pub(super) fn encode(
             .copied()
             .ok_or("找不到登录回调指令")
     };
-    let arg = |call: u64| -> Result<Op> {
+    let arg = |call: u64| -> Result<Record> {
         let op = at(call - 4)?;
-        if op.word & 0xffc003ff != 0x910003e0 {
+        if op.word() & 0xffc003ff != 0x910003e0 {
             return Err("析构参数不是栈内对象".into());
         }
         Ok(op)
     };
     let area = &shape.area;
     if b.iter().any(|q| {
-        !area.contains(&q.address)
-            && q.branch()
-                .target
+        !area.contains(&q.ip())
+            && q.instruction()
+                .branch_target()
                 .is_some_and(|a| area.start < a && a < area.end)
     }) {
         return Err("对象清理区间有其他分支入口".into());
@@ -95,17 +96,17 @@ pub(super) fn encode(
     let entry = if logout {
         b.windows(2)
             .find(|w| {
-                w[0].word == 0xb8408428
-                    && w[1].mnemonic() == Mnemonic::Str
+                w[0].word() == 0xb8408428
+                    && w[1].mnemonic() == Mnemonic::STR
                     && w[1].memory().is_some_and(|m| m.base == 31 && m.offset == 0)
             })
             .map(|w| w[0])
     } else {
         b.windows(3)
             .find(|w| {
-                w[0].word == 0x52800040
-                    && w[1].mnemonic() == Mnemonic::Bl
-                    && w[2].mnemonic() == Mnemonic::Cbz
+                w[0].word() == 0x52800040
+                    && w[1].mnemonic() == Mnemonic::BL
+                    && w[2].mnemonic() == Mnemonic::CBZ
             })
             .map(|w| w[0])
     }
@@ -118,7 +119,7 @@ pub(super) fn encode(
         let mut args = exits
             .iter()
             .filter_map(|&a| arg(a).ok())
-            .filter(|op| i64::from((op.word >> 10) & 4095) == load.offset);
+            .filter(|op| i64::from((op.word() >> 10) & 4095) == load.offset);
         args.next().ok_or("登出对象缺少对应的异常析构")?
     } else {
         arg(shape.last.0)?
@@ -135,25 +136,25 @@ pub(super) fn encode(
     let mut states = Vec::new();
     if let Some((a, state, signal)) = shape.first {
         let own = at(signal.0 - 4)?;
-        if own.word != 0xaa1303e0 {
+        if own.word() != 0xaa1303e0 {
             return Err("找不到登录信号的接收对象".into());
         }
-        if !same_drop(&native, segment(origin, own.address), arg(a)?) {
+        if !same_drop(&native, segment(origin, own.ip()), arg(a)?) {
             return Err("登录临时对象的释放与原生析构不同".into());
         }
         second = signal.0 + 4;
         states.push((origin, Some(state)));
-        c.push_u32(arg(a)?.word);
+        c.push_u32(arg(a)?.word());
         dynasm!(c;.arch aarch64;bl extern shape.destructor as usize);
         states.push((origin + c.offset().0 as u64, Some(signal.0)));
-        c.push_u32(own.word);
+        c.push_u32(own.word());
         dynasm!(c;.arch aarch64;bl extern signal.1 as usize);
     }
     if !same_drop(&native, segment(second, area.end), last) {
         return Err("登录状态对象的释放与原生析构不同".into());
     }
     states.push((origin + c.offset().0 as u64, Some(shape.last.1)));
-    c.push_u32(last.word);
+    c.push_u32(last.word());
     dynasm!(c;.arch aarch64;bl extern shape.destructor as usize;b extern area.end as usize);
     let stamp = origin + c.offset().0 as u64;
     states.push((stamp, None));
@@ -179,20 +180,20 @@ pub(super) fn encode(
     if logout {
         let save = b
             .iter()
-            .take_while(|q| q.address < entry.address)
-            .find(|q| q.mnemonic() == Mnemonic::Mov && q.register(1).is_some_and(|r| r.num() == 1))
+            .take_while(|q| q.ip() < entry.ip())
+            .find(|q| q.mnemonic() == Mnemonic::MOV && q.reg(1) == Some(1))
             .and_then(|q| q.register(0))
-            .map(|r| r.num())
+            .map(|r| r.number())
             .filter(|r| (19..29).contains(r))
             .ok_or("找不到登出参数保存")?;
         c.push_u32(0xaa0003e1 | u32::from(save) << 16);
     }
-    c.push_u32(entry.word);
-    dynasm!(c;.arch aarch64;b extern (entry.address+4) as usize);
-    let mut head = Assembler::new(entry.address as usize);
+    c.push_u32(entry.word());
+    dynasm!(c;.arch aarch64;b extern (entry.ip()+4) as usize);
+    let mut head = Assembler::new(entry.ip() as usize);
     dynasm!(head;.arch aarch64;b extern stamp as usize);
     Ok(Code {
-        entry: edit(image, entry.address, head.finalize()?)?,
+        entry: edit(image, entry.ip(), head.finalize()?)?,
         body: edit(image, origin, c.finalize()?)?,
         states,
     })

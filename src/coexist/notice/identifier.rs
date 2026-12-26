@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::arm64::Op;
 use crate::image::{ExceptionSite, arm64};
 
 pub(super) fn prepare(
@@ -88,12 +89,12 @@ fn aarch64(
     target: u64,
 ) -> Result<Code> {
     use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use exarmo_aarch64::Mnemonic;
+    use niceasm::aarch64::Mnemonic;
     let body = arm64::instructions(image, post)?;
     let pair = unique(
         body.windows(2).enumerate().filter_map(|(i, ops)| {
             ops.iter()
-                .all(|op| op.branch().target == Some(retain))
+                .all(|op| op.instruction().branch_target() == Some(retain))
                 .then_some(i)
         }),
         "通知编号持有",
@@ -104,20 +105,20 @@ fn aarch64(
         })
         .ok_or("找不到通知编号长度判断")?;
     let bad = "通知编号的原生参数不匹配";
-    if body[pair - 1].word != 0xaa1603e0
-        || body[call + 1].word != 0xaa1603f7
-        || body[call + 2].mnemonic() != Mnemonic::Cbnz
+    if body[pair - 1].word() != 0xaa1603e0
+        || body[call + 1].word() != 0xaa1603f7
+        || body[call + 2].mnemonic() != Mnemonic::CBNZ
     {
         return Err(bad.into());
     }
-    let end = body[call + 2].branch().target.ok_or(bad)?;
-    let start = body[pair - 1].address;
+    let end = body[call + 2].instruction().branch_target().ok_or(bad)?;
+    let start = body[pair - 1].ip();
     let area = start..end;
     if body.iter().any(|op| {
-        !area.contains(&op.address)
+        !area.contains(&op.ip())
             && op
-                .branch()
-                .target
+                .instruction()
+                .branch_target()
                 .is_some_and(|pc| (start + 1..end).contains(&pc))
     }) {
         return Err("通知编号存在额外入口".into());
@@ -128,12 +129,7 @@ fn aarch64(
     dynasm!(code;.arch aarch64;bl extern target as usize
         ;mov x22,x0;bl extern retain as usize;mov x23,x0
         ;b extern end as usize);
-    Ok((
-        area,
-        body[call].address,
-        invoke..invoke + 4,
-        code.finalize()?,
-    ))
+    Ok((area, body[call].ip(), invoke..invoke + 4, code.finalize()?))
 }
 
 fn x64(

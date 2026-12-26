@@ -146,11 +146,8 @@ fn preview_route(
                 object::Architecture::Aarch64 => crate::image::arm64::instructions(image, &r)?
                     .iter()
                     .any(|op| {
-                        matches!(
-                            op.mnemonic(),
-                            exarmo_aarch64::Mnemonic::B | exarmo_aarch64::Mnemonic::Bl
-                        ) && op.condition().is_none()
-                            && op.branch().target == Some(target)
+                        !op.instruction().flow().conditional
+                            && op.instruction().branch_target() == Some(target)
                     }),
                 _ => false,
             };

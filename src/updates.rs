@@ -238,8 +238,8 @@ fn automatic(
             }
         }
         Architecture::Aarch64 => {
-            use dynasmrt::dynasm;
-            use exarmo_aarch64::Instruction;
+            use arm64::Op;
+            use niceasm::aarch64::{Code, Operand, Register};
 
             let body = arm64::instructions(image, function)?;
             let (start, stubs) = image.section("__stubs")?;
@@ -250,15 +250,17 @@ fn automatic(
                 true,
             )?;
             for (index, op) in body.iter().enumerate() {
-                if !matches!(op.instruction, Instruction::MovMovz32Movewide { Wd, imm: 1 } if Wd.num() == 2)
+                if op.instruction().code() != Code::MOVZ_32_MOVEWIDE
+                    || op.register(0) != Some(Register::W2)
+                    || op.instruction().operand(1) != Some(Operand::Immediate(1))
                     || !objc::arm_selector(image, &body, index + 1, send)
                         .is_some_and(|slot| selectors.contains(&slot))
                 {
                     continue;
                 }
-                let mut code = arm64::Assembler::new(usize::try_from(op.address)?);
-                dynasm!(code; .arch aarch64; mov w2, 0);
-                found.push((op.address, code.finalize()?));
+                let mut op = *op;
+                op.edit(|inst| inst.set_operand(1, 0u32.into()))?;
+                found.push((op.ip(), op.word().to_le_bytes().to_vec()));
             }
         }
         _ => return Err("无法分析该架构的更新参数".into()),

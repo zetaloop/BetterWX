@@ -4,9 +4,9 @@ use std::{
 };
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{
-    BranchKind, Cond, DynRegZr, Instruction, Mnemonic, ModifierKind, Offset, Operand, Reg,
-    Shift_Lsl0_Lsl12,
+use niceasm::aarch64::{
+    Code, Condition, FlowKind, Mnemonic, ModifierKind, Offset, Operand, Record, Register,
+    RegisterClass,
 };
 
 use super::{
@@ -37,9 +37,7 @@ pub fn prepare(
     let deletes: Vec<_> = root
         .iter()
         .enumerate()
-        .filter(|(_, op)| {
-            op.branch().kind == BranchKind::DirectCall && op.branch().target == Some(deletion)
-        })
+        .filter(|(_, op)| op.call_target() == Some(deletion))
         .map(|(index, _)| index)
         .collect();
     let mut originals = BTreeSet::new();
@@ -64,9 +62,7 @@ pub fn prepare(
         .enumerate()
         .skip(ordinary + 1)
         .find_map(|(index, op)| {
-            if op.branch().kind != BranchKind::DirectCall {
-                return None;
-            }
+            op.call_target()?;
             Some((
                 index,
                 pointer(&root, index, 1).ok()?,
@@ -76,9 +72,11 @@ pub fn prepare(
         .ok_or("找不到撤回提示入库调用")?;
     let success = (added + 1..root.len())
         .find(|&index| {
-            root[index].mnemonic() == Mnemonic::Cbz
-                && root[index - 1].mnemonic() == Mnemonic::Ldr
-                && matches!(root[index - 1].register(0), Some(Reg::W(_)))
+            root[index].mnemonic() == Mnemonic::CBZ
+                && root[index - 1].mnemonic() == Mnemonic::LDR
+                && root[index - 1]
+                    .register(0)
+                    .is_some_and(|r| r.class() == RegisterClass::W)
                 && root[index - 1].register(0) == root[index].register(0)
                 && root[index - 1]
                     .memory()
@@ -95,10 +93,7 @@ pub fn prepare(
         unread
             .iter()
             .enumerate()
-            .filter(|(_, op)| {
-                op.branch().kind == BranchKind::DirectCall
-                    && op.branch().target == Some(found[SESSION].start)
-            })
+            .filter(|(_, op)| op.call_target() == Some(found[SESSION].start))
             .map(|(index, _)| index)
             .collect(),
         "撤回会话更新调用",
@@ -116,20 +111,20 @@ pub fn prepare(
     ));
 
     let step = progress.activity("准备消息保留");
-    let added_target = root[added].branch().target.ok_or("找不到提示入库目标")?;
+    let added_target = root[added]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到提示入库目标")?;
     let added_function = image.function(added_target)?.ok_or("找不到提示入库函数")?;
     let mut bridges = BTreeSet::new();
     for (_, target) in image.calls(&added_function)? {
         let Some(function) = image.function(target)? else {
             continue;
         };
-        if instructions(image, &function)?.iter().any(|op| {
-            op.branch().target == Some(found[ADD].start)
-                && matches!(
-                    op.branch().kind,
-                    BranchKind::Direct | BranchKind::DirectCall
-                )
-        }) {
+        if instructions(image, &function)?
+            .iter()
+            .any(|op| op.instruction().branch_target() == Some(found[ADD].start))
+        {
             bridges.insert(target);
         }
     }
@@ -143,14 +138,16 @@ pub fn prepare(
     }
     let first_call = root
         .iter()
-        .position(|op| op.branch().kind == BranchKind::DirectCall)
+        .position(|op| op.call_target().is_some())
         .ok_or("撤回函数缺少调用")?;
     let output = unique(
         root[..first_call]
             .iter()
-            .filter_map(|op| match op.instruction {
-                Instruction::MovOrr64LogShift { Xd, Xm } if Xm.num() == 8 => Some(Xd.num()),
-                _ => None,
+            .filter_map(|op| {
+                (op.mnemonic() == Mnemonic::MOV
+                    && op.instruction().code() == Code::ORR_64_LOG_SHIFT
+                    && op.reg(1) == Some(8))
+                .then_some(op.reg(0)?)
             })
             .collect(),
         "撤回输出寄存器",
@@ -160,31 +157,32 @@ pub fn prepare(
             .filter_map(|index| {
                 let op = root[index];
                 let slot = op.memory()?;
-                (op.mnemonic() == Mnemonic::Strb
+                (op.mnemonic() == Mnemonic::STRB
                     && slot.base == output
                     && pointer(&root, index + 2, 0).is_ok_and(|slot| slot == tip)
-                    && root[index + 1]
-                        .register(0)
-                        .is_some_and(|reg| reg.num() == 0))
-                .then_some((slot.offset, root[index + 1].address))
+                    && root[index + 1].reg(0) == Some(0))
+                .then_some((slot.offset, root[index + 1].ip()))
             })
             .collect(),
         "撤回提示结果清理",
     )?;
     let start = root[success]
-        .branch()
-        .target
+        .instruction()
+        .branch_target()
         .ok_or("找不到提示入库失败分支")?;
     let end = root
         .iter()
         .find(|op| {
-            op.address > start
-                && op.branch().kind == BranchKind::Direct
-                && !op.branch().conditional
-                && op.branch().target.is_some_and(|target| target < start)
+            op.ip() > start
+                && op.instruction().flow().kind == FlowKind::DirectJump
+                && !op.instruction().flow().conditional
+                && op
+                    .instruction()
+                    .branch_target()
+                    .is_some_and(|target| target < start)
         })
         .ok_or("找不到提示入库失败处理结束位置")?
-        .address
+        .ip()
         + 4;
     let prefix = end - (PREFIX.len() as u64).next_multiple_of(4);
     let mut code = Assembler::new(start as usize);
@@ -197,7 +195,7 @@ pub fn prepare(
         return Err("撤回提示对象未使用栈指针寻址".into());
     }
     let origin = |i: usize, dest: u64| -> Result<Edit> {
-        let a = root[i].address;
+        let a = root[i].ip();
         let mut br = Assembler::new(a as usize);
         dynasm!(br; .arch aarch64; b extern dest as usize);
         patch(image, a..a + 4, br)
@@ -205,7 +203,7 @@ pub fn prepare(
     let mut actions = Vec::new();
     for &i in &deletes {
         let dispatch = start + code.offset().0 as u64;
-        let resume = root[i].address as usize + 4;
+        let resume = root[i].ip() as usize + 4;
         {
             let args = [
                 argument(&root, i, 0)?,
@@ -215,16 +213,16 @@ pub fn prepare(
             if args[0] + 3 != i || args[1] != args[0] + 1 || args[2] != args[1] + 1 {
                 return Err("无法识别撤回删除参数顺序".into());
             }
-            let a = root[args[0]].address;
+            let a = root[args[0]].ip();
             let mut test = Assembler::new(a as usize);
             original.address(&mut test, 0);
             dynasm!(test; .arch aarch64; bl extern own as usize; tbz w0,0,extern resume; b extern dispatch as usize);
             edits.push(patch(image, a..resume as u64, test)?);
             for op in &root[args[0]..i] {
-                code.push_u32(op.word);
+                code.push_u32(op.word());
             }
             let addr = start + code.offset().0 as u64;
-            actions.push((addr..addr + 4, root[i].address));
+            actions.push((addr..addr + 4, root[i].ip()));
             dynasm!(code; .arch aarch64; bl extern deletion as usize; b extern resume);
         }
     }
@@ -232,8 +230,7 @@ pub fn prepare(
     let serializers = functions(TIME.trim_end_matches('\0'), symbols, references);
     let serializer = unique(
         root.iter()
-            .filter(|op| op.branch().kind == BranchKind::DirectCall)
-            .filter_map(|op| op.branch().target)
+            .filter_map(Op::call_target)
             .filter(|target| serializers.contains_key(target))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -242,54 +239,56 @@ pub fn prepare(
     )?;
     let serialized = root
         .iter()
-        .rposition(|op| {
-            op.branch().kind == BranchKind::DirectCall && op.branch().target == Some(serializer)
-        })
+        .rposition(|op| op.call_target() == Some(serializer))
         .ok_or("找不到提示序列化调用")?;
     let jump = (serialized + 1..ordinary)
         .find(|&index| {
-            root[index].branch().kind == BranchKind::Direct
-                && !root[index].branch().conditional
-                && root[index].branch().target.is_some_and(|target| {
-                    target > root[serialized].address && target < root[ordinary].address
-                })
+            root[index].instruction().flow().kind == FlowKind::DirectJump
+                && !root[index].instruction().flow().conditional
+                && root[index]
+                    .instruction()
+                    .branch_target()
+                    .is_some_and(|target| {
+                        target > root[serialized].ip() && target < root[ordinary].ip()
+                    })
         })
         .ok_or("找不到图片组信息汇合位置")?;
     let continuation = root[jump]
-        .branch()
-        .target
+        .instruction()
+        .branch_target()
         .ok_or("找不到图片组信息延续位置")?;
     let nil = root
         .iter()
         .position(|op| {
-            op.address + 4 == continuation
-                && op.mnemonic() == Mnemonic::Stp
+            op.ip() + 4 == continuation
+                && op.mnemonic() == Mnemonic::STP
                 && [op.register(0), op.register(1)]
                     .iter()
-                    .all(|reg| matches!(reg, Some(Reg::X(reg)) if reg.is_zr()))
+                    .all(|reg| *reg == Some(Register::XZR))
         })
         .ok_or("找不到空图片组信息位置")?;
     let guard = unique(
         root.iter()
             .enumerate()
             .filter(|(_, op)| {
-                op.mnemonic() == Mnemonic::Cbz && op.branch().target == Some(root[nil].address)
+                op.mnemonic() == Mnemonic::CBZ
+                    && op.instruction().branch_target() == Some(root[nil].ip())
             })
             .map(|(index, _)| index)
             .collect(),
         "图片组信息继承条件",
     )?;
     let group = root[guard - 1];
-    if group.mnemonic() != Mnemonic::Ldr
+    if group.mnemonic() != Mnemonic::LDR
         || group.register(0) != root[guard].register(0)
-        || root[guard - 2].branch().kind != BranchKind::DirectCall
+        || root[guard - 2].call_target().is_none()
     {
         return Err("无法识别图片组信息读取".into());
     }
     let flag = unread[argument(&unread, session, 5)?];
-    let mut replacement = Assembler::new(flag.address as usize);
+    let mut replacement = Assembler::new(flag.ip() as usize);
     dynasm!(replacement; .arch aarch64; mov w5, 1);
-    edits.push(patch(image, flag.address..flag.address + 4, replacement)?);
+    edits.push(patch(image, flag.ip()..flag.ip() + 4, replacement)?);
     edits.extend(summary(
         image,
         &found[SUMMARY],
@@ -303,21 +302,18 @@ pub fn prepare(
         caller
             .iter()
             .enumerate()
-            .filter_map(|(i, o)| {
-                (o.branch().target == Some(bridge) && o.branch().kind == BranchKind::DirectCall)
-                    .then_some(i)
-            })
+            .filter_map(|(i, o)| (o.call_target() == Some(bridge)).then_some(i))
             .collect(),
         "撤回入库调用",
     )?;
     for (original, new) in [(1, 2), (2, 1)] {
         let op = caller[argument(&caller, pos, original)?];
-        if op.mnemonic() != Mnemonic::Mov || op.register(0).map(|r| r.num()) != Some(original) {
+        if op.mnemonic() != Mnemonic::MOV || op.reg(0) != Some(original) {
             return Err("入库参数不是寄存器传递".into());
         }
-        let mut write = Assembler::new(op.address as usize);
-        write.push_u32((op.word & !31) | new);
-        edits.push(patch(image, op.address..op.address + 4, write)?);
+        let mut write = Assembler::new(op.ip() as usize);
+        write.push_u32((op.word() & !31) | new);
+        edits.push(patch(image, op.ip()..op.ip() + 4, write)?);
     }
     let mut replacement = Assembler::new(bridge as usize);
     dynasm!(replacement; .arch aarch64; ldr w3,[x1,local as u32]; cmp w3,0; cset w3,eq; mov w4,1; b extern found[ADD].start as usize);
@@ -341,38 +337,26 @@ pub fn prepare(
         serialized_body
             .iter()
             .filter_map(|op| {
-                let Instruction::Add64AddsubImm {
-                    Xd,
-                    Xn,
-                    imm,
-                    shift: Shift_Lsl0_Lsl12::Lsl0,
-                } = op.instruction
-                else {
-                    return None;
-                };
-                (Xd.num() == 1
-                    && !matches!(Xn.num(), 29 | 31)
+                let slot = op.adjustment()?;
+                (op.mnemonic() == Mnemonic::ADD
+                    && op.register(0) == Some(Register::X1)
+                    && !matches!(slot.base, 29 | 31)
                     && serialized_body.iter().any(|load| {
-                        load.mnemonic() == Mnemonic::Ldrsb
-                            && load.memory()
-                                == Some(Slot {
-                                    base: Xn.num(),
-                                    offset: i64::from(imm) + 23,
-                                })
+                        load.mnemonic() == Mnemonic::LDRSB && load.memory() == Some(slot.add(23))
                     }))
-                .then_some(u32::from(imm))
+                .then_some(u32::try_from(slot.offset).ok()?)
             })
             .collect(),
         "撤回提示文字字段",
     )?;
     let gate = start + code.offset().0 as u64;
     edits.push(origin(guard - 1, gate)?);
-    code.push_u32(root[nil].word);
+    code.push_u32(root[nil].word());
     original.address(&mut code, 0);
     let group_call = start + code.offset().0 as u64;
     dynasm!(code; .arch aarch64; bl extern own as usize; tbz w0,0,>peer);
-    code.push_u32(group.word);
-    dynasm!(code; .arch aarch64; b extern root[guard].address as usize; peer:);
+    code.push_u32(group.word());
+    dynasm!(code; .arch aarch64; b extern root[guard].ip() as usize; peer:);
     dynasm!(code; .arch aarch64
         ; str wzr,[sp,(tip.offset+local) as u32]
         ; ldr x8,[sp,(tip.offset+server) as u32]; add x8,x8,1; str x8,[sp,(tip.offset+server) as u32]
@@ -380,7 +364,7 @@ pub fn prepare(
     source.load(&mut code, 0);
     dynasm!(code; .arch aarch64
         ; add x0,x0,field; mov x1,0; adr x2,extern prefix as usize; mov x3,PREFIX.len() as u64; bl extern insert as usize
-        ; b extern root[argument(&root,serialized,0)?.min(argument(&root,serialized,8)?)].address as usize
+        ; b extern root[argument(&root,serialized,0)?.min(argument(&root,serialized,8)?)].ip() as usize
     );
     let parsed = start + code.offset().0 as u64;
     edits.push(origin(jump, parsed)?);
@@ -412,10 +396,7 @@ pub fn prepare(
         bytes,
     });
 
-    actions.push((
-        group_call..start + used as u64 - 4,
-        root[serialized].address,
-    ));
+    actions.push((group_call..start + used as u64 - 4, root[serialized].ip()));
     edits.extend(super::cleanups(
         image,
         found[REVOKE].start,
@@ -450,34 +431,34 @@ fn sender(image: &Image<'_>, function: &Range<u64>) -> Result<u64> {
             };
             let code = instructions(image, &function)?;
             if code.iter().enumerate().any(|(index, op)| {
-                op.mnemonic() == Mnemonic::Cmp
+                op.mnemonic() == Mnemonic::CMP
                     && op.register(0).is_some_and(|register| {
-                        argument(&code, index, register.num()).is_ok_and(|index| {
-                            code[index].mnemonic() == Mnemonic::Ldr
-                                && matches!(code[index].register(0), Some(Reg::W(_)))
+                        argument(&code, index, register.number()).is_ok_and(|index| {
+                            code[index].mnemonic() == Mnemonic::LDR
+                                && code[index]
+                                    .register(0)
+                                    .is_some_and(|r| r.class() == RegisterClass::W)
                                 && code[index].memory().is_some_and(|slot| slot.base == 0)
                         })
                     })
                     && op
                         .register(1)
-                        .and_then(|register| value(&code, index, register.num()))
+                        .and_then(|register| value(&code, index, register.number()))
                         == Some(10000)
                     && code
                         .get(index + 1)
-                        .is_some_and(|op| op.condition() == Some(Cond::Eq))
+                        .is_some_and(|op| op.condition() == Some(Condition::Eq))
             }) {
                 found.insert(entry);
             }
-            if !code
-                .iter()
-                .any(|op| op.branch().kind == BranchKind::DirectCall)
-            {
+            if !code.iter().any(|op| op.call_target().is_some()) {
                 pending.extend(
                     code.iter()
                         .filter(|op| {
-                            op.branch().kind == BranchKind::Direct && !op.branch().conditional
+                            op.instruction().flow().kind == FlowKind::DirectJump
+                                && !op.instruction().flow().conditional
                         })
-                        .filter_map(|op| op.branch().target)
+                        .filter_map(|op| op.instruction().branch_target())
                         .filter(|target| !function.contains(target)),
                 );
             }
@@ -486,27 +467,23 @@ fn sender(image: &Image<'_>, function: &Range<u64>) -> Result<u64> {
     unique(found.into_iter().collect(), "原生发送者判定")
 }
 
-fn parser(image: &Image<'_>, code: &[Op], tip: Slot) -> Result<u64> {
+fn parser(image: &Image<'_>, code: &[Record], tip: Slot) -> Result<u64> {
     let mut found = BTreeSet::new();
     for (index, op) in code.iter().enumerate() {
-        if op.branch().kind != BranchKind::DirectCall
-            || !pointer(code, index, 0).is_ok_and(|slot| slot == tip)
-        {
+        let Some(target) = op.call_target() else {
+            continue;
+        };
+        if !pointer(code, index, 0).is_ok_and(|slot| slot == tip) {
             continue;
         }
-        let target = op.branch().target.ok_or("找不到消息方法调用目标")?;
         let Some(function) = image.function(target)? else {
             continue;
         };
         let body = instructions(image, &function)?;
-        if body
-            .iter()
-            .filter(|op| op.branch().kind == BranchKind::DirectCall)
-            .count()
-            == 1
+        if body.iter().filter(|op| op.call_target().is_some()).count() == 1
             && body
                 .iter()
-                .any(|op| op.branch().kind == BranchKind::Indirect)
+                .any(|op| op.instruction().flow().kind == FlowKind::IndirectJump)
         {
             found.insert(target);
         }
@@ -514,17 +491,19 @@ fn parser(image: &Image<'_>, code: &[Op], tip: Slot) -> Result<u64> {
     unique(found.into_iter().collect(), "原生消息内容解析函数")
 }
 
-fn receiver(body: &[Op], parameter: u8) -> Result<u8> {
+fn receiver(body: &[Record], parameter: u8) -> Result<u8> {
     let first = body
         .iter()
-        .position(|op| op.branch().kind == BranchKind::DirectCall)
+        .position(|op| op.call_target().is_some())
         .ok_or("函数缺少调用")?;
     unique(
         body[..first]
             .iter()
-            .filter_map(|op| match op.instruction {
-                Instruction::MovOrr64LogShift { Xd, Xm } if Xm.num() == parameter => Some(Xd.num()),
-                _ => None,
+            .filter_map(|op| {
+                (op.mnemonic() == Mnemonic::MOV
+                    && op.instruction().code() == Code::ORR_64_LOG_SHIFT
+                    && op.reg(1) == Some(parameter))
+                .then_some(op.reg(0)?)
             })
             .collect(),
         "原生对象寄存器",
@@ -542,16 +521,18 @@ fn summary(
     let compare = unique(
         body.windows(4)
             .filter(|part| {
-                part[0].mnemonic() == Mnemonic::Ldr
-                    && part[1].mnemonic() == Mnemonic::Ldr
-                    && matches!(part[0].register(0), Some(Reg::W(_)))
+                part[0].mnemonic() == Mnemonic::LDR
+                    && part[1].mnemonic() == Mnemonic::LDR
+                    && part[0]
+                        .register(0)
+                        .is_some_and(|r| r.class() == RegisterClass::W)
                     && part[1]
                         .memory()
                         .is_some_and(|slot| slot.offset == message.local)
-                    && part[2].mnemonic() == Mnemonic::Cmp
+                    && part[2].mnemonic() == Mnemonic::CMP
                     && part[2].register(0) == part[0].register(0)
                     && part[2].register(1) == part[1].register(0)
-                    && part[3].condition() == Some(Cond::Hi)
+                    && part[3].condition() == Some(Condition::Hi)
             })
             .collect(),
         "撤回摘要的消息编号比较",
@@ -559,9 +540,7 @@ fn summary(
     let notify = unique(
         body.iter()
             .enumerate()
-            .filter(|(_, op)| {
-                op.branch().kind == BranchKind::DirectCall && op.branch().target == Some(update)
-            })
+            .filter(|(_, op)| op.call_target() == Some(update))
             .map(|(index, _)| index)
             .collect(),
         "撤回摘要的会话更新调用",
@@ -572,11 +551,9 @@ fn summary(
     let continuation = unique(
         body.iter()
             .filter(|op| {
-                op.address > body[notify].address
-                    && op.mnemonic() == Mnemonic::Ldr
-                    && op
-                        .register(0)
-                        .is_some_and(|register| register.num() == receiver)
+                op.ip() > body[notify].ip()
+                    && op.mnemonic() == Mnemonic::LDR
+                    && op.reg(0) == Some(receiver)
                     && op.memory()
                         == Some(Slot {
                             base: incoming,
@@ -586,15 +563,18 @@ fn summary(
             .collect(),
         "撤回群信息更新入口",
     )?;
-    let end = compare[3].branch().target.ok_or("找不到摘要处理延续位置")?;
+    let end = compare[3]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到摘要处理延续位置")?;
     let call = body
         .iter()
-        .rfind(|op| op.address < end && op.branch().kind == BranchKind::DirectCall)
+        .rfind(|op| op.ip() < end && op.call_target().is_some())
         .ok_or("找不到摘要内容处理调用")?;
     let sites = image.exception_sites(function.start)?;
     let site = sites
         .iter()
-        .find(|site| site.range.contains(&call.address) && site.landing != 0)
+        .find(|site| site.range.contains(&call.ip()) && site.landing != 0)
         .ok_or("找不到摘要对象的异常清理状态")?;
     let start = end - 24;
     let mut code = Assembler::new(start as usize);
@@ -602,27 +582,23 @@ fn summary(
     {
         dynasm!(code; .arch aarch64; mov x0, X(receiver));
     }
-    code.push_u32(continuation.word);
+    code.push_u32(continuation.word());
     session.add(24).store(&mut code, receiver);
     session.address(&mut code, 1);
     let call = start + code.offset().0 as u64;
     if !site.range.contains(&call) || !site.range.contains(&(call + 3)) {
         return Err("摘要刷新调用超出异常清理范围".into());
     }
-    dynasm!(code; .arch aarch64; bl extern refresh as usize; b extern (continuation.address + 4) as usize);
+    dynasm!(code; .arch aarch64; bl extern refresh as usize; b extern (continuation.ip() + 4) as usize);
     let mut edits = vec![patch(image, start..end, code)?];
-    let mut code = Assembler::new(compare[0].address as usize);
+    let mut code = Assembler::new(compare[0].ip() as usize);
     dynasm!(code; .arch aarch64; b extern end as usize);
-    edits.push(patch(
-        image,
-        compare[0].address..compare[3].address + 4,
-        code,
-    )?);
-    let mut code = Assembler::new(continuation.address as usize);
+    edits.push(patch(image, compare[0].ip()..compare[3].ip() + 4, code)?);
+    let mut code = Assembler::new(continuation.ip() as usize);
     dynasm!(code; .arch aarch64; b extern start as usize);
     edits.push(patch(
         image,
-        continuation.address..continuation.address + 4,
+        continuation.ip()..continuation.ip() + 4,
         code,
     )?);
     Ok(edits)
@@ -636,32 +612,32 @@ struct Comparison {
     order: usize,
 }
 
-fn comparisons(body: &[Op]) -> Vec<Comparison> {
+fn comparisons(body: &[Record]) -> Vec<Comparison> {
     let mut found = Vec::new();
     for (index, part) in body.windows(5).enumerate() {
-        if part[0].branch().kind != BranchKind::DirectCall
-            || part[1].mnemonic() != Mnemonic::Ldr
-            || part[2].mnemonic() != Mnemonic::Ldr
-            || !matches!(part[1].register(0), Some(Reg::X(_)))
+        if part[0].call_target().is_none()
+            || part[1].mnemonic() != Mnemonic::LDR
+            || part[2].mnemonic() != Mnemonic::LDR
+            || !part[1]
+                .register(0)
+                .is_some_and(|r| r.class() == RegisterClass::X)
             || !part[1].memory().is_some_and(|slot| slot.base == 0)
             || part[1].memory().map(|slot| slot.offset) != part[2].memory().map(|slot| slot.offset)
-            || part[3].mnemonic() != Mnemonic::Cmp
+            || part[3].mnemonic() != Mnemonic::CMP
             || part[3].register(0) != part[1].register(0)
             || part[3].register(1) != part[2].register(0)
-            || part[4].branch().kind != BranchKind::Direct
-            || !matches!(part[4].condition(), Some(Cond::Eq | Cond::Ne))
+            || part[4].instruction().flow().kind != FlowKind::DirectJump
+            || !matches!(part[4].condition(), Some(Condition::Eq | Condition::Ne))
         {
             continue;
         }
-        let second = (index + 5..body.len()).find(|&other| {
-            body[other].branch().kind == BranchKind::DirectCall
-                && body[other].branch().target == part[0].branch().target
-        });
+        let second = (index + 5..body.len())
+            .find(|&other| body[other].call_target() == part[0].instruction().branch_target());
         let Some(second) = second else {
             continue;
         };
         let Some(order) = (second + 1..body.len())
-            .find(|&other| matches!(body[other].condition(), Some(Cond::Ls | Cond::Hi)))
+            .find(|&other| matches!(body[other].condition(), Some(Condition::Ls | Condition::Hi)))
         else {
             continue;
         };
@@ -698,15 +674,19 @@ fn view(
     let local = unique(
         body.windows(3)
             .filter(|part| {
-                part[0].mnemonic() == Mnemonic::Ldr
-                    && matches!(part[0].register(0), Some(Reg::W(_)))
+                part[0].mnemonic() == Mnemonic::LDR
+                    && part[0]
+                        .register(0)
+                        .is_some_and(|r| r.class() == RegisterClass::W)
                     && part[0].memory().is_some_and(|slot| slot.base == 0)
-                    && part[1].mnemonic() == Mnemonic::Ldr
-                    && matches!(part[1].register(0), Some(Reg::W(_)))
+                    && part[1].mnemonic() == Mnemonic::LDR
+                    && part[1]
+                        .register(0)
+                        .is_some_and(|r| r.class() == RegisterClass::W)
                     && part[1].memory().is_some_and(|slot| slot.base == incoming)
                     && part[0].memory().map(|slot| slot.offset)
                         == part[1].memory().map(|slot| slot.offset)
-                    && part[2].mnemonic() == Mnemonic::Cmp
+                    && part[2].mnemonic() == Mnemonic::CMP
                     && part[2].register(0) == part[0].register(0)
                     && part[2].register(1) == part[1].register(0)
             })
@@ -718,18 +698,15 @@ fn view(
     )?;
     let cast = body[..first.call]
         .iter()
-        .rposition(|op| op.branch().kind == BranchKind::DirectCall)
+        .rposition(|op| op.call_target().is_some())
         .ok_or("找不到视图项类型转换")?;
 
     let transferred = argument(&body, cast, 2)?;
-    let r = body[transferred]
-        .register(1)
-        .ok_or("找不到消息视图类型寄存器")?
-        .num();
+    let r = body[transferred].reg(1).ok_or("找不到消息视图类型寄存器")?;
     let def = argument(&body, transferred, r)?;
     let view_type = image.literal(
-        &(body[def.checked_sub(1).ok_or("找不到消息视图类型页地址")?].address..function.end),
-        body[def + 1].address,
+        &(body[def.checked_sub(1).ok_or("找不到消息视图类型页地址")?].ip()..function.end),
+        body[def + 1].ip(),
         usize::from(r),
     )?;
     let wide = image.imports()?.remove("_wmemchr").unwrap_or_default();
@@ -739,7 +716,11 @@ fn view(
         let tests = code
             .iter()
             .enumerate()
-            .filter(|(_, o)| o.branch().target.is_some_and(|a| wide.contains(&a)))
+            .filter(|(_, o)| {
+                o.instruction()
+                    .branch_target()
+                    .is_some_and(|a| wide.contains(&a))
+            })
             .collect::<Vec<_>>();
         if tests.len() == 2 && tests.iter().all(|(i, _)| value(&code, *i, 2) == Some(4)) {
             accessors.insert(candidate.start);
@@ -748,23 +729,22 @@ fn view(
             .windows(3)
             .enumerate()
             .filter(|&(_index, part)| {
-                part[0].mnemonic() == Mnemonic::Lsl
-                    && part[1].mnemonic() == Mnemonic::And
-                    && part[2].mnemonic() == Mnemonic::Ccmp
+                part[0].mnemonic() == Mnemonic::LSL
+                    && part[1].mnemonic() == Mnemonic::AND
+                    && part[2].mnemonic() == Mnemonic::CCMP
                     && part[1].register(1) == part[0].register(0)
             })
             .map(|(index, part)| {
                 part[1]
                     .register(2)
-                    .and_then(|register| value(&code, index + 1, register.num()))
+                    .and_then(|register| value(&code, index + 1, register.number()))
             })
             .collect();
         if let [Some(first), Some(last)] = masks[..]
             && first == last
-            && code.iter().any(|op| {
-                op.branch().kind == BranchKind::DirectCall
-                    && op.branch().target == body[cast].branch().target
-            })
+            && code
+                .iter()
+                .any(|op| op.call_target() == body[cast].instruction().branch_target())
         {
             accessors.insert(candidate.start);
         }
@@ -776,109 +756,100 @@ fn view(
     for comparison in comparisons {
         let cast = body[..comparison.call]
             .iter()
-            .rposition(|op| op.branch().kind == BranchKind::DirectCall)
+            .rposition(|op| op.call_target().is_some())
             .ok_or("找不到视图项类型转换")?;
         let start = argument(&body, cast, 0)?;
         let object = body[cast + 1..comparison.call]
             .iter()
-            .find(|op| {
-                op.mnemonic() == Mnemonic::Str
-                    && op.register(0).is_some_and(|register| register.num() == 0)
-            })
+            .find(|op| op.mnemonic() == Mnemonic::STR && op.reg(0) == Some(0))
             .and_then(|op| op.memory())
             .ok_or("找不到消息视图共享对象")?;
         let copied = body[cast + 1..comparison.call]
             .iter()
             .find(|op| {
-                op.mnemonic() == Mnemonic::Stp
-                    && op.register(0).is_some_and(|register| register.num() == 0)
-                    && op.register(1).is_some_and(|register| register.num() != 31)
+                op.mnemonic() == Mnemonic::STP
+                    && op.reg(0) == Some(0)
+                    && op
+                        .register(1)
+                        .is_some_and(|register| register.number() != 31)
             })
             .ok_or("找不到消息视图共享对象副本")?;
         let copy = copied.memory().ok_or("找不到消息视图共享对象副本位置")?;
         let increment = body[cast + 1..comparison.call]
             .iter()
-            .find(|op| op.address > copied.address && op.mnemonic() == Mnemonic::Ldadd)
+            .find(|op| op.ip() > copied.ip() && op.mnemonic() == Mnemonic::LDADD)
             .ok_or("找不到消息视图引用计数")?;
         let counter = increment.memory().ok_or("找不到消息视图引用计数地址")?.base;
         let absent = body[cast + 1..comparison.call]
             .iter()
-            .find(|op| {
-                op.mnemonic() == Mnemonic::Cbz
-                    && op.register(0).is_some_and(|register| register.num() == 0)
-            })
-            .and_then(|op| op.branch().target)
+            .find(|op| op.mnemonic() == Mnemonic::CBZ && op.reg(0) == Some(0))
+            .and_then(|op| op.instruction().branch_target())
             .ok_or("找不到空视图项分支")?;
         let reason = body.iter().find(|op| {
-            op.address >= absent
-                && op.address < body[comparison.call].address
+            op.ip() >= absent
+                && op.ip() < body[comparison.call].ip()
                 && op.register(0).is_some_and(|register| {
                     value(
                         &body,
-                        (op.address - function.start) as usize / 4 + 1,
-                        register.num(),
+                        (op.ip() - function.start) as usize / 4 + 1,
+                        register.number(),
                     ) == Some(4)
                 })
-                && op.mnemonic() == Mnemonic::Mov
+                && op.mnemonic() == Mnemonic::MOV
         });
         let exit = body
             .iter()
-            .filter(|op| op.address >= absent && op.address < body[comparison.call].address)
+            .filter(|op| op.ip() >= absent && op.ip() < body[comparison.call].ip())
             .find(|op| {
-                op.branch().kind == BranchKind::Direct
-                    && !op.branch().conditional
+                op.instruction().flow().kind == FlowKind::DirectJump
+                    && !op.instruction().flow().conditional
                     && op
-                        .branch()
-                        .target
-                        .is_some_and(|target| target > body[comparison.call].address)
+                        .instruction()
+                        .branch_target()
+                        .is_some_and(|target| target > body[comparison.call].ip())
             })
-            .and_then(|op| op.branch().target)
+            .and_then(|op| op.instruction().branch_target())
             .ok_or("找不到空视图项清理位置")?;
         let island = sites
             .iter()
             .filter(|site| site.landing == 0)
             .find_map(|site| {
-                let address = site.range.start.max(body[comparison.second].address + 4);
-                (address + 8 <= body[comparison.order].address + 4 && address + 4 <= site.range.end)
+                let address = site.range.start.max(body[comparison.second].ip() + 4);
+                (address + 8 <= body[comparison.order].ip() + 4 && address + 4 <= site.range.end)
                     .then_some(address)
             })
             .ok_or("找不到视图访问的异常展开位置")?;
-        let begin = body[start].address;
-        let getter = body[comparison.call].address;
+        let begin = body[start].ip();
+        let getter = body[comparison.call].ip();
         let mut code = Assembler::new(begin as usize);
         object.address(&mut code, 8);
         #[allow(clippy::useless_conversion)]
         {
             dynasm!(code; .arch aarch64; mov x0, X(receiver));
         }
-        let operands = body[start].instruction.operands();
-        let memory = operands
-            .iter()
-            .find_map(|operand| {
-                if let Operand::Mem(memory) = operand {
-                    Some(memory)
-                } else {
-                    None
-                }
+        let memory = body[start]
+            .instruction()
+            .operands()
+            .find_map(|operand| match operand {
+                Operand::Memory(m) => Some(m),
+                _ => None,
             })
             .ok_or("找不到待比较的视图项")?;
+        let base = memory.base.register.number();
         match memory.offset {
-            Offset::Reg {
-                reg: Reg::X(index) | Reg::WX(DynRegZr::X(index)),
-                modifier,
-            } if modifier.is_none_or(|modifier| modifier.kind == ModifierKind::Lsl) => {
-                let shift = modifier.and_then(|modifier| modifier.amount).unwrap_or(0);
+            Offset::Register(index)
+                if index.register.class() == RegisterClass::X
+                    && index.modifier().is_none_or(|m| m.kind == ModifierKind::Lsl) =>
+            {
+                let shift = index.modifier().map_or(0, |m| u32::from(m.amount));
                 #[allow(clippy::useless_conversion)]
                 {
-                    dynasm!(code; .arch aarch64; add x1, X(memory.base.num()), X(index.num()), LSL shift);
+                    dynasm!(code; .arch aarch64; add x1,X(base),X(index.register.number()),LSL shift);
                 }
             }
-            Offset::Imm {
-                value,
-                mul_vl: false,
-            } => Slot {
-                base: memory.base.num(),
-                offset: value,
+            Offset::Immediate(value) => Slot {
+                base,
+                offset: value.signed(),
             }
             .address(&mut code, 1),
             _ => return Err("无法识别视图项的索引寻址".into()),
@@ -898,18 +869,20 @@ fn view(
             }
             dynasm!(code; .arch aarch64; cbz x8, extern getter as usize; add XSP(counter), x8, 8);
         }
-        code.push_u32(increment.word);
+        code.push_u32(increment.word());
         dynasm!(code; .arch aarch64; b extern getter as usize; absent:);
         if let Some(reason) = reason {
-            code.push_u32(reason.word);
+            code.push_u32(reason.word());
             dynasm!(code; .arch aarch64; b extern exit as usize);
         }
         let compare = begin + code.offset().0 as u64;
         let eq = body[comparison.equal];
-        let equal = if eq.condition() == Some(Cond::Eq) {
-            eq.branch().target.ok_or("找不到排序相等分支")?
+        let equal = if eq.condition() == Some(Condition::Eq) {
+            eq.instruction()
+                .branch_target()
+                .ok_or("找不到排序相等分支")?
         } else {
-            eq.address + 4
+            eq.ip() + 4
         };
         #[allow(clippy::useless_conversion)]
         {
@@ -919,19 +892,22 @@ fn view(
             );
         }
         let order = body[comparison.order];
-        let target = order.branch().target.ok_or("找不到消息排序跳转目标")?;
+        let target = order
+            .instruction()
+            .branch_target()
+            .ok_or("找不到消息排序跳转目标")?;
         match order.condition() {
-            Some(Cond::Ls) => dynasm!(code; .arch aarch64; b.ls extern target as usize),
-            Some(Cond::Hi) => dynasm!(code; .arch aarch64; b.hi extern target as usize),
+            Some(Condition::Ls) => dynasm!(code; .arch aarch64; b.ls extern target as usize),
+            Some(Condition::Hi) => dynasm!(code; .arch aarch64; b.hi extern target as usize),
             _ => return Err("无法识别消息排序条件".into()),
         }
-        dynasm!(code; .arch aarch64; b extern (order.address + 4) as usize);
+        dynasm!(code; .arch aarch64; b extern (order.ip() + 4) as usize);
         edits.push(patch(image, begin..getter, code)?);
-        let mut code = Assembler::new(body[comparison.equal].address as usize);
+        let mut code = Assembler::new(body[comparison.equal].ip() as usize);
         dynasm!(code; .arch aarch64; b extern compare as usize);
         edits.push(patch(
             image,
-            body[comparison.equal].address..body[comparison.equal].address + 4,
+            body[comparison.equal].ip()..body[comparison.equal].ip() + 4,
             code,
         )?);
         let mut code = Assembler::new(island as usize);
@@ -941,8 +917,8 @@ fn view(
     step.record(format!(
         "视图访问：call 0x{:08X} → call 0x{:08X}",
         body[cast]
-            .branch()
-            .target
+            .instruction()
+            .branch_target()
             .ok_or("找不到视图项类型转换目标")?
             - image.base(),
         accessor - image.base()

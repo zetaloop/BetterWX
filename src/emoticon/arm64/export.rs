@@ -4,7 +4,7 @@ use crate::image::{
     arm64::{Assembler, Op, argument, instructions, patch, pointer, value},
 };
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic};
+use niceasm::aarch64::{FlowKind, Mnemonic};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Api {
@@ -97,10 +97,10 @@ pub(super) fn api(
         }
         let b = instructions(image, &r)?;
         if b.windows(2).any(|w| {
-            w[0].mnemonic() == Mnemonic::Ldrb
+            w[0].mnemonic() == Mnemonic::LDRB
                 && w[0].memory().is_some_and(|s| s.base == 0 && s.offset == 1)
-                && w[1].word & 0xfffffc1f == 0x7103601f
-        }) && b.iter().any(|op| op.word & 0xfffffc1f == 0x7103fc1f)
+                && w[1].word() & 0xfffffc1f == 0x7103601f
+        }) && b.iter().any(|op| op.word() & 0xfffffc1f == 0x7103fc1f)
         {
             formats.insert(t);
         }
@@ -111,18 +111,18 @@ pub(super) fn api(
         let b = instructions(image, r)?;
         let head = &b[..b
             .iter()
-            .position(|op| op.branch().kind == BranchKind::DirectCall)
+            .position(|op| op.call_target().is_some())
             .unwrap_or(b.len())];
         if head.iter().any(|op| {
-            op.mnemonic() == Mnemonic::Str
-                && op.register(0).is_some_and(|r| r.num() == 2)
+            op.mnemonic() == Mnemonic::STR
+                && op.reg(0) == Some(2)
                 && op.memory().is_some_and(|s| matches!(s.base, 29 | 31))
         }) && image
             .calls(r)?
             .iter()
             .any(|(_, t)| found[WRITE].contains_key(t))
             && b.iter().any(|op| {
-                op.mnemonic() == Mnemonic::Ldrsb && op.memory().is_some_and(|s| s.offset == 23)
+                op.mnemonic() == Mnemonic::LDRSB && op.memory().is_some_and(|s| s.offset == 23)
             })
         {
             writes.insert(r.start);
@@ -132,7 +132,7 @@ pub(super) fn api(
     let b = instructions(image, worker)?;
     let ret = b
         .iter()
-        .position(|op| op.mnemonic() == Mnemonic::Ret)
+        .position(|op| op.mnemonic() == Mnemonic::RET)
         .ok_or("复制函数缺少返回")?;
     let term = |name: &str| {
         unique(
@@ -149,13 +149,12 @@ pub(super) fn api(
     let resume = term("__Unwind_Resume")?;
     let cleanup = b
         .iter()
-        .rposition(|op| op.branch().target == Some(resume))
+        .rposition(|op| op.instruction().branch_target() == Some(resume))
         .ok_or("缺少复制异常展开")?;
     let shared_drop = b[ret..cleanup]
         .iter()
         .rev()
-        .find(|op| op.branch().kind == BranchKind::DirectCall)
-        .and_then(|op| op.branch().target)
+        .find_map(Op::call_target)
         .ok_or("缺少复制结果析构")?;
     let mut strings = BTreeSet::new();
     for (_, t) in image.calls(worker)? {
@@ -167,7 +166,7 @@ pub(super) fn api(
         }
         let b = instructions(image, &r)?;
         if b.first().is_some_and(|op| {
-            op.mnemonic() == Mnemonic::Ldrsb
+            op.mnemonic() == Mnemonic::LDRSB
                 && op.memory().is_some_and(|s| s.base == 0 && s.offset == 23)
         }) && image
             .calls(&r)?
@@ -211,66 +210,69 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
     };
     let index = |a: u64| ((a - range.start) / 4) as usize;
     let gate = b[index(*exists) + 1];
-    let failure = gate.branch().target.ok_or("缺少无路径分支")?;
-    if gate.word & 0xfff8001f != 0x36000000 {
+    let failure = gate.instruction().branch_target().ok_or("缺少无路径分支")?;
+    if gate.word() & 0xfff8001f != 0x36000000 {
         return Err("无法识别复制路径检查".into());
     }
-    let success = gate.address + 4;
+    let success = gate.ip() + 4;
     let base = unique(
         b[..index(*path)]
             .iter()
-            .filter(|op| {
-                op.mnemonic() == Mnemonic::Mov && op.register(1).is_some_and(|r| r.num() == 0)
-            })
-            .filter_map(|op| op.register(0).map(|r| r.num()))
+            .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
+            .filter_map(|op| op.reg(0))
             .collect(),
         "复制任务保存对象",
     )?;
     let arg = b[crate::image::arm64::argument(&b, index(*path), 0)?];
-    let exarmo_aarch64::Instruction::Add64AddsubImm { Xn, imm, .. } = arg.instruction else {
-        return Err("找不到消息参数偏移".into());
-    };
-    if Xn.num() != 0 {
+    let slot = arg
+        .adjustment()
+        .filter(|_| arg.mnemonic() == Mnemonic::ADD)
+        .ok_or("找不到消息参数偏移")?;
+    if slot.base != 0 {
         return Err("找不到消息对象基址".into());
     }
-    let offset = i32::from(imm) + 8;
+    let offset = i32::try_from(slot.offset)? + 8;
     let result_end = index(failure) - 1;
-    let end = b[result_end].branch().target.ok_or("缺少成功任务返回")?;
+    let end = b[result_end]
+        .instruction()
+        .branch_target()
+        .ok_or("缺少成功任务返回")?;
     let begin = b[..result_end]
         .iter()
-        .rposition(|op| op.mnemonic() == Mnemonic::Cbz && op.branch().target == Some(end))
+        .rposition(|op| {
+            op.mnemonic() == Mnemonic::CBZ && op.instruction().branch_target() == Some(end)
+        })
         .ok_or("找不到原生所有权清理")?;
-    let reg = b[begin].register(0).ok_or("找不到结果所有者")?.num();
+    let reg = b[begin].reg(0).ok_or("找不到结果所有者")?;
     let owner = unique(
         b[index(success)..begin]
             .iter()
-            .filter(|op| {
-                op.mnemonic() == Mnemonic::Stp && op.register(1).is_some_and(|r| r.num() == reg)
-            })
+            .filter(|op| op.mnemonic() == Mnemonic::STP && op.reg(1) == Some(reg))
             .filter_map(|op| op.memory().filter(|s| s.base == 31))
             .map(|s| s.offset)
             .collect(),
         "复制结果临时所有者",
     )?;
     let release = b[result_end - 1]
-        .branch()
-        .target
+        .instruction()
+        .branch_target()
         .ok_or("缺少任务引用释放")?;
     let ret = b
         .iter()
-        .position(|op| op.mnemonic() == Mnemonic::Ret)
+        .position(|op| op.mnemonic() == Mnemonic::RET)
         .ok_or("缺少任务返回")?;
     let drop = unique(
         calls
             .iter()
             .filter(|(pc, _)| {
-                *pc > b[ret].address
+                *pc > b[ret].ip()
                     && pointer(&b, index(*pc), 0).is_ok_and(|s| s.base == 31 && s.offset == owner)
             })
             .filter_map(|(_, t)| {
                 let r = image.function(*t).ok()??;
                 let ops = instructions(image, &r).ok()?;
-                (ops.iter().any(|op| op.branch().target == Some(release))
+                (ops.iter()
+                    .any(|op| op.instruction().branch_target() == Some(release))
                     && ops
                         .iter()
                         .any(|op| op.memory().is_some_and(|s| s.base == 0 && s.offset == 8)))
@@ -279,7 +281,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
             .collect(),
         "复制结果原生析构",
     )?;
-    let cleanup = b[begin].address;
+    let cleanup = b[begin].ip();
     let test = cleanup + 12;
     let mut c = Assembler::new(cleanup as usize);
     dynasm!(c; .arch aarch64
@@ -294,13 +296,13 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
         ; b.eq extern success as usize
         ; b extern failure as usize
     );
-    let mut pred = Assembler::new(gate.address as usize);
+    let mut pred = Assembler::new(gate.ip() as usize);
     dynasm!(pred; .arch aarch64; tbz w0, 0, extern test as usize);
-    if b[result_end].branch().kind != BranchKind::Direct {
+    if b[result_end].instruction().flow().kind != FlowKind::DirectJump {
         return Err("缺少成功任务延续点".into());
     }
     Ok(vec![
-        patch(image, gate.address..success, pred)?,
+        patch(image, gate.ip()..success, pred)?,
         patch(image, cleanup..failure, c)?,
     ])
 }
@@ -311,27 +313,39 @@ pub(super) fn filename(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
         body.windows(8)
             .enumerate()
             .filter_map(|(i, w)| {
-                (w[2].mnemonic() == Mnemonic::Cmp
-                    && w[3].branch().target.is_some()
-                    && w[4].word == 0xf1000d1f
-                    && w[5].word & 0xff00001f == 0x54000000
-                    && w[6].word == 0xf100ad1f
-                    && w[7].word & 0xff00001f == 0x54000001
+                (w[2].mnemonic() == Mnemonic::CMP
+                    && w[3].instruction().branch_target().is_some()
+                    && w[4].word() == 0xf1000d1f
+                    && w[5].word() & 0xff00001f == 0x54000000
+                    && w[6].word() == 0xf100ad1f
+                    && w[7].word() & 0xff00001f == 0x54000001
                     && value(&body, i + 2, 9) == Some((6u64 << 32) | 48))
                 .then_some(i)
             })
             .collect(),
         "文件名消息分类",
     )?;
-    let low = body[i].address;
-    let high = body[i + 3].branch().target.ok_or("文件分类目标")?;
+    let low = body[i].ip();
+    let high = body[i + 3]
+        .instruction()
+        .branch_target()
+        .ok_or("文件分类目标")?;
     let j = ((high - f.start) / 4) as usize;
-    let pic = body[i + 5].branch().target.ok_or("图片命名")?;
-    let other = body[i + 7].branch().target.ok_or("文件名分派")?;
-    let file = body[j + 3].branch().target.ok_or("附件命名")?;
+    let pic = body[i + 5]
+        .instruction()
+        .branch_target()
+        .ok_or("图片命名")?;
+    let other = body[i + 7]
+        .instruction()
+        .branch_target()
+        .ok_or("文件名分派")?;
+    let file = body[j + 3]
+        .instruction()
+        .branch_target()
+        .ok_or("附件命名")?;
     if value(&body, j + 2, 9) != Some((6u64 << 32) | 49)
         || value(&body, j + 6, 9) != Some((130u64 << 32) | 49)
-        || body[j + 7].branch().target != Some(other)
+        || body[j + 7].instruction().branch_target() != Some(other)
     {
         return Err("附件消息分类不同".into());
     }
@@ -367,24 +381,24 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
     let b = instructions(image, f)?;
     let first = b
         .iter()
-        .position(|op| op.branch().kind == BranchKind::DirectCall)
+        .position(|op| op.call_target().is_some())
         .ok_or("缺少复制消息类型查询")?;
-    let reg = |op: &Op, n| op.register(n).map(|r| r.num());
-    let flag = reg(&b[first + 1], 0)
-        .filter(|_| b[first + 1].mnemonic() == Mnemonic::Mov && reg(&b[first + 1], 1) == Some(0))
+    let flag = b[first + 1]
+        .reg(0)
+        .filter(|_| b[first + 1].mnemonic() == Mnemonic::MOV && b[first + 1].reg(1) == Some(0))
         .ok_or("找不到剪贴板格式标记")?;
     let this = unique(
         b[..first]
             .iter()
-            .filter(|op| op.mnemonic() == Mnemonic::Mov && reg(op, 1) == Some(0))
-            .filter_map(|op| reg(op, 0))
+            .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
+            .filter_map(|op| op.reg(0))
             .collect(),
         "剪贴板聊天项",
     )?;
     let mark = b
         .iter()
         .position(|op| {
-            matches!(op.mnemonic(), Mnemonic::Strb | Mnemonic::Sturb) && reg(op, 0) == Some(flag)
+            matches!(op.mnemonic(), Mnemonic::STRB | Mnemonic::STURB) && op.reg(0) == Some(flag)
         })
         .ok_or("缺少图片标记存储")?;
     let i = unique(
@@ -392,12 +406,12 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
             .windows(6)
             .enumerate()
             .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::Cbz
-                    && w[3].mnemonic() == Mnemonic::Ldadd
-                    && w[4].mnemonic() == Mnemonic::Ldr
-                    && w[5].mnemonic() == Mnemonic::Cbz
-                    && w[0].branch().target == w[5].branch().target)
-                    .then_some(i)
+                (w[0].mnemonic() == Mnemonic::CBZ
+                    && w[3].mnemonic() == Mnemonic::LDADD
+                    && w[4].mnemonic() == Mnemonic::LDR
+                    && w[5].mnemonic() == Mnemonic::CBZ
+                    && w[0].instruction().branch_target() == w[5].instruction().branch_target())
+                .then_some(i)
             })
             .collect(),
         "复制结果引用交接",
@@ -405,7 +419,7 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
     let source = b[i - 2].memory().ok_or("复制结果来源")?;
     let dest = b[i - 1].memory().ok_or("复制结果存储")?;
     let control = b[i + 4].memory().ok_or("复制结果控制块")?;
-    let end = b[i].branch().target.ok_or("复制结果延续点")?;
+    let end = b[i].instruction().branch_target().ok_or("复制结果延续点")?;
     if source.base != 31
         || dest.base != 31
         || source.offset == dest.offset
@@ -413,16 +427,16 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
         || control.base != source.base
         || !matches!(
             (b[i - 2].mnemonic(), b[i - 1].mnemonic()),
-            (Mnemonic::Ldp, Mnemonic::Stp) | (Mnemonic::Ldr, Mnemonic::Str)
+            (Mnemonic::LDP, Mnemonic::STP) | (Mnemonic::LDR, Mnemonic::STR)
         )
         || !b[i..((end - f.start) / 4) as usize]
             .iter()
-            .any(|op| op.mnemonic() == Mnemonic::Ldaddal)
+            .any(|op| op.mnemonic() == Mnemonic::LDADDAL)
     {
         return Err("消息引用转移不一致".into());
     }
     // The destination owns the same reference; the temporary was immediately destroyed.
-    let from = b[i].address;
+    let from = b[i].ip();
     let mut c = Assembler::new(from as usize);
     dynasm!(c; .arch aarch64
         ; ldr w8, [X(this), kind as u32]
@@ -467,7 +481,7 @@ pub(super) fn worker(
     let native = unique(
         calls
             .iter()
-            .filter(|(pc, _)| *pc > b[name].address && value(&b, index(*pc), 6) == Some(92))
+            .filter(|(pc, _)| *pc > b[name].ip() && value(&b, index(*pc), 6) == Some(92))
             .map(|(pc, _)| index(*pc))
             .collect(),
         "复制源文件",
@@ -475,33 +489,37 @@ pub(super) fn worker(
     let buf = pointer(&b, native, 5)?;
     let wrap = |i: usize, r| -> Result<(u8, u32)> {
         let arg = b[argument(&b, i, r)?];
-        let exarmo_aarch64::Instruction::Add64AddsubImm { Xn, imm, .. } = arg.instruction else {
-            return Err("缺少复制对象字段".into());
-        };
-        Ok((Xn.num(), u32::from(imm)))
+        let slot = arg
+            .adjustment()
+            .filter(|_| arg.mnemonic() == Mnemonic::ADD)
+            .ok_or("缺少复制对象字段")?;
+        Ok((slot.base, u32::try_from(slot.offset)?))
     };
     let (capture, source) = wrap(native, 0)?;
     let (_, message) = wrap(name, 0)?;
     let hold = b[..check]
         .iter()
         .position(|op| {
-            op.mnemonic() == Mnemonic::Stp
+            op.mnemonic() == Mnemonic::STP
                 && op.memory().is_some_and(|s| s.base == 0)
-                && op.register(0).is_some_and(|r| r.num() == 31)
+                && op.reg(0) == Some(31)
         })
         .ok_or("复制结果未交接")?;
     let owner = b[hold - 1].memory().ok_or("缺少结果所有权暂存")?;
-    let pair = (b[hold - 1].mnemonic() == Mnemonic::Stp).then(|| b[hold - 1].word);
+    let pair = (b[hold - 1].mnemonic() == Mnemonic::STP).then(|| b[hold - 1].word());
     let pre = argument(&b, check, 0)?;
     let ok = b[native + 1..]
         .iter()
-        .position(|o| o.mnemonic() == Mnemonic::Cbz && o.word >> 31 == 0)
+        .position(|o| o.mnemonic() == Mnemonic::CBZ && o.word() >> 31 == 0)
         .ok_or("缺少复制成功判断")?
         + native
         + 1;
     let existing = |pc| map.get(&pc).copied().ok_or("复制路径未对应原生函数");
-    let success = existing(b[ok + 1].address)?;
-    let failed_pc = b[ok].branch().target.ok_or("缺少复制失败路径")?;
+    let success = existing(b[ok + 1].ip())?;
+    let failed_pc = b[ok]
+        .instruction()
+        .branch_target()
+        .ok_or("缺少复制失败路径")?;
     let failed = existing(failed_pc)?;
     let suffix_pc = calls
         .iter()
@@ -510,10 +528,10 @@ pub(super) fn worker(
         .0
         + 4;
     let no_name = existing(suffix_pc)?;
-    let ordinary = existing(b[name + 1].address)?;
+    let ordinary = existing(b[name + 1].ip())?;
     let mut c = Assembler::new(f.start as usize);
     for op in &b[..pre] {
-        c.push_u32(op.word);
+        c.push_u32(op.word());
     }
     dynasm!(c; .arch aarch64
         ; mov x19, x0

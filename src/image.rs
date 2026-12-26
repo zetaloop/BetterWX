@@ -551,30 +551,13 @@ impl<'a> Image<'a> {
                     .collect())
             }
             Architecture::Aarch64 => {
-                use exarmo_aarch64::{BranchKind, Operand};
-
+                use arm64::Op;
                 let bytes = self.data(function.start, (function.end - function.start) as usize)?;
-                Ok(bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, bytes)| {
-                        let instruction =
-                            exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok()?;
-                        if instruction.branch().kind != BranchKind::DirectCall {
-                            return None;
-                        }
-                        let address = function.start + index as u64 * 4;
-                        instruction
-                            .operands()
-                            .iter()
-                            .find_map(|operand| match operand {
-                                Operand::Label { offset, pc } => {
-                                    Some((address, pc.target(address, *offset, 64)))
-                                }
-                                _ => None,
-                            })
+                Ok(niceasm::aarch64::Decoder::new(bytes, function.start)
+                    .records()
+                    .filter_map(|result| {
+                        let op = result.ok()?;
+                        Some((op.ip(), op.call_target()?))
                     })
                     .collect())
             }

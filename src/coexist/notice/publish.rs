@@ -13,7 +13,7 @@ pub(super) fn dictionary(image: &Image<'_>, post: &Range<u64>, send: u64) -> Res
             body.iter().enumerate().filter_map(|(i, op)| {
                 (objc::arm_selector(image, &body, i, send).is_some_and(|s| selector.contains(&s))
                     && arm64::value(&body, i, 4) == Some(2))
-                .then_some(op.address..op.address + 4)
+                .then_some(op.ip()..op.ip() + 4)
             }),
             "通知字典构造",
         );

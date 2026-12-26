@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic as ArmMnemonic};
 use iced_x86::{
     Code, Instruction, MemoryOperand, Mnemonic, Register,
     code_asm::{CodeAssembler, rax, rbx, rdi, rdx},
 };
+use niceasm::aarch64::Mnemonic as ArmMnemonic;
 use object::Architecture;
 
 use crate::{
@@ -235,8 +235,6 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
 fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     use arm64::{Assembler, Op};
     let b = arm64::instructions(image, f)?;
-    let target = |op: &Op| op.branch().target;
-    let reg = |op: &Op, n| op.register(n).map(|r| r.num());
     let send = |sel: &[u64]| {
         b.iter()
             .enumerate()
@@ -248,31 +246,31 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     let utf = send(&api.utf8)?;
     let setter = send(&api.template)?;
     let arg = arm64::argument(&b, setter, 2)?;
-    if arm64::value(&b, setter, 2) != Some(1) || b[arg].word != 0x52800022 {
+    if arm64::value(&b, setter, 2) != Some(1) || b[arg].word() != 0x52800022 {
         return Err("无法识别模板显示参数".into());
     }
     let start = b[..utf]
         .iter()
         .find(|op| {
-            op.mnemonic() == ArmMnemonic::Mov && reg(op, 0) == Some(19) && reg(op, 1) == Some(2)
+            op.mnemonic() == ArmMnemonic::MOV && op.reg(0) == Some(19) && op.reg(1) == Some(2)
         })
         .ok_or("找不到图标路径输入")?
-        .address;
+        .ip();
     let ctor = utf
         + 1
         + b[utf + 1..]
             .iter()
-            .position(|op| op.branch().kind == BranchKind::DirectCall)
+            .position(|op| op.call_target().is_some())
             .ok_or("找不到图标路径字节串构造")?;
     let slot = arm64::pointer(&b, ctor, 0)?;
     let limit = b[ctor + 1..]
         .iter()
         .find(|op| {
-            matches!(op.mnemonic(), ArmMnemonic::Ldr | ArmMnemonic::Ldur)
+            matches!(op.mnemonic(), ArmMnemonic::LDR | ArmMnemonic::LDUR)
                 && op.memory() == Some(slot)
         })
         .ok_or("找不到图标路径字节串读取")?
-        .address;
+        .ip();
     let mut code = Assembler::new(start as usize);
     let selector = |code: &mut Assembler, addr: u64| {
         dynasm!(code; .arch aarch64; adrp x8, extern (addr & !4095) as usize; ldr x1,[x8,(addr & 4095) as u32]);
@@ -281,7 +279,10 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     selector(&mut code, api.append);
     dynasm!(code; .arch aarch64; bl extern api.send as usize; bl extern api.retain as usize; mov x19,x0);
     let owned = start + code.offset().0 as u64;
-    let utf_target = target(&b[utf]).ok_or("找不到 UTF8String 入口")?;
+    let utf_target = b[utf]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到 UTF8String 入口")?;
     if utf_target == api.send {
         selector(
             &mut code,
@@ -290,16 +291,19 @@ fn arm(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     }
     dynasm!(code; .arch aarch64; bl extern utf_target as usize);
     for op in &b[utf + 1..ctor] {
-        code.push_u32(op.word);
+        code.push_u32(op.word());
     }
-    let ctor = target(&b[ctor]).ok_or("找不到图标路径字节串构造")?;
+    let ctor = b[ctor]
+        .instruction()
+        .branch_target()
+        .ok_or("找不到图标路径字节串构造")?;
     dynasm!(code; .arch aarch64; bl extern ctor as usize);
     Ok(PathCode {
         start,
         limit,
         owned,
         bytes: code.finalize()?,
-        template: b[arg].address,
+        template: b[arg].ip(),
         mono: 0x22,
         color: 0x02,
     })

@@ -1,32 +1,32 @@
 use super::*;
-use crate::image::arm64::{Assembler, instructions};
+use crate::image::arm64::{Assembler, Op, instructions};
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use exarmo_aarch64::{BranchKind, Mnemonic};
+use niceasm::aarch64::Mnemonic;
 
 pub(super) fn original(image: &Image<'_>, f: &Range<u64>, atexit: u64) -> Result<Program> {
     let b = instructions(image, f)?;
     let start = b
         .iter()
-        .position(|op| matches!(op.mnemonic(), Mnemonic::Adr | Mnemonic::Adrp))
+        .position(|op| matches!(op.mnemonic(), Mnemonic::ADR | Mnemonic::ADRP))
         .ok_or("找不到文件初始化开始位置")?;
     let end = b
         .iter()
-        .position(|op| op.mnemonic() == Mnemonic::Ldp)
+        .position(|op| op.mnemonic() == Mnemonic::LDP)
         .ok_or("找不到文件初始化的栈恢复")?;
     let last = b
         .iter()
         .position(|op| op.mnemonic() == Mnemonic::B)
         .ok_or("找不到文件初始化尾调用")?;
-    if b[last].branch().target != Some(atexit)
+    if b[last].instruction().branch_target() != Some(atexit)
         || last <= end
-        || !b[end..last].iter().all(|op| op.mnemonic() == Mnemonic::Ldp)
+        || !b[end..last].iter().all(|op| op.mnemonic() == Mnemonic::LDP)
         || !(19..=22).all(|r| {
-            b[..start].iter().any(|op| {
-                op.mnemonic() == Mnemonic::Stp
-                    && (0..2).any(|i| op.register(i).is_some_and(|v| v.num() == r))
-            }) && b[end..last]
+            b[..start]
                 .iter()
-                .any(|op| (0..2).any(|i| op.register(i).is_some_and(|v| v.num() == r)))
+                .any(|op| op.mnemonic() == Mnemonic::STP && (0..2).any(|i| op.reg(i) == Some(r)))
+                && b[end..last]
+                    .iter()
+                    .any(|op| (0..2).any(|i| op.reg(i) == Some(r)))
         })
     {
         return Err("文件初始化的寄存器保存和恢复不匹配".into());
@@ -34,28 +34,28 @@ pub(super) fn original(image: &Image<'_>, f: &Range<u64>, atexit: u64) -> Result
     if !b[start..end].iter().all(|op| {
         matches!(
             op.mnemonic(),
-            Mnemonic::Adr
-                | Mnemonic::Adrp
-                | Mnemonic::Mov
-                | Mnemonic::Add
-                | Mnemonic::Bl
-                | Mnemonic::Nop
+            Mnemonic::ADR
+                | Mnemonic::ADRP
+                | Mnemonic::MOV
+                | Mnemonic::ADD
+                | Mnemonic::BL
+                | Mnemonic::NOP
         )
     }) {
         return Err("文件对象初始化包含额外操作".into());
     }
     let calls = b[..=last]
         .iter()
-        .filter(|op| op.branch().kind == BranchKind::DirectCall || op.address == b[last].address)
+        .filter(|op| op.call_target().is_some() || op.ip() == b[last].ip())
         .map(|op| {
             (
-                op.branch().target.unwrap(),
-                [0, 1, 2].map(|p| image.literal(f, op.address, p).ok()),
+                op.instruction().branch_target().unwrap(),
+                [0, 1, 2].map(|p| image.literal(f, op.ip(), p).ok()),
             )
         })
         .collect::<Vec<_>>();
     let mut epilogue = image
-        .data(b[end].address, (b[last].address - b[end].address) as usize)?
+        .data(b[end].ip(), (b[last].ip() - b[end].ip()) as usize)?
         .to_vec();
     epilogue.extend(0xd65f03c0u32.to_le_bytes());
     Ok(Program {

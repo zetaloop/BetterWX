@@ -1,9 +1,10 @@
+use crate::image::arm64::Op;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
 
-use exarmo_aarch64::{BranchKind, Cond, Mnemonic};
+use niceasm::aarch64::{Condition, FlowKind, Mnemonic};
 
 use crate::{
     Result,
@@ -21,10 +22,10 @@ pub fn detect(
     let mut fields = BTreeSet::new();
     let mut outputs = BTreeSet::new();
     for (index, op) in body.iter().enumerate() {
-        if op.branch().kind != BranchKind::DirectCall
+        if op.instruction().flow().kind != FlowKind::DirectCall
             || !op
-                .branch()
-                .target
+                .instruction()
+                .branch_target()
                 .is_some_and(|target| targets.contains(&target))
         {
             continue;
@@ -35,7 +36,7 @@ pub fn detect(
         fields.insert(value);
         if value == 19
             && let Ok(index) = arm64::argument(&body, index, 2)
-            && matches!(body[index].mnemonic(), Mnemonic::Ldr | Mnemonic::Ldur)
+            && matches!(body[index].mnemonic(), Mnemonic::LDR | Mnemonic::LDUR)
             && let Some(slot) = body[index].memory()
         {
             outputs.insert(slot);
@@ -56,32 +57,34 @@ pub fn detect(
         let [pointer, count] = pair else {
             unreachable!()
         };
-        if !matches!(pointer.mnemonic(), Mnemonic::Ldr | Mnemonic::Ldur)
+        if !matches!(pointer.mnemonic(), Mnemonic::LDR | Mnemonic::LDUR)
             || !pointer.memory().is_some_and(|slot| outputs.contains(&slot))
-            || !matches!(count.mnemonic(), Mnemonic::Ldr | Mnemonic::Ldur)
+            || !matches!(count.mnemonic(), Mnemonic::LDR | Mnemonic::LDUR)
             || !count.memory().is_some_and(|slot| {
-                slot.offset == 16 && pointer.register(0).is_some_and(|r| r.num() == slot.base)
+                slot.offset == 16 && pointer.register(0).is_some_and(|r| r.number() == slot.base)
             })
         {
             continue;
         }
-        let mut registers = BTreeSet::from([count.register(0).ok_or("缺少计数寄存器")?.num()]);
+        let mut registers = BTreeSet::from([count.reg(0).ok_or("缺少计数寄存器")?]);
         let mut memory = BTreeSet::new();
         let mut compared = false;
         for &op in &body[index + 2..] {
-            if op.branch().kind != BranchKind::None {
+            if op.instruction().flow().kind != FlowKind::Next {
                 break;
             }
             match op.mnemonic() {
-                Mnemonic::Cmp => {
-                    compared = op.register(0).is_some_and(|r| registers.contains(&r.num()))
+                Mnemonic::CMP => {
+                    compared = op
+                        .register(0)
+                        .is_some_and(|r| registers.contains(&r.number()))
                 }
-                Mnemonic::Csel if compared && op.condition() == Some(Cond::Gt) => {
-                    let unchanged = op.register(2).ok_or("缺少计数未变时的目标寄存器")?.num();
-                    let word = (op.word & !(31 << 5)) | (u32::from(unchanged) << 5);
-                    let offset = image.offset(op.address)?;
+                Mnemonic::CSEL if compared && op.condition() == Some(Condition::Gt) => {
+                    let unchanged = op.reg(2).ok_or("缺少计数未变时的目标寄存器")?;
+                    let word = (op.word() & !(31 << 5)) | (u32::from(unchanged) << 5);
+                    let offset = image.offset(op.ip())?;
                     found.insert(
-                        op.address,
+                        op.ip(),
                         Edit {
                             range: offset..offset + 4,
                             bytes: word.to_le_bytes().to_vec(),
@@ -89,27 +92,31 @@ pub fn detect(
                     );
                     break;
                 }
-                Mnemonic::Ldr | Mnemonic::Ldur | Mnemonic::Mov | Mnemonic::Movk => {
-                    let known = if op.mnemonic() == Mnemonic::Mov {
-                        op.register(1).is_some_and(|r| registers.contains(&r.num()))
+                Mnemonic::LDR | Mnemonic::LDUR | Mnemonic::MOV | Mnemonic::MOVK => {
+                    let known = if op.mnemonic() == Mnemonic::MOV {
+                        op.register(1)
+                            .is_some_and(|r| registers.contains(&r.number()))
                     } else {
                         op.memory().is_some_and(|slot| memory.contains(&slot))
                     };
                     if let Some(reg) = op.register(0) {
-                        registers.remove(&reg.num());
+                        registers.remove(&reg.number());
                         if known {
-                            registers.insert(reg.num());
+                            registers.insert(reg.number());
                         }
                     }
                 }
-                Mnemonic::Str | Mnemonic::Stur | Mnemonic::Stp => {
+                Mnemonic::STR | Mnemonic::STUR | Mnemonic::STP => {
                     let Some(slot) = op.memory() else {
                         break;
                     };
-                    for i in 0..if op.mnemonic() == Mnemonic::Stp { 2 } else { 1 } {
+                    for i in 0..if op.mnemonic() == Mnemonic::STP { 2 } else { 1 } {
                         let slot = slot.add(i as i64 * 8);
                         memory.remove(&slot);
-                        if op.register(i).is_some_and(|r| registers.contains(&r.num())) {
+                        if op
+                            .register(i)
+                            .is_some_and(|r| registers.contains(&r.number()))
+                        {
                             memory.insert(slot);
                         }
                     }

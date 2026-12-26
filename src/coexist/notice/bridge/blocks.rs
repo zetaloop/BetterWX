@@ -1,7 +1,9 @@
+use crate::image::arm64::Op;
 use crate::{
     Result,
     image::{Image, arm64},
 };
+use niceasm::aarch64::{Mnemonic, Record, RegisterClass};
 use std::{collections::BTreeMap, ops::Range};
 
 pub(super) struct Descriptor {
@@ -14,36 +16,17 @@ fn integer(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().unwrap())
 }
 
-pub(super) fn arm_address(image: &Image<'_>, body: &[arm64::Op], register: u8) -> Option<u64> {
-    use exarmo_aarch64::{Mnemonic, Operand};
+pub(super) fn arm_address(image: &Image<'_>, body: &[Record], register: u8) -> Option<u64> {
     let i = arm64::argument(body, body.len(), register).ok()?;
     let op = body[i];
     match op.mnemonic() {
-        Mnemonic::Adr | Mnemonic::Adrp => op.instruction.operands().iter().find_map(|v| {
-            if let Operand::Label { offset, pc } = v {
-                Some(pc.target(op.address, *offset, 64))
-            } else {
-                None
-            }
-        }),
-        Mnemonic::Mov => arm_address(image, &body[..i], op.register(1)?.num()),
-        Mnemonic::Add | Mnemonic::Sub => {
-            let delta = op.instruction.operands().iter().find_map(|v| {
-                if let Operand::Imm { value, modifier } = v {
-                    Some(*value << modifier.and_then(|m| m.amount).unwrap_or(0))
-                } else {
-                    None
-                }
-            })?;
-            arm_address(image, &body[..i], op.register(1)?.num())?.checked_add_signed(
-                if op.mnemonic() == Mnemonic::Sub {
-                    -delta
-                } else {
-                    delta
-                },
-            )
+        Mnemonic::ADR | Mnemonic::ADRP => op.label(),
+        Mnemonic::MOV => arm_address(image, &body[..i], op.reg(1)?),
+        Mnemonic::ADD | Mnemonic::SUB => {
+            let slot = op.adjustment()?;
+            arm_address(image, &body[..i], slot.base)?.checked_add_signed(slot.offset)
         }
-        Mnemonic::Ldr => {
+        Mnemonic::LDR => {
             let mem = op.memory()?;
             let slot = arm_address(image, &body[..i], mem.base)?.checked_add_signed(mem.offset)?;
             image.pointers().ok()?.get(&slot).copied()
@@ -128,11 +111,12 @@ pub(super) fn find(image: &Image<'_>, function: &Range<u64>, size: u64) -> Resul
         }
     }
     if image.architecture() == object::Architecture::Aarch64 {
-        use exarmo_aarch64::{Mnemonic, Reg};
         let body = arm64::instructions(image, function)?;
         let mut candidates = Vec::new();
         for (i, q) in body.iter().enumerate() {
-            if q.mnemonic() != Mnemonic::Str || !matches!(q.register(0), Some(Reg::Q(_))) {
+            if q.mnemonic() != Mnemonic::STR
+                || !q.register(0).is_some_and(|r| r.class() == RegisterClass::Q)
+            {
                 continue;
             }
             let Some(mem) = q.memory() else { continue };
@@ -143,11 +127,11 @@ pub(super) fn find(image: &Image<'_>, function: &Range<u64>, size: u64) -> Resul
             };
             let Some(j) = (0..i).rev().find(|&j| {
                 body[j].register(0) == q.register(0)
-                    && !matches!(body[j].mnemonic(), Mnemonic::Str | Mnemonic::Stp)
+                    && !matches!(body[j].mnemonic(), Mnemonic::STR | Mnemonic::STP)
             }) else {
                 continue;
             };
-            if body[j].mnemonic() != Mnemonic::Ldr {
+            if body[j].mnemonic() != Mnemonic::LDR {
                 continue;
             }
             let Some(source) = body[j].memory().and_then(|m| {
@@ -165,7 +149,7 @@ pub(super) fn find(image: &Image<'_>, function: &Range<u64>, size: u64) -> Resul
         for address in candidates {
             let mut fields = BTreeMap::new();
             for (i, q) in body.iter().enumerate() {
-                if !matches!(q.mnemonic(), Mnemonic::Str | Mnemonic::Stp) {
+                if !matches!(q.mnemonic(), Mnemonic::STR | Mnemonic::STP) {
                     continue;
                 }
                 let Some(mem) = q.memory() else { continue };
@@ -174,15 +158,15 @@ pub(super) fn find(image: &Image<'_>, function: &Range<u64>, size: u64) -> Resul
                 else {
                     continue;
                 };
-                for n in 0..if q.mnemonic() == Mnemonic::Stp { 2 } else { 1 } {
+                for n in 0..if q.mnemonic() == Mnemonic::STP { 2 } else { 1 } {
                     let slot = at + n as u64 * 8;
                     if ![address + 16, address + 24].contains(&slot) {
                         continue;
                     }
                     if let Some(value) = q
                         .register(n)
-                        .filter(|r| matches!(r, Reg::X(_)))
-                        .and_then(|r| arm_address(image, &body[..i], r.num()))
+                        .filter(|r| r.class() == RegisterClass::X)
+                        .and_then(|r| arm_address(image, &body[..i], r.number()))
                     {
                         fields.insert(slot, value);
                     }

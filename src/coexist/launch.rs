@@ -115,12 +115,12 @@ fn setting(image: &Image<'_>, f: &Range<u64>, value: u64) -> Result<BTreeSet<(u6
             }
         }
     } else {
+        use arm64::Op;
         let body = arm64::instructions(image, f)?;
         for (i, op) in body.iter().enumerate() {
-            if op.mnemonic() == exarmo_aarch64::Mnemonic::Bl
+            if let Some(t) = op.call_target()
                 && arm64::value(&body, i, 2) == Some(value)
-                && let Some(t) = op.branch().target
-                && let Ok(key) = image.literal(f, op.address, 1)
+                && let Ok(key) = image.literal(f, op.ip(), 1)
             {
                 found.insert((t, key));
             }
