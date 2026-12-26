@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::{argument, arm64};
+use crate::image::{arm64, x64};
 
 pub(super) fn dictionary(image: &Image<'_>, post: &Range<u64>, send: u64) -> Result<Range<u64>> {
     let selector = objc::selectors(
@@ -18,19 +18,22 @@ pub(super) fn dictionary(image: &Image<'_>, post: &Range<u64>, send: u64) -> Res
             "通知字典构造",
         );
     }
-    use iced_x86::{Code, Register};
-    let body = image.instructions(post)?;
+    use niceasm::x86::{Code, Register};
+    let body = x64::instructions(image, post)?;
     unique(
         body.iter().enumerate().filter_map(|(i, op)| {
-            (op.code() == Code::Call_rm64
-                && op.is_ip_rel_memory_operand()
-                && op.ip_rel_memory_address() == send
-                && argument(&body, i, Register::RSI).is_ok_and(|s| {
-                    s.is_ip_rel_memory_operand() && selector.contains(&s.ip_rel_memory_address())
+            (op.instruction().code() == Code::CALL_NEAR_RM64
+                && op.instruction().ip_relative_memory_address() == Some(send)
+                && x64::argument(&body, i, Register::RSI).is_ok_and(|s| {
+                    s.instruction()
+                        .ip_relative_memory_address()
+                        .is_some_and(|p| selector.contains(&p))
                 })
-                && argument(&body, i, Register::R8)
-                    .is_ok_and(|n| n.code() == Code::Mov_r32_imm32 && n.immediate32() == 2))
-            .then_some(op.ip()..op.next_ip())
+                && x64::argument(&body, i, Register::R8).is_ok_and(|n| {
+                    n.instruction().code() == Code::MOV_GPR32_IMM32
+                        && n.instruction().immediate(1) == Some(2)
+                }))
+            .then_some(op.ip()..op.ip() + op.bytes().len() as u64)
         }),
         "通知字典构造",
     )

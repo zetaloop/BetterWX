@@ -2,10 +2,10 @@ use super::{KEYS, address, ipc, lock, notice, scope};
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, References, Symbols, arm64, functions, locate},
+    image::{Image, References, Symbols, arm64, functions, locate, x64},
     progress::Progress,
 };
-use iced_x86::{Mnemonic, OpKind, Register};
+use niceasm::x86::{Code, Mnemonic, Register};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -96,20 +96,21 @@ fn initial<'a>(
 fn setting(image: &Image<'_>, f: &Range<u64>, value: u64) -> Result<BTreeSet<(u64, u64)>> {
     let mut found = BTreeSet::new();
     if image.architecture() == object::Architecture::X86_64 {
-        let body = image.instructions(f)?;
-        for (i, target) in crate::image::calls(&body) {
-            let Ok(flag) = crate::image::argument(&body, i, Register::RDX) else {
+        let body = x64::instructions(image, f)?;
+        for (i, target) in x64::calls(&body) {
+            let Ok(flag) = x64::argument(&body, i, Register::RDX) else {
                 continue;
             };
-            let boolean = match flag.mnemonic() {
-                Mnemonic::Mov if flag.op1_kind() == OpKind::Immediate32 => {
-                    u64::from(flag.immediate32())
+            let flag = flag.instruction();
+            let boolean = match flag.code() {
+                Code::MOV_GPR32_IMM32 | Code::MOV_RM32_IMM32 => flag.immediate(1),
+                _ if flag.mnemonic() == Mnemonic::XOR && flag.register(0) == flag.register(1) => {
+                    Some(0)
                 }
-                Mnemonic::Xor if flag.op0_register() == flag.op1_register() => 0,
-                _ => continue,
+                _ => None,
             };
-            if boolean == value
-                && let Ok(key) = crate::image::literal(&body, i, Register::RSI)
+            if boolean == Some(value)
+                && let Ok(key) = x64::literal(&body, i, Register::RSI)
             {
                 found.insert((target, key));
             }

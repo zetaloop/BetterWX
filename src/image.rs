@@ -570,6 +570,7 @@ impl<'a> Image<'a> {
     pub fn literal(&self, function: &Range<u64>, site: u64, parameter: usize) -> Result<u64> {
         match self.architecture() {
             Architecture::X86_64 => {
+                use niceasm::x86::Register;
                 let registers: &[Register] = if self.format() == object::BinaryFormat::MachO {
                     &[
                         Register::RDI,
@@ -583,12 +584,12 @@ impl<'a> Image<'a> {
                     &[Register::RCX, Register::RDX, Register::R8, Register::R9]
                 };
                 let register = *registers.get(parameter).ok_or("参数未通过寄存器传入")?;
-                let body = self.instructions(function)?;
+                let body = x64::instructions(self, function)?;
                 let index = body
                     .iter()
                     .position(|instruction| instruction.ip() == site)
                     .ok_or("找不到参数的调用指令")?;
-                literal(&body, index, register)
+                x64::literal(&body, index, register)
             }
             Architecture::Aarch64 => arm64::literal(self, function, site, parameter),
             _ => Err("无法分析该架构的参数".into()),
@@ -1029,26 +1030,30 @@ impl<'a> Image<'a> {
                 Ok(usize::from(header[1]))
             }
             (Architecture::X86_64, object::BinaryFormat::MachO) => {
+                use niceasm::x86::{Mnemonic, Register};
                 let encoding = self.compact_unwind(function.start)?.encoding;
                 let mode = encoding & 0x0f00_0000;
                 if !matches!(mode, 0x0100_0000 | 0x0200_0000 | 0x0300_0000) {
                     return Err(format!("无法重排展开编码 {encoding:#010x}").into());
                 }
-                let body = self.instructions(function)?;
-                let mut size: usize = body
-                    .iter()
-                    .take_while(|instruction| match instruction.mnemonic() {
-                        Mnemonic::Push | Mnemonic::Nop | Mnemonic::Endbr64 => true,
-                        Mnemonic::Mov => {
-                            instruction.op0_register() == Register::RBP
-                                && instruction.op1_register() == Register::RSP
+                let mut size: usize = x64::decoder(self, function)?
+                    .records()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|op| {
+                        let inst = op.instruction();
+                        match inst.mnemonic() {
+                            Mnemonic::PUSH | Mnemonic::NOP | Mnemonic::ENDBR64 => true,
+                            Mnemonic::MOV => {
+                                inst.register(0) == Some(Register::RBP)
+                                    && inst.register(1) == Some(Register::RSP)
+                            }
+                            Mnemonic::SUB | Mnemonic::AND => {
+                                inst.register(0) == Some(Register::RSP)
+                            }
+                            _ => false,
                         }
-                        Mnemonic::Sub | Mnemonic::And => {
-                            instruction.op0_register() == Register::RSP
-                        }
-                        _ => false,
                     })
-                    .map(|instruction| instruction.len())
+                    .map(|op| op.bytes().len())
                     .sum();
                 if mode == 0x0300_0000 {
                     size = size.max(((encoding >> 16) & 0xff) as usize + 4);

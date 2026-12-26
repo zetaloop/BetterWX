@@ -4,14 +4,14 @@ use std::{
 };
 
 use crate::image::arm64::Op;
-use iced_x86::{Code, Encoder, Instruction, Mnemonic, OpKind, Register};
 use niceasm::aarch64::{self, Mnemonic as Arm, Operand, Register as Reg};
+use niceasm::x86::{self, Bitness::Bits64, Code, Mnemonic, Record, Register};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, arm64, calls, functions, locate},
+    image::{Image, References, Symbols, arm64, functions, locate, x64},
     progress::{Progress, Step},
     xlog,
 };
@@ -77,16 +77,6 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
     })
 }
 
-fn encode(image: &Image<'_>, instruction: Instruction, step: &Step) -> Result<Edit> {
-    let mut encoder = Encoder::new(64);
-    encoder.encode(&instruction, instruction.ip())?;
-    let bytes = encoder.take_buffer();
-    if bytes.len() != instruction.len() {
-        return Err("无法原位修改时间格式".into());
-    }
-    edit(image, instruction.ip(), bytes, step)
-}
-
 fn edit(image: &Image<'_>, address: u64, bytes: Vec<u8>, step: &Step) -> Result<Edit> {
     let original = image.data(address, bytes.len())?;
     if original != bytes {
@@ -130,39 +120,41 @@ impl Analysis for Scan {
     ) -> Result<Vec<Mode>> {
         let view = self.found.get(VIEW).ok_or("无法唯一定位聊天时间显示函数")?;
         let short = functions(SHORT, &self.symbols, references);
-        let targets: Vec<_> = image
-            .calls(view)?
-            .into_iter()
-            .map(|(_, target)| target)
-            .collect();
-        let found: Vec<_> = targets
+        let calls = image.calls(view)?;
+        let found: Vec<_> = calls
             .iter()
             .copied()
-            .filter(|target| short.contains_key(target))
+            .filter(|(_, target)| short.contains_key(target))
             .collect();
-        let [short] = found[..] else {
+        let [(site, short)] = found[..] else {
             return Err("无法唯一定位原样式时间格式调用".into());
         };
         let found: Vec<_> = match image.format() {
             BinaryFormat::Pe => {
-                let body = image.instructions(view)?;
-                let (index, _) = calls(&body)
+                let body = x64::instructions(image, view)?;
+                let (index, _) = x64::calls(&body)
                     .find(|(_, target)| *target == short)
                     .ok_or("找不到时间格式调用")?;
-                let output = argument(&body, index, Register::RCX)?;
-                if output.mnemonic() != Mnemonic::Lea
-                    || !matches!(output.memory_base(), Register::RBP | Register::RSP)
+                let output = x64::argument(&body, index, Register::RCX)?.instruction();
+                if output.mnemonic() != Mnemonic::LEA
+                    || !matches!(
+                        output.operand(1),
+                        Some(x86::Operand::Memory(x86::Memory {
+                            base: Register::RBP | Register::RSP,
+                            ..
+                        }))
+                    )
                 {
                     return Err("无法识别时间格式输出位置".into());
                 }
-                let timestamp = argument(&body, index, Register::RDX)?;
-                calls(&body)
+                let timestamp = x64::argument(&body, index, Register::RDX)?.instruction();
+                x64::calls(&body)
                     .filter(|(_, target)| *target != short)
                     .filter(|(index, _)| {
-                        argument(&body, *index, Register::RCX)
-                            .is_ok_and(|argument| argument == output)
-                            && argument(&body, *index, Register::RDX)
-                                .is_ok_and(|argument| argument == timestamp)
+                        x64::argument(&body, *index, Register::RCX)
+                            .is_ok_and(|argument| argument.instruction() == output)
+                            && x64::argument(&body, *index, Register::RDX)
+                                .is_ok_and(|argument| argument.instruction() == timestamp)
                     })
                     .map(|(_, target)| target)
                     .collect()
@@ -170,7 +162,7 @@ impl Analysis for Scan {
             BinaryFormat::MachO => {
                 let space = functions(SPACE, &self.symbols, references);
                 let mut found = Vec::new();
-                for target in targets.into_iter().filter(|target| *target != short) {
+                for (_, target) in calls.into_iter().filter(|(_, target)| *target != short) {
                     let Some(function) = image.function(target)? else {
                         continue;
                     };
@@ -233,7 +225,23 @@ impl Analysis for Scan {
         let mut modes = Vec::new();
         for (mode, target) in MODES.iter().zip([short, full]) {
             let mut edits = edits.clone();
-            edits.push(call(image, view, short, target, &step)?);
+            let bytes = match image.architecture() {
+                Architecture::X86_64 => x86::assemble(
+                    Bits64,
+                    Mnemonic::CALL,
+                    &[x86::Operand::Branch(target)],
+                    site,
+                )?
+                .bytes()
+                .to_vec(),
+                Architecture::Aarch64 => {
+                    aarch64::assemble(Arm::BL, &[Operand::Address(target)], site)?
+                        .to_le_bytes()
+                        .to_vec()
+                }
+                _ => return Err("无法分析该架构的时间格式".into()),
+            };
+            edits.push(edit(image, site, bytes, &step)?);
             modes.push(mode.with(edits));
         }
         step.finish(
@@ -256,7 +264,7 @@ fn pointers(
     let mut edits = Vec::new();
     match image.architecture() {
         Architecture::X86_64 => {
-            let body = image.instructions(function)?;
+            let body = x64::instructions(image, function)?;
             let mut changed = BTreeMap::new();
             let arguments = match image.format() {
                 BinaryFormat::Pe => [
@@ -269,55 +277,65 @@ fn pointers(
                 ],
                 _ => return Err("无法分析该映像的时间格式".into()),
             };
+            let redirect = |op: &Record| -> Result<Option<(Record, u32)>> {
+                let inst = op.instruction();
+                if inst.mnemonic() != Mnemonic::LEA {
+                    return Ok(None);
+                }
+                let Some(&(target, size)) = inst
+                    .ip_relative_memory_address()
+                    .and_then(|addr| replacements.get(&addr))
+                else {
+                    return Ok(None);
+                };
+                let x86::Operand::Memory(mut mem) = inst.operand(1).ok_or("找不到时间格式地址")?
+                else {
+                    return Ok(None);
+                };
+                let mut op = op.clone();
+                mem.displacement = target as i64;
+                op.edit(|inst| inst.set_operand(1, mem.into()))?;
+                Ok(Some((op, size)))
+            };
             for (index, call) in body.iter().enumerate() {
-                if call.mnemonic() != Mnemonic::Call {
+                if !call.instruction().flow().is_call() {
                     continue;
                 }
                 if image.format() == BinaryFormat::MachO
-                    && let [.., pointer, copy] = &body[..index]
-                    && pointer.mnemonic() == Mnemonic::Lea
-                    && pointer.is_ip_rel_memory_operand()
-                    && copy.mnemonic() == Mnemonic::Mov
-                    && copy.op0_register() == Register::RDI
-                    && copy.op1_register() == pointer.op0_register()
-                    && let Some(&(replacement, _)) =
-                        replacements.get(&pointer.ip_rel_memory_address())
+                    && let [.., address, copy] = &body[..index]
+                    && copy.instruction().mnemonic() == Mnemonic::MOV
+                    && copy.instruction().register(0) == Some(Register::RDI)
+                    && copy.instruction().register(1) == address.instruction().register(0)
+                    && let Some((op, _)) = redirect(address)?
                 {
-                    let mut pointer = *pointer;
-                    pointer.set_memory_displacement64(replacement);
-                    changed.insert(pointer.ip(), pointer);
+                    changed.insert(op.ip(), op);
                     continue;
                 }
-                if call.code() != Code::Call_rel32_64 {
+                if call.instruction().near_branch_target().is_none() {
                     continue;
                 }
-                for (pointer, length) in arguments {
-                    let Ok(mut pointer) = argument(&body, index, pointer) else {
+                for (address, length) in arguments {
+                    let Ok(pointer) = x64::argument(&body, index, address) else {
                         continue;
                     };
-                    if pointer.mnemonic() != Mnemonic::Lea || !pointer.is_ip_rel_memory_operand() {
-                        continue;
-                    }
-                    let Some(&(replacement, size)) =
-                        replacements.get(&pointer.ip_rel_memory_address())
-                    else {
+                    let Some((op, size)) = redirect(pointer)? else {
                         continue;
                     };
-                    let mut length = argument(&body, index, length)?;
-                    if length.mnemonic() != Mnemonic::Mov
-                        || length.op1_kind() != OpKind::Immediate32
-                        || length.immediate32() != size
+                    let mut length = x64::argument(&body, index, length)?.clone();
+                    if !matches!(
+                        length.instruction().code(),
+                        Code::MOV_GPR32_IMM32 | Code::MOV_RM32_IMM32
+                    ) || length.instruction().immediate(1) != Some(size.into())
                     {
                         return Err("无法识别时间格式字符串长度".into());
                     }
-                    pointer.set_memory_displacement64(replacement);
-                    length.set_immediate32(size + 3);
-                    changed.insert(pointer.ip(), pointer);
+                    length.edit(|inst| inst.set_operand(1, (size + 3).into()))?;
+                    changed.insert(op.ip(), op);
                     changed.insert(length.ip(), length);
                 }
             }
-            for instruction in changed.into_values() {
-                edits.push(encode(image, instruction, step)?);
+            for (ip, op) in changed {
+                edits.push(edit(image, ip, op.bytes().to_vec(), step)?);
             }
         }
         Architecture::Aarch64 => {
@@ -385,34 +403,4 @@ fn pointers(
         _ => return Err("无法分析该架构的时间格式".into()),
     }
     Ok(edits)
-}
-
-fn call(
-    image: &Image<'_>,
-    function: &Range<u64>,
-    short: u64,
-    target: u64,
-    step: &Step,
-) -> Result<Edit> {
-    match image.architecture() {
-        Architecture::X86_64 => {
-            let body = image.instructions(function)?;
-            let (index, _) = calls(&body)
-                .find(|(_, target)| *target == short)
-                .ok_or("找不到时间格式调用")?;
-            let mut call = body[index];
-            call.set_near_branch64(target);
-            encode(image, call, step)
-        }
-        Architecture::Aarch64 => {
-            let (address, _) = image
-                .calls(function)?
-                .into_iter()
-                .find(|&(_, t)| t == short)
-                .ok_or("找不到时间格式调用")?;
-            let word = aarch64::assemble(Arm::BL, &[Operand::Address(target)], address)?;
-            edit(image, address, word.to_le_bytes().to_vec(), step)
-        }
-        _ => Err("无法分析该架构的时间格式".into()),
-    }
 }

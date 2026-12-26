@@ -1,8 +1,8 @@
 use std::{cell::Cell, ops::Range};
 
 use niceasm::x86::{
-    Bitness::Bits64, Decoder, FlowKind, Instruction, Mnemonic, Operand, Register, RegisterClass,
-    RegisterInput,
+    Access, Bitness::Bits64, Decoder, FlowKind, Instruction, Mnemonic, Operand, Record, Register,
+    RegisterClass, RegisterInput,
 };
 
 use super::{
@@ -15,6 +15,43 @@ use crate::Result;
 pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'a>> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
     Ok(Decoder::new(Bits64, bytes, function.start))
+}
+
+pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
+    Ok(decoder(image, function)?
+        .records()
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn calls(body: &[Record]) -> impl DoubleEndedIterator<Item = (usize, u64)> + '_ {
+    body.iter().enumerate().filter_map(|(index, op)| {
+        let inst = op.instruction();
+        (inst.flow().kind == FlowKind::DirectCall).then_some((index, inst.near_branch_target()?))
+    })
+}
+
+pub fn argument(body: &[Record], index: usize, register: Register) -> Result<&Record> {
+    body[..index]
+        .iter()
+        .rev()
+        .take_while(|op| !op.instruction().flow().is_call())
+        .find(|op| {
+            let inst = op.instruction();
+            inst.register(0)
+                .is_some_and(|r| r.enclosing(Bits64) == register.enclosing(Bits64))
+                && inst.operand_access(0).is_some_and(Access::may_write)
+        })
+        .ok_or_else(|| format!("找不到参数寄存器 {register:?}").into())
+}
+
+pub fn literal(body: &[Record], index: usize, register: Register) -> Result<u64> {
+    let inst = argument(body, index, register)?.instruction();
+    if inst.mnemonic() == Mnemonic::LEA
+        && let Some(target) = inst.ip_relative_memory_address()
+    {
+        return Ok(target);
+    }
+    Err("参数不是静态地址".into())
 }
 
 #[derive(Default)]

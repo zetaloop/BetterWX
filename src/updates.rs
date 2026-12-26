@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use iced_x86::{Encoder, Mnemonic, OpKind, Register};
+use niceasm::x86::{Code, Mnemonic, Register};
 use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, argument, arm64, functions, locate, objc},
+    image::{Image, References, Symbols, arm64, functions, locate, objc, x64},
     progress::Progress,
     xlog,
 };
@@ -206,35 +206,32 @@ fn automatic(
     let mut found = Vec::new();
     match image.architecture() {
         Architecture::X86_64 => {
-            let body = image.instructions(function)?;
-            for (index, instruction) in body.iter().enumerate() {
-                if instruction.mnemonic() != Mnemonic::Call {
+            let body = x64::instructions(image, function)?;
+            for (index, op) in body.iter().enumerate() {
+                if !op.instruction().flow().is_call() {
                     continue;
                 }
-                let Ok(selector) = argument(&body, index, Register::RSI) else {
+                let Ok(selector) = x64::argument(&body, index, Register::RSI) else {
                     continue;
                 };
-                if selector.mnemonic() != Mnemonic::Mov
-                    || !selector.is_ip_rel_memory_operand()
-                    || !selectors.contains(&selector.ip_rel_memory_address())
+                let selector = selector.instruction();
+                if selector.mnemonic() != Mnemonic::MOV
+                    || !selector
+                        .ip_relative_memory_address()
+                        .is_some_and(|p| selectors.contains(&p))
                 {
                     continue;
                 }
-                let mut value = argument(&body, index, Register::RDX)?;
-                if value.mnemonic() != Mnemonic::Mov
-                    || value.op1_kind() != OpKind::Immediate32
-                    || value.immediate32() != 1
+                let mut value = x64::argument(&body, index, Register::RDX)?.clone();
+                if !matches!(
+                    value.instruction().code(),
+                    Code::MOV_GPR32_IMM32 | Code::MOV_RM32_IMM32
+                ) || value.instruction().immediate(1) != Some(1)
                 {
                     continue;
                 }
-                value.set_immediate32(0);
-                let mut encoder = Encoder::new(64);
-                encoder.encode(&value, value.ip())?;
-                let bytes = encoder.take_buffer();
-                if bytes.len() != value.len() {
-                    return Err("无法原位修改自动更新参数".into());
-                }
-                found.push((value.ip(), bytes));
+                value.edit(|inst| inst.set_operand(1, 0u32.into()))?;
+                found.push((value.ip(), value.bytes().to_vec()));
             }
         }
         Architecture::Aarch64 => {
