@@ -3,16 +3,146 @@ use std::{
     ops::Range,
 };
 
-use iced_x86::{
-    Code, Mnemonic, OpKind, Register,
-    code_asm::{
-        CodeAssembler, byte_ptr, dword_ptr, edx, ptr, qword_ptr, r8d, rax, rbp, rbx, rcx, rdi, rdx,
-        rsi, rsp,
-    },
+use niceasm::{
+    x86,
+    x86::{Bitness::Bits64, Block, Code, Memory, Mnemonic, Record, Register as R},
 };
 
 use super::{AUTO, BACK, CANCEL, CLEAR, DELAY, Functions, GET, INIT, MENU, SERVER_BUSY};
-use crate::{Result, feature::Edit, image::Image, login, progress::Progress};
+use crate::{
+    Result,
+    feature::Edit,
+    image::{
+        Image,
+        x64::{self, Op, instructions},
+    },
+    login,
+    progress::Progress,
+};
+
+fn object(mem: Memory) -> bool {
+    !matches!(mem.base, R::RBP | R::RSP | R::RIP | R::INVALID) && mem.index == R::INVALID
+}
+
+fn capture(body: &[Record], receiver: R) -> Result<i64> {
+    let offsets = body
+        .iter()
+        .filter_map(|op| {
+            let inst = op.instruction();
+            let mem = op.memory()?;
+            (inst.code() == Code::MOV_GPR64_RM64
+                && inst.register(0) == Some(receiver)
+                && object(mem))
+            .then_some(mem.displacement)
+        })
+        .collect::<BTreeSet<_>>();
+    let [offset] = offsets.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("无法定位登录回调的界面对象".into());
+    };
+    Ok(offset)
+}
+
+fn account(body: &[Record], receiver: R) -> Result<(R, i64, i64, u64)> {
+    let drops = body
+        .array_windows()
+        .filter_map(|[address, call, reset]| {
+            let base = address.memory()?;
+            let flag = reset.memory()?;
+            (address.instruction().mnemonic() == Mnemonic::LEA
+                && address.instruction().register(0) == Some(receiver)
+                && object(base)
+                && reset.instruction().code() == Code::MOV_RM8_IMMB
+                && reset.instruction().immediate(1) == Some(0)
+                && flag.base == base.base
+                && flag.displacement > base.displacement)
+                .then_some((
+                    base.base,
+                    flag.displacement,
+                    flag.displacement - base.displacement,
+                    call.call_target()?,
+                ))
+        })
+        .collect::<Vec<_>>();
+    let [account] = drops[..] else {
+        return Err("无法定位账号信息对象".into());
+    };
+    Ok(account)
+}
+
+fn state(body: &[Record], base: Option<R>) -> Result<(i64, u64, u64)> {
+    let states = body
+        .array_windows()
+        .filter_map(|[a, b]| {
+            let left = a.memory()?;
+            let right = b.memory()?;
+            (a.instruction().code() == Code::MOV_RM64_IMM32
+                && b.instruction().code() == Code::MOV_RM32_IMM32
+                && object(left)
+                && base.is_none_or(|r| r == left.base)
+                && left.base == right.base
+                && right.index == R::INVALID
+                && right.displacement == left.displacement + 8)
+                .then_some((
+                    left.displacement,
+                    a.instruction().immediate(1)?,
+                    b.instruction().immediate(1)?,
+                ))
+        })
+        .collect::<Vec<_>>();
+    let [state] = states[..] else {
+        return Err("无法定位账号登录状态".into());
+    };
+    Ok(state)
+}
+
+fn cleanup(body: &[Record], receiver: R, clear: u64) -> Result<(u64, u64)> {
+    let calls = body
+        .array_windows()
+        .filter_map(|[root, pass, call]| {
+            (pass.instruction().mnemonic() == Mnemonic::MOV
+                && pass
+                    .instruction()
+                    .operands()
+                    .eq([receiver.into(), R::RAX.into()])
+                && call.call_target() == Some(clear))
+            .then_some((root.call_target()?, call.ip()))
+        })
+        .collect::<Vec<_>>();
+    let [call] = calls[..] else {
+        return Err("无法定位登录信息清理调用".into());
+    };
+    Ok(call)
+}
+
+fn failure(request: &[Record]) -> Result<(usize, &Record, Memory)> {
+    let mut checks = request.iter().enumerate().filter(|(_, op)| {
+        let inst = op.instruction();
+        matches!(inst.code(), Code::CMP_EAX_IMM32 | Code::CMP_RM32_IMM32)
+            && inst.immediate(1).is_some_and(|n| n as i32 == -2017)
+    });
+    let (Some((index, test)), None) = (checks.next(), checks.next()) else {
+        return Err("无法定位登录信息失效判定".into());
+    };
+    let source = if test.memory().is_some() {
+        test
+    } else {
+        request[..index]
+            .iter()
+            .rfind(|op| {
+                let inst = op.instruction();
+                inst.code() == Code::MOV_GPR32_RM32
+                    && inst.register(0) == test.instruction().register(0)
+                    && inst.ip_relative_memory_address().is_none()
+                    && op.memory().is_some()
+            })
+            .ok_or("无法定位登录请求错误码")?
+    };
+    Ok((
+        index,
+        source,
+        source.memory().ok_or("无法定位登录请求错误码")?,
+    ))
+}
 
 pub fn pe(
     image: &Image<'_>,
@@ -21,29 +151,16 @@ pub fn pe(
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
     let step = progress.activity("定位登录信息");
-    let instructions = image.instructions(worker)?;
-    let calls: Vec<_> = instructions
-        .windows(3)
-        .filter(|part| {
-            part[0].code() == Code::Call_rel32_64
-                && matches!(part[1].code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && part[1].op0_register() == Register::RCX
-                && part[1].op1_kind() == OpKind::Register
-                && part[1].op1_register() == Register::RAX
-                && part[2].code() == Code::Call_rel32_64
-                && part[2].near_branch_target() == found[CLEAR].start
-        })
-        .collect();
-    let [calls] = calls[..] else {
-        return Err("无法定位登录信息清理调用".into());
-    };
-    let root = calls[0].near_branch_target();
+    let (root, _) = cleanup(&instructions(image, worker)?, R::RCX, found[CLEAR].start)?;
     let mut callbacks = BTreeMap::new();
-    for instruction in image.instructions(&found[AUTO])? {
-        if instruction.code() != Code::Lea_r64_m || !instruction.is_ip_rel_memory_operand() {
+    for inst in x64::decoder(image, &found[AUTO])?.flatten() {
+        if inst.mnemonic() != Mnemonic::LEA {
             continue;
         }
-        let Ok(bytes) = image.data(instruction.ip_rel_memory_address() + 16, 8) else {
+        let Some(slot) = inst.ip_relative_memory_address() else {
+            continue;
+        };
+        let Ok(bytes) = image.data(slot + 16, 8) else {
             continue;
         };
         let address = u64::from_le_bytes(bytes.try_into()?);
@@ -53,76 +170,27 @@ pub fn pe(
         if function.start != address {
             continue;
         }
-        let body = image.instructions(&function)?;
-        if [CANCEL, DELAY].iter().all(|name| {
-            body.iter().any(|instruction| {
-                instruction.code() == Code::Call_rel32_64
-                    && instruction.near_branch_target() == found[name].start
-            })
-        }) {
-            callbacks.insert(address, (function, body));
+        let sites = image.calls(&function)?;
+        if [CANCEL, DELAY]
+            .iter()
+            .all(|k| sites.iter().any(|&(_, target)| target == found[k].start))
+        {
+            callbacks.insert(address, function);
         }
     }
-    let callbacks: Vec<_> = callbacks.into_values().collect();
-    let [(callback, body)] = &callbacks[..] else {
+    let callbacks = callbacks.into_values().collect::<Vec<_>>();
+    let [callback] = &callbacks[..] else {
         return Err("无法定位登录请求的响应回调".into());
     };
-    let captures: BTreeSet<_> = body
-        .iter()
-        .filter(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.op0_register() == Register::RCX
-                && instruction.op1_kind() == OpKind::Memory
-                && !matches!(
-                    instruction.memory_base(),
-                    Register::RSP | Register::RBP | Register::RIP
-                )
-                && instruction.memory_index() == Register::None
-        })
-        .map(|instruction| instruction.memory_displacement64())
-        .collect();
-    let [capture] = captures.into_iter().collect::<Vec<_>>()[..] else {
-        return Err("无法定位登录回调的界面对象".into());
-    };
-    let initialized = image.instructions(&found[INIT])?;
-    let drops: Vec<_> = initialized
-        .windows(3)
-        .filter(|part| {
-            part[0].code() == Code::Lea_r64_m
-                && part[0].op0_register() == Register::RCX
-                && part[0].memory_index() == Register::None
-                && part[1].code() == Code::Call_rel32_64
-                && part[2].code() == Code::Mov_rm8_imm8
-                && part[2].immediate8() == 0
-                && part[2].memory_base() == part[0].memory_base()
-                && part[2].memory_displacement64() > part[0].memory_displacement64()
-        })
-        .collect();
-    let [drop] = drops[..] else {
-        return Err("无法定位账号信息对象".into());
-    };
-    let register = drop[0].memory_base();
-    let cached = i32::try_from(drop[2].memory_displacement64())?;
-    let present = i32::try_from(drop[2].memory_displacement64() - drop[0].memory_displacement64())?;
-    let states: Vec<_> = initialized
-        .windows(2)
-        .filter(|part| {
-            part[0].code() == Code::Mov_rm64_imm32
-                && part[1].code() == Code::Mov_rm32_imm32
-                && part.iter().all(|instruction| {
-                    instruction.memory_base() == register
-                        && instruction.memory_index() == Register::None
-                })
-                && part[1].memory_displacement64() == part[0].memory_displacement64() + 8
-        })
-        .collect();
-    let [state] = states[..] else {
-        return Err("无法定位账号登录状态".into());
-    };
+    let capture = capture(&instructions(image, callback)?, R::RCX)?;
+    let initialized = instructions(image, &found[INIT])?;
+    let (register, cached, present, drop) = account(&initialized, R::RCX)?;
+    let (slot, initial, last) = state(&initialized, Some(register))?;
     let receivers: Vec<_> = initialized
-        .windows(2)
-        .filter(|part| part[0].op1_register() == register)
-        .map(|part| part[1].ip())
+        .array_windows()
+        .filter_map(|[load, call]| {
+            (load.instruction().register(1) == Some(register)).then_some(call.ip())
+        })
         .collect();
     let initialized = login::methods(image, &found[INIT])?;
     let menu = login::methods(image, &found[MENU])?;
@@ -142,49 +210,46 @@ pub fn pe(
     ));
 
     let step = progress.activity("准备登录信息补丁");
-    let mut code = CodeAssembler::new(64)?;
-    let mut back = code.create_label();
-    let mut success = code.create_label();
-    let frame = 32 + (present as u32 + 1).next_multiple_of(16);
-    code.push(rbx)?;
-    code.sub(rsp, i32::try_from(frame)?)?;
-    let prologue = u8::try_from(code.assemble(callback.start)?.len())?;
-    code.mov(rbx, qword_ptr(rcx + i32::try_from(capture)?))?;
-    code.test(byte_ptr(rdx), 1)?;
-    code.jnz(success)?;
-    code.cmp(byte_ptr(rbx + cached), 1)?;
-    code.jne(back)?;
-    code.call(root)?;
-    code.mov(rcx, rax)?;
-    code.lea(rdx, ptr(rsp + 32))?;
-    code.xor(r8d, r8d)?;
-    code.call(found[GET].start)?;
-    code.cmp(byte_ptr(rsp + 32 + present), 1)?;
-    code.jne(back)?;
-    code.lea(rcx, ptr(rsp + 32))?;
-    code.call(drop[1].near_branch_target())?;
-    code.mov(
-        qword_ptr(rbx + i32::try_from(state[0].memory_displacement64())?),
-        state[0].immediate32() as i32,
+    let mut code = Block::new(Bits64);
+    let frame = 32 + u32::try_from(present + 1)?.next_multiple_of(16);
+    x86!(code; push rbx; sub rsp, {frame};);
+    let prologue = code.here();
+    x86!(code;
+        mov rbx, [rcx + {capture}];
+        test byte [rdx], 1;
+        jnz @success;
+        cmp byte [rbx + {cached}], 1;
+        jnz @back;
+        call @{root};
+        mov rcx, rax;
+        lea rdx, [rsp + 32];
+        xor r8d, r8d;
+        call @{found[GET].start};
+        cmp byte [rsp + {32 + present}], 1;
+        jnz @back;
+        lea rcx, [rsp + 32];
+        call @{drop};
+        mov qword [rbx + {slot}], {initial};
+        mov dword [rbx + {slot + 8}], {last};
+        mov rcx, rbx;
+        add rsp, {frame};
+        pop rbx;
+        jmp @{notify};
+        @back: mov rcx, rbx;
+        add rsp, {frame};
+        pop rbx;
+        jmp @{found[BACK].start};
+        @success: mov rcx, rbx;
+        add rsp, {frame};
+        pop rbx;
+        jmp @{found[DELAY].start};
+    );
+    let (bytes, layout) = code.encode(callback.start)?;
+    let prologue = u8::try_from(
+        layout
+            .label_offset(prologue)
+            .ok_or("找不到登录响应回调序言")?,
     )?;
-    code.mov(
-        dword_ptr(rbx + i32::try_from(state[1].memory_displacement64())?),
-        state[1].immediate32() as i32,
-    )?;
-    code.mov(rcx, rbx)?;
-    code.add(rsp, i32::try_from(frame)?)?;
-    code.pop(rbx)?;
-    code.jmp(notify)?;
-    code.set_label(&mut back)?;
-    code.mov(rcx, rbx)?;
-    code.add(rsp, i32::try_from(frame)?)?;
-    code.pop(rbx)?;
-    code.jmp(found[BACK].start)?;
-    code.set_label(&mut success)?;
-    code.mov(rcx, rbx)?;
-    code.add(rsp, i32::try_from(frame)?)?;
-    code.pop(rbx)?;
-    code.jmp(found[DELAY].start)?;
     let allocation = u16::try_from(frame / 8)?.to_le_bytes();
     let unwind = [
         1,
@@ -200,7 +265,7 @@ pub fn pe(
         0,
         0,
     ];
-    let edits = image.replace_function(callback, code.assemble(callback.start)?, &unwind)?;
+    let edits = image.replace_function(callback, bytes, &unwind)?;
     step.finish(format!(
         "登录响应回调；RVA 0x{:08X}；读取账号信息 → 恢复登录状态",
         callback.start - image.base(),
@@ -209,68 +274,36 @@ pub fn pe(
 }
 
 pub fn request(image: &Image<'_>, function: &Range<u64>, progress: &Progress) -> Result<Vec<Edit>> {
-    let request = image.instructions(function)?;
-    let comparisons: Vec<_> = request
-        .iter()
-        .enumerate()
-        .filter(|(_, instruction)| {
-            matches!(
-                instruction.code(),
-                Code::Cmp_EAX_imm32 | Code::Cmp_rm32_imm32
-            ) && instruction.immediate32() as i32 == -2017
-        })
-        .collect();
-    let [(index, comparison)] = comparisons[..] else {
-        return Err("无法定位登录信息失效判定".into());
-    };
+    let request = instructions(image, function)?;
+    let (index, result, mut error) = failure(&request)?;
     let branch = request
         .get(index + 1)
-        .filter(|instruction| instruction.mnemonic() == Mnemonic::Jne)
+        .filter(|op| op.instruction().mnemonic() == Mnemonic::JNZ)
         .ok_or("无法定位登录信息清理分支")?;
-    let result = if comparison.op0_kind() == OpKind::Memory {
-        comparison
-    } else {
-        request[..index]
-            .iter()
-            .rfind(|instruction| {
-                instruction.code() == Code::Mov_r32_rm32
-                    && instruction.op0_register() == comparison.op0_register()
-                    && instruction.op1_kind() == OpKind::Memory
-                    && !instruction.is_ip_rel_memory_operand()
-            })
-            .ok_or("无法定位登录请求错误码")?
-    };
+    let clear = branch
+        .instruction()
+        .near_branch_target()
+        .ok_or("无法定位登录信息清理分支")?;
     let continuation = request
         .iter()
-        .find(|instruction| {
-            instruction.ip() > result.ip()
-                && instruction.mnemonic() == Mnemonic::Je
-                && instruction.near_branch_target() > instruction.ip()
+        .find_map(|op| {
+            let inst = op.instruction();
+            let target = inst.near_branch_target()?;
+            (op.ip() > result.ip() && inst.mnemonic() == Mnemonic::JZ && target > op.ip())
+                .then_some(target)
         })
-        .ok_or("无法定位登录结果判定范围")?
-        .near_branch_target();
+        .ok_or("无法定位登录结果判定范围")?;
     let step = progress.activity("准备登录信息补丁");
-    let mut code = CodeAssembler::new(64)?;
-    let mut value = *result;
-    value.set_ip(0);
-    value.set_code(Code::Cmp_rm32_imm32);
-    value.set_op0_kind(OpKind::Memory);
-    value.set_op1_kind(OpKind::Immediate32);
-    value.set_immediate32(SERVER_BUSY as u32);
-    code.add_instruction(value)?;
-    code.je(branch.near_branch_target())?;
-    value.set_code(Code::Cmp_rm32_imm8);
-    value.set_op1_kind(OpKind::Immediate8to32);
-    value.set_immediate8(0);
-    value.set_memory_displacement64(value.memory_displacement64().wrapping_sub(4));
-    code.add_instruction(value)?;
-    code.jne(branch.near_branch_target())?;
-    code.jmp(if result.ip() == comparison.ip() {
+    let next = if result.ip() == request[index].ip() {
         continuation
     } else {
-        branch.next_ip()
-    })?;
-    let bytes = code.assemble(result.ip())?;
+        branch.end()
+    };
+    let mut code = Block::new(Bits64);
+    x86!(code; cmp {error}, {SERVER_BUSY}; jz @{clear};);
+    error.displacement -= 4;
+    x86!(code; cmp {error}, 0; jnz @{clear}; jmp @{next};);
+    let bytes = code.encode(result.ip())?.0;
     if result.ip() + bytes.len() as u64 > continuation {
         return Err("登录结果判定的指令空间不足".into());
     }
@@ -288,185 +321,78 @@ pub fn request(image: &Image<'_>, function: &Range<u64>, progress: &Progress) ->
 }
 
 pub fn macho(image: &Image<'_>, found: &Functions) -> Result<Vec<Edit>> {
-    let back = image.instructions(&found.back)?;
-    let drops: Vec<_> = back
-        .windows(3)
-        .filter(|part| {
-            part[0].code() == Code::Lea_r64_m
-                && part[0].op0_register() == Register::RDI
-                && !matches!(
-                    part[0].memory_base(),
-                    Register::RBP | Register::RSP | Register::RIP | Register::None
-                )
-                && part[1].code() == Code::Call_rel32_64
-                && part[2].code() == Code::Mov_rm8_imm8
-                && part[2].immediate8() == 0
-                && part[2].memory_base() == part[0].memory_base()
-                && part[2].memory_displacement64() > part[0].memory_displacement64()
-        })
-        .collect();
-    let [drop] = drops[..] else {
-        return Err("无法定位账号信息对象".into());
-    };
-    let cached = i32::try_from(drop[2].memory_displacement64())?;
-    let present = i32::try_from(drop[2].memory_displacement64() - drop[0].memory_displacement64())?;
-    let initialized = image.instructions(&found.init)?;
-    let states: Vec<_> = initialized
-        .windows(2)
-        .filter(|part| {
-            part[0].code() == Code::Mov_rm64_imm32
-                && part[1].code() == Code::Mov_rm32_imm32
-                && !matches!(
-                    part[0].memory_base(),
-                    Register::RBP | Register::RSP | Register::RIP | Register::None
-                )
-                && part[0].memory_base() == part[1].memory_base()
-                && part[1].memory_displacement64() == part[0].memory_displacement64() + 8
-        })
-        .collect();
-    let [state] = states[..] else {
-        return Err("无法定位账号登录状态".into());
-    };
-    let body = image.instructions(&found.callback)?;
-    let captures: BTreeSet<_> = body
-        .iter()
-        .filter(|instruction| {
-            instruction.code() == Code::Mov_r64_rm64
-                && instruction.op0_register() == Register::RDI
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_index() == Register::None
-                && !matches!(
-                    instruction.memory_base(),
-                    Register::RSP | Register::RBP | Register::RIP | Register::None
-                )
-        })
-        .map(|instruction| instruction.memory_displacement64())
-        .collect();
-    let [capture] = captures.into_iter().collect::<Vec<_>>()[..] else {
-        return Err("无法定位登录回调的界面对象".into());
-    };
-    let request = image.instructions(&found.request)?;
-    let clears: Vec<_> = request
-        .windows(3)
-        .filter(|part| {
-            part[0].code() == Code::Call_rel32_64
-                && matches!(part[1].code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && part[1].op0_register() == Register::RDI
-                && part[1].op1_register() == Register::RAX
-                && part[2].code() == Code::Call_rel32_64
-                && part[2].near_branch_target() == found.clear
-        })
-        .collect();
-    let [clear] = clears[..] else {
-        return Err("无法定位登录信息清理调用".into());
-    };
-    let root = clear[0].near_branch_target();
-    let comparisons: Vec<_> = request
-        .iter()
-        .enumerate()
-        .filter(|(_, instruction)| {
-            matches!(
-                instruction.code(),
-                Code::Cmp_EAX_imm32 | Code::Cmp_rm32_imm32
-            ) && instruction.immediate32() as i32 == -2017
-        })
-        .collect();
-    let [(index, comparison)] = comparisons[..] else {
-        return Err("无法定位登录信息失效判定".into());
-    };
-    let result = if comparison.op0_kind() == OpKind::Memory {
-        comparison
-    } else {
-        request[..index]
-            .iter()
-            .rfind(|instruction| {
-                instruction.code() == Code::Mov_r32_rm32
-                    && instruction.op0_register() == comparison.op0_register()
-                    && instruction.op1_kind() == OpKind::Memory
-            })
-            .ok_or("无法定位登录请求错误码")?
-    };
-    let saved = i32::try_from(u32::try_from(present + 1)?.next_multiple_of(16))?;
+    let (_, cached, present, drop) = account(&instructions(image, &found.back)?, R::RDI)?;
+    let (slot, initial, last) = state(&instructions(image, &found.init)?, None)?;
+    let capture = capture(&instructions(image, &found.callback)?, R::RDI)?;
+    let request = instructions(image, &found.request)?;
+    let (root, clear) = cleanup(&request, R::RDI, found.clear)?;
+    let (index, _, mut source) = failure(&request)?;
+    let comparison = request[index].ip();
+    let saved = u32::try_from(present + 1)?.next_multiple_of(16);
     let frame = saved + 16;
-    let mut code = CodeAssembler::new(64)?;
-    let mut back = code.create_label();
-    let mut success = code.create_label();
-    code.push(rbp)?;
-    code.mov(rbp, rsp)?;
-    code.sub(rsp, frame)?;
-    code.mov(rax, qword_ptr(rdi + i32::try_from(capture)?))?;
-    code.mov(qword_ptr(rsp + saved), rax)?;
-    code.test(byte_ptr(rsi), 1)?;
-    code.jnz(success)?;
-    code.cmp(byte_ptr(rax + cached), 1)?;
-    code.jne(back)?;
-    code.call(root)?;
-    code.mov(rsi, rax)?;
-    code.lea(rdi, ptr(rsp))?;
-    code.xor(edx, edx)?;
-    code.call(found.get)?;
-    code.cmp(byte_ptr(rsp + present), 1)?;
-    code.jne(back)?;
-    code.lea(rdi, ptr(rsp))?;
-    code.call(drop[1].near_branch_target())?;
-    code.mov(rdi, qword_ptr(rsp + saved))?;
-    code.mov(
-        qword_ptr(rdi + i32::try_from(state[0].memory_displacement64())?),
-        state[0].immediate32() as i32,
-    )?;
-    code.mov(
-        dword_ptr(rdi + i32::try_from(state[1].memory_displacement64())?),
-        state[1].immediate32() as i32,
-    )?;
-    code.leave()?;
-    code.jmp(found.notify)?;
-    code.set_label(&mut back)?;
-    code.mov(rdi, qword_ptr(rsp + saved))?;
-    code.leave()?;
-    code.jmp(found.back.start)?;
-    code.set_label(&mut success)?;
-    code.mov(rdi, qword_ptr(rsp + saved))?;
-    code.leave()?;
-    code.jmp(found.delay)?;
-    let helper = found.callback.start + code.assemble(found.callback.start)?.len() as u64;
-    let mut finish = code.create_label();
-    code.push(rbp)?;
-    code.mov(rbp, rsp)?;
-    code.cmp(dword_ptr(rdi), 0)?;
-    code.jne(finish)?;
-    code.cmp(dword_ptr(rdi + 4), SERVER_BUSY)?;
-    code.je(finish)?;
-    code.call(root)?;
-    code.mov(rdi, rax)?;
-    code.call(found.clear)?;
-    code.set_label(&mut finish)?;
-    code.pop(rbp)?;
-    code.ret()?;
-    let mut edits = image.replace_function(
-        &found.callback,
-        code.assemble(found.callback.start)?,
-        &0x0100_0000_u32.to_le_bytes(),
-    )?;
-
-    let mut code = CodeAssembler::new(64)?;
-    let mut source = *result;
-    source.set_ip(0);
-    source.set_code(Code::Lea_r64_m);
-    source.set_op0_kind(OpKind::Register);
-    source.set_op0_register(Register::RDI);
-    source.set_op1_kind(OpKind::Memory);
-    source.set_memory_displacement64(source.memory_displacement64().wrapping_sub(4));
-    code.add_instruction(source)?;
-    let mut bytes = code.assemble(comparison.ip())?;
-    let size = usize::try_from(clear[2].ip() - comparison.ip())?;
+    let mut code = Block::new(Bits64);
+    x86!(code;
+        push rbp;
+        mov rbp, rsp;
+        sub rsp, {frame};
+        mov rax, [rdi + {capture}];
+        mov [rsp + {saved}], rax;
+        test byte [rsi], 1;
+        jnz @success;
+        cmp byte [rax + {cached}], 1;
+        jnz @back;
+        call @{root};
+        mov rsi, rax;
+        lea rdi, [rsp];
+        xor edx, edx;
+        call @{found.get};
+        cmp byte [rsp + {present}], 1;
+        jnz @back;
+        lea rdi, [rsp];
+        call @{drop};
+        mov rdi, [rsp + {saved}];
+        mov qword [rdi + {slot}], {initial};
+        mov dword [rdi + {slot + 8}], {last};
+        leave;
+        jmp @{found.notify};
+        @back: mov rdi, [rsp + {saved}];
+        leave;
+        jmp @{found.back.start};
+        @success: mov rdi, [rsp + {saved}];
+        leave;
+        jmp @{found.delay};
+    );
+    let helper = code.here();
+    x86!(code;
+        push rbp;
+        mov rbp, rsp;
+        cmp dword [rdi], 0;
+        jnz @finish;
+        cmp dword [rdi + 4], {SERVER_BUSY};
+        jz @finish;
+        call @{root};
+        mov rdi, rax;
+        call @{found.clear};
+        @finish: pop rbp;
+        ret;
+    );
+    let (bytes, layout) = code.encode(found.callback.start)?;
+    let helper = layout.label_ip(helper).ok_or("找不到登录结果判定入口")?;
+    let mut edits =
+        image.replace_function(&found.callback, bytes, &0x0100_0000_u32.to_le_bytes())?;
+    source.displacement -= 4;
+    source.size = 0;
+    let mut code = Block::new(Bits64);
+    x86!(code; lea rdi, {source};);
+    let mut bytes = code.encode(comparison)?.0;
+    let size = usize::try_from(clear - comparison)?;
     if bytes.len() > size {
         return Err("登录结果判定的指令空间不足".into());
     }
     bytes.resize(size, 0x90);
-    let mut code = CodeAssembler::new(64)?;
-    code.call(helper)?;
-    bytes.extend(code.assemble(clear[2].ip())?);
-    let offset = image.offset(comparison.ip())?;
+    let mut call = Block::new(Bits64);
+    call.call(helper).encode_into(clear, &mut bytes)?;
+    let offset = image.offset(comparison)?;
     edits.push(Edit {
         range: offset..offset + bytes.len(),
         bytes,

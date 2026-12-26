@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Mnemonic, Register,
-    code_asm::{CodeAssembler, dword_ptr, eax, ptr, r14, r15, r15d, rax, rbp, rbx, rcx, rdi, rsi},
-};
 use niceasm::aarch64;
 use niceasm::aarch64::{Mnemonic as Arm, Record};
+use niceasm::{
+    x86,
+    x86::{Mnemonic, Register as R},
+};
 use object::Architecture;
 
 use super::{PREFIX, SOUNDS};
@@ -13,9 +13,10 @@ use crate::{
     Result,
     feature::Edit,
     image::{
-        ExceptionSite, Image, References, Symbols, argument,
+        ExceptionSite, Image, References, Symbols,
         arm64::{self, Op},
         functions,
+        x64::{self, Op as _},
     },
     progress::{Progress, Step},
 };
@@ -83,16 +84,13 @@ impl Api {
                 };
                 let drop = match image.architecture() {
                     Architecture::X86_64 => {
-                        let b = image.instructions(&f)?;
-                        b.iter().any(|i| {
-                            i.code() == Code::Test_rm8_imm8
-                                && i.memory_base() == Register::RDI
-                                && i.memory_displacement64() == 0
-                                && i.immediate8() == 1
-                        }) && b.iter().any(|i| {
-                            (i.is_jmp_short_or_near() || i.code() == Code::Call_rel32_64)
-                                && i.near_branch_target() == delete
-                        })
+                        let b = x64::instructions(image, &f)?;
+                        b.iter().any(|op| flag(op, R::RDI, 0))
+                            && b.iter().any(|op| {
+                                let inst = op.instruction();
+                                matches!(inst.mnemonic(), Mnemonic::JMP | Mnemonic::CALL)
+                                    && inst.near_branch_target() == Some(delete)
+                            })
                     }
                     Architecture::Aarch64 => {
                         let b = arm64::instructions(image, &f)?;
@@ -185,10 +183,9 @@ impl Player {
                 continue;
             };
             let delegates = match image.architecture() {
-                Architecture::X86_64 => image
-                    .instructions(&service)?
-                    .iter()
-                    .any(|i| i.code() == Code::Call_rm64 && i.memory_displacement64() == 16),
+                Architecture::X86_64 => x64::decoder(image,&service)?.flatten().any(|inst|{
+                    inst.code()==x86::Code::CALL_NEAR_RM64 && matches!(inst.operand(0),Some(x86::Operand::Memory(m)) if m.displacement==16)
+                }),
                 Architecture::Aarch64 => {
                     let b = arm64::instructions(image, &service)?;
                     b.iter().any(|i| i.mnemonic() == Arm::BLR)
@@ -297,65 +294,70 @@ pub(super) fn prepare(
     Ok(edits)
 }
 
+fn flag(op: &x86::Record, reg: R, disp: i64) -> bool {
+    let inst = op.instruction();
+    inst.mnemonic() == Mnemonic::TEST
+        && inst.immediate(1) == Some(1)
+        && op
+            .memory()
+            .is_some_and(|m| m.size == 1 && m.base == reg && m.displacement == disp)
+}
+
 fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<Vec<Edit>> {
-    use Register::*;
-    let b = image.instructions(&player.function)?;
-    let calls = |to| {
-        b.iter()
-            .filter(move |i| i.code() == Code::Call_rel32_64 && i.near_branch_target() == to)
-    };
+    use x86::{Bitness::Bits64, Block};
+    let b = x64::instructions(image, &player.function)?;
+    let calls = |to| b.iter().filter(move |op| op.call_target() == Some(to));
     let read = single(
         calls(player.reader).filter(|i| player.sites[1].range.contains(&i.ip())),
         "声音文件读取调用",
     )?;
-    let ix = b.partition_point(|i| i.ip() < read.ip());
-    let slot = |reg| -> Result<i32> {
-        let i = argument(&b, ix, reg)?;
-        if i.code() != Code::Lea_r64_m
-            || i.memory_base() != RBP
-            || i.memory_index() != Register::None
+    let ix = b.partition_point(|op| op.ip() < read.ip());
+    let slot = |reg| -> Result<i64> {
+        let op = x64::argument(&b, ix, reg)?;
+        if op.instruction().mnemonic() == Mnemonic::LEA
+            && let Some(mem) = op.memory()
+            && mem.base == R::RBP
+            && mem.index == R::INVALID
         {
-            return Err("无法识别声音读取参数".into());
+            return Ok(mem.displacement);
         }
-        Ok(i.memory_displacement64() as i32)
+        Err("无法识别声音读取参数".into())
     };
-    let path = slot(RDI)?;
-    let data = slot(RSI)?;
-    let flag = |i: &Instruction, reg, disp| {
-        i.code() == Code::Test_rm8_imm8
-            && i.memory_base() == reg
-            && i.memory_displacement64() as i32 == disp
-            && i.immediate8() == 1
-    };
+    let path = slot(R::RDI)?;
+    let data = slot(R::RSI)?;
     let start = b[..ix]
         .iter()
-        .rfind(|i| flag(i, RSI, 0))
+        .rfind(|op| flag(op, R::RSI, 0))
         .ok_or("找不到输入路径复制")?
         .ip();
     let limit = b[ix + 1..]
         .iter()
-        .find(|i| {
-            i.mnemonic() == Mnemonic::Test && i.op0_register() == R15L && i.op1_register() == R15L
+        .find(|op| {
+            op.instruction().mnemonic() == Mnemonic::TEST
+                && op.instruction().operands().eq([R::R15B.into(); 2])
         })
         .ok_or("找不到 WAV 读取结果判断")?
         .ip();
     let prologue = &b[..b.partition_point(|i| i.ip() < start)];
-    if ![R14, R15, RBX].iter().all(|r| {
-        prologue
-            .iter()
-            .any(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == *r)
-    }) || ![(R14, RSI), (RBX, RDI)].iter().all(|&(to, from)| {
-        prologue.iter().any(|i| {
-            i.mnemonic() == Mnemonic::Mov && i.op0_register() == to && i.op1_register() == from
+    if ![R::R14, R::R15, R::RBX].into_iter().all(|r| {
+        prologue.iter().any(|op| {
+            op.instruction().mnemonic() == Mnemonic::PUSH && op.instruction().register(0) == Some(r)
         })
-    }) || !b[ix + 1..]
-        .iter()
-        .take_while(|i| i.ip() < limit)
-        .any(|i| flag(i, RBP, path))
+    }) || ![(R::R14, R::RSI), (R::RBX, R::RDI)]
+        .into_iter()
+        .all(|(to, from)| {
+            prologue.iter().any(|op| {
+                op.instruction().mnemonic() == Mnemonic::MOV
+                    && op.instruction().operands().eq([to.into(), from.into()])
+            })
+        })
+        || !b[ix + 1..]
+            .iter()
+            .take_while(|op| op.ip() < limit)
+            .any(|op| flag(op, R::RBP, path))
     {
         return Err("无法识别声音路径的寄存器和清理对象".into());
     }
-
     let resumes = calls(api.resume).collect::<Vec<_>>();
     let [.., first, last] = resumes.as_slice() else {
         return Err("找不到声音清理出口".into());
@@ -363,79 +365,68 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     let tail = b
         .iter()
         .rev()
-        .find(|i| i.ip() < first.ip() && flag(i, RBX, 0))
+        .find(|i| i.ip() < first.ip() && flag(i, R::RBX, 0))
         .ok_or("找不到声音输出清理")?
-        .ip()..last.next_ip();
+        .ip()..last.end();
     let body =
         &b[b.partition_point(|i| i.ip() < tail.start)..b.partition_point(|i| i.ip() < tail.end)];
-    if !body.iter().any(|i| flag(i, RBP, data))
-        || crate::image::calls(body)
+    if !body.iter().any(|i| flag(i, R::RBP, data))
+        || x64::calls(body)
             .map(|(_, t)| t)
             .ne([api.resume, api.delete, api.delete, api.resume])
         || b.iter().any(|i| {
             !tail.contains(&i.ip())
-                && (i.is_jcc_short_or_near() || i.is_jmp_short_or_near())
-                && (tail.start + 1..tail.end).contains(&i.near_branch_target())
+                && i.instruction().flow().is_jump()
+                && i.instruction()
+                    .near_branch_target()
+                    .is_some_and(|t| (tail.start + 1..tail.end).contains(&t))
         })
     {
         return Err("无法识别 WAV 文件和输出的共同清理流程".into());
     }
-    let mut c = CodeAssembler::new(64)?;
-    c.mov(rdi, rbx)?;
-    c.call(api.destructor)?;
-    c.lea(rdi, ptr(rbp + data))?;
-    c.call(api.destructor)?;
-    c.mov(rdi, r14)?;
-    c.call(api.resume)?;
-    let cleanup = c.assemble(tail.start)?;
-    let (cleanup, table) = player.names(image, tail, cleanup, names)?;
-
-    let mut c = CodeAssembler::new(64)?;
-    let mut next = c.create_label();
-    let mut raw = c.create_label();
-    let mut load = c.create_label();
-    c.add_instruction(Instruction::with2(
-        Code::Lea_r64_m,
-        R15,
-        MemoryOperand::with_base_displ_size(RIP, table as i64, 4),
-    )?)?;
-    c.set_label(&mut next)?;
-    c.movsxd(rcx, dword_ptr(r15))?;
-    c.add(r15, 4)?;
-    c.jrcxz(raw)?;
-    c.lea(rsi, ptr(r15 + rcx))?;
-    c.mov(rdi, r14)?;
-    c.call(api.compare)?;
-    c.test(eax, eax)?;
-    c.jnz(next)?;
-    c.lea(rdi, ptr(rbp + path))?;
-    c.call(api.home)?;
-    c.mov(rdi, rax)?;
-    c.movsxd(rsi, dword_ptr(r15 - 4))?;
-    c.lea(rsi, ptr(r15 + rsi + 1))?;
-    c.call(api.append)?;
-    c.mov(rdi, rax)?;
-    c.jmp(load)?;
-    c.set_label(&mut raw)?;
-    c.mov(ptr(rbp + path), rcx)?;
-    c.mov(rdi, r14)?;
-    c.set_label(&mut load)?;
-    c.lea(rsi, ptr(rbp + data))?;
-    c.call(player.reader)?;
-    c.mov(r15d, eax)?;
-    c.lea(rdi, ptr(rbp + path))?;
-    c.call(api.destructor)?;
-    let mut code = c.assemble(start)?;
-    let after = |target| -> Result<u64> {
-        single(
-            Decoder::with_ip(64, &code, start, DecoderOptions::NONE)
-                .into_iter()
-                .filter(|i| i.code() == Code::Call_rel32_64 && i.near_branch_target() == target)
-                .map(|i| i.next_ip()),
-            "声音路径的调用范围",
-        )
-    };
-    let [pre, owned] = player.ownership(start, after(api.home)?, after(player.reader)?)?;
+    let mut c = Block::new(Bits64);
+    x86!(c;
+        mov rdi, rbx;
+        call @{api.destructor};
+        lea rdi, [rbp + {data}];
+        call @{api.destructor};
+        mov rdi, r14;
+        call @{api.resume};
+    );
+    let (bytes, _) = c.encode(tail.start)?;
+    let (cleanup, table) = player.names(image, tail, bytes, names)?;
+    let mut c = Block::new(Bits64);
+    let owned = c.label();
+    let end = c.label();
+    x86!(c;
+        lea r15, [rip + @{table}];
+        @next: movsxd rcx, dword [r15];
+        add r15, 4;
+        jrcxz @raw;
+        lea rsi, [r15 + rcx*1];
+        mov rdi, r14;
+        call @{api.compare};
+        test eax, eax;
+        jnz @next;
+        lea rdi, [rbp + {path}];
+        call @{api.home};
+        @{owned}: mov rdi, rax;
+        movsxd rsi, dword [r15 - 4];
+        lea rsi, [r15 + rsi*1 + 1];
+        call @{api.append};
+        mov rdi, rax;
+        jmp @load;
+        @raw: mov [rbp + {path}], rcx;
+        mov rdi, r14;
+        @load: lea rsi, [rbp + {data}];
+        call @{player.reader};
+        @{end}: mov r15d, eax;
+        lea rdi, [rbp + {path}];
+        call @{api.destructor};
+    );
+    let (mut code, layout) = c.encode(start)?;
+    let address = |label| layout.label_ip(label).ok_or("找不到声音路径的调用范围");
+    let [pre, owned] = player.ownership(start, address(owned)?, address(end)?)?;
     if code.len() < (limit - start) as usize {
         code.resize((limit - start) as usize, 0x90);
     }
