@@ -254,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "niceasm"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6411ca88bea2a4e8e1065b38f42dbd8d01ef096f5caa4fbf8274d8f17cfb027e"
+checksum = "75553e3a4e629f1a9fdfe21f862cef7e3ce4c36cbfb9e4e97868f8fa58d38c11"
 
 [[package]]
 name = "objc2"

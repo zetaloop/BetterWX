@@ -1,8 +1,8 @@
 use std::{cell::Cell, collections::BTreeSet, ops::Range};
 
 use niceasm::aarch64::{
-    Arrangement, Code, Decoder, Instruction, Mnemonic, ModifierKind, Offset, Operand, Preferred,
-    RegOperand, Register, RegisterClass, Storage, Writeback,
+    Arrangement, Decoder, FlowKind, Instruction, Mnemonic, ModifierKind, Offset, Operand,
+    Preferred, RegOperand, Register, RegisterClass, Storage, Writeback,
 };
 
 use crate::{
@@ -77,39 +77,6 @@ impl Values {
             self.simd &= !(1 << index);
         }
     }
-}
-
-fn call(inst: &Instruction) -> bool {
-    use Mnemonic as M;
-    matches!(
-        inst.mnemonic(),
-        M::BL | M::BLR | M::BLRAA | M::BLRAB | M::BLRAAZ | M::BLRABZ
-    )
-}
-
-fn terminates(inst: &Instruction) -> bool {
-    use Mnemonic as M;
-    matches!(
-        inst.mnemonic(),
-        M::BRK
-            | M::UDF
-            | M::BR
-            | M::BRAA
-            | M::BRAB
-            | M::BRAAZ
-            | M::BRABZ
-            | M::RET
-            | M::RETAA
-            | M::RETAB
-            | M::RETAASPPC
-            | M::RETABSPPC
-            | M::RETAASPPCR
-            | M::RETABSPPCR
-            | M::ERET
-            | M::ERETAA
-            | M::ERETAB
-            | M::DRPS
-    )
 }
 
 fn register(reg: Register) -> Option<usize> {
@@ -251,19 +218,16 @@ fn trace(
             continue;
         };
         body.push(Some(instruction));
-        if let Some(target) = instruction.branch_target() {
-            if !call(&instruction) {
-                let target = function
-                    .contains(&target)
-                    .then(|| (target - function.start) as usize / 4);
-                flow.branch(
-                    body.len(),
-                    target,
-                    instruction.code() != Code::B_ONLY_BRANCH_IMM,
-                );
-            }
-        } else if terminates(&instruction) {
-            flow.branch(body.len(), None, false);
+        let control = instruction.flow();
+        if control.kind != FlowKind::Next
+            && !control.is_call()
+            && control.kind != FlowKind::SystemCall
+        {
+            let target = instruction
+                .branch_target()
+                .filter(|address| function.contains(address))
+                .map(|address| (address - function.start) as usize / 4);
+            flow.branch(body.len(), target, control.conditional);
         }
     }
     flow.finish(body.len(), Some);
@@ -281,15 +245,16 @@ fn trace(
                 constants.flush();
                 continue;
             };
-            if inst.branch_target().is_some() || call(inst) || terminates(inst) {
+            let control = inst.flow();
+            if control.kind != FlowKind::Next {
                 if let Some(target) = inst.branch_target() {
                     record(address, target, false)?;
                 }
                 observe(address, values);
-                if call(inst) {
+                if control.is_call() || control.kind == FlowKind::SystemCall {
                     values.forget_mask((1 << 19) - 1);
                     values.forget(30);
-                } else if inst.branch_target().is_none() {
+                } else if !control.conditional && control.kind != FlowKind::DirectJump {
                     values.forget_mask(u32::MAX);
                 }
                 values.simd = 0;

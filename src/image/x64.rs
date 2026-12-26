@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use niceasm::x86::{
-    Bitness::Bits64, Decoder, FlowControl, Instruction, Mnemonic, Operand, Register, RegisterClass,
+    Bitness::Bits64, Decoder, FlowKind, Instruction, Mnemonic, Operand, Register, RegisterClass,
     RegisterInput,
 };
 
@@ -125,18 +125,22 @@ pub(super) fn analyze(
         }
         *len = (decoder.ip() - *ip) as usize;
         count += 1;
-        let control = instruction.code().flow_control();
-        if matches!(
-            control,
-            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
-        ) {
+        let control = instruction.flow();
+        if control.kind == FlowKind::Next
+            || control.is_call()
+            || control.kind == FlowKind::SystemCall
+        {
             continue;
         }
         let target = instruction
             .near_branch_target()
             .filter(|address| function.contains(address))
             .map(|address| (address - function.start) as usize);
-        flow.branch(count, target, control == FlowControl::ConditionalBranch);
+        flow.branch(
+            count,
+            target,
+            control.conditional || control.kind == FlowKind::TransactionBegin,
+        );
     }
     let body = &body[..count];
     flow.finish(body.len(), |target| {
@@ -194,17 +198,21 @@ pub(super) fn analyze(
             if let Some(target) = instruction.near_branch_target() {
                 record(ip, len, target, false)?;
             }
-            match instruction.code().flow_control() {
-                FlowControl::Call | FlowControl::IndirectCall => {
+            let control = instruction.flow();
+            match control.kind {
+                FlowKind::DirectCall | FlowKind::IndirectCall | FlowKind::SystemCall => {
                     values.writes |= volatile;
                     values.integers &= !volatile;
                     values.simd = 0;
                     constants.flush();
                     continue;
                 }
-                FlowControl::UnconditionalBranch => continue,
-                FlowControl::ConditionalBranch if instruction.condition().is_some() => continue,
-                FlowControl::Next | FlowControl::ConditionalBranch => {}
+                FlowKind::DirectJump
+                    if !control.conditional || instruction.condition().is_some() =>
+                {
+                    continue;
+                }
+                FlowKind::Next | FlowKind::DirectJump => {}
                 _ => {
                     values.writes = u32::MAX;
                     values.integers = 0;
