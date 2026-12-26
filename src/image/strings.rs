@@ -56,7 +56,7 @@ fn libcxx_free(ops: &[Record], base: R, offset: i64) -> bool {
         && immediate(mask, Code::AND_RM64_IMMB, R::RSI, (-2i64) as u64)
 }
 
-fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
+pub fn libcxx_destructor(image: &Image<'_>, body: &[Record]) -> Result<(u64, u64)> {
     let mut targets = BTreeSet::new();
     for target in body
         .iter()
@@ -106,6 +106,11 @@ fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
     let [(drop, free)] = targets.into_iter().collect::<Vec<_>>()[..] else {
         return Err("无法唯一定位等效的字符串析构函数".into());
     };
+    Ok((drop, free))
+}
+
+fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
+    let (drop, free) = libcxx_destructor(image, body)?;
     let mut cleanup = Vec::new();
     for (i, part) in body.windows(6).enumerate() {
         let Some(slot) = part[0].memory().map(|m| m.displacement) else {

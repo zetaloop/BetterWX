@@ -2,6 +2,7 @@ mod appex;
 mod browser;
 mod coexist;
 mod copy_limit;
+mod copy_quotes;
 mod credentials;
 mod data;
 mod dialog;

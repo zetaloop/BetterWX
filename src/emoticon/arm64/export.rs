@@ -156,28 +156,7 @@ pub(super) fn api(
         .rev()
         .find_map(Op::call_target)
         .ok_or("缺少复制结果析构")?;
-    let mut strings = BTreeSet::new();
-    for (_, t) in image.calls(worker)? {
-        let Some(r) = image.function(t)? else {
-            continue;
-        };
-        if r.start != t {
-            continue;
-        }
-        let b = instructions(image, &r)?;
-        if b.first().is_some_and(|op| {
-            op.mnemonic() == Mnemonic::LDRSB
-                && op.memory().is_some_and(|s| s.base == 0 && s.offset == 23)
-        }) && image
-            .calls(&r)?
-            .iter()
-            .map(|(_, t)| *t)
-            .eq([term("__ZdlPvm")?])
-        {
-            strings.insert(t);
-        }
-    }
-    let string_drop = unique(strings.into_iter().collect(), "复制字符串析构")?;
+    let string_drop = arm64::string_destructor(image, worker, term("__ZdlPvm")?)?;
     let convert = named(CONVERT)?;
     let b = instructions(image, &convert)?;
     let encoder = unique(

@@ -182,6 +182,32 @@ pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Reco
         .collect::<std::result::Result<_, _>>()?)
 }
 
+pub fn string_destructor(image: &Image<'_>, function: &Range<u64>, delete: u64) -> Result<u64> {
+    let mut targets = std::collections::BTreeSet::new();
+    for (_, t) in image.calls(function)? {
+        let Some(r) = image.function(t)?.filter(|r| r.start == t) else {
+            continue;
+        };
+        let Ok(first) = decoder(image, &r)?.decode_record() else {
+            continue;
+        };
+        if first.mnemonic() == Mnemonic::LDRSB
+            && first.memory()
+                == Some(Slot {
+                    base: 0,
+                    offset: 23,
+                })
+            && image.calls(&r)?.iter().map(|(_, t)| *t).eq([delete])
+        {
+            targets.insert(t);
+        }
+    }
+    let [address] = targets.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("无法唯一定位字符串析构函数".into());
+    };
+    Ok(address)
+}
+
 pub fn argument(body: &[Record], index: usize, register: u8) -> Result<usize> {
     let index = body[..index]
         .iter()
