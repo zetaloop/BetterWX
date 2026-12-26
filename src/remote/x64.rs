@@ -1,20 +1,20 @@
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, argument, calls},
+    image::{
+        Image,
+        x64::{self, Op, argument, calls, instructions},
+    },
     progress::Progress,
 };
-use iced_x86::{
-    Code, Encoder, FlowControl, Instruction, MemoryOperand, Mnemonic, OpKind, Register,
+use niceasm::{
+    x86,
+    x86::{Bitness::Bits64, Block, Code, FlowKind, Mnemonic, Record, Register as R, assemble},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
-fn assign(original: &mut Instruction, mut instruction: Instruction) {
-    instruction.set_ip(original.ip());
-    *original = instruction;
-}
 
 pub fn input(
     image: &Image<'_>,
@@ -23,18 +23,18 @@ pub fn input(
 ) -> Result<Vec<Edit>> {
     let mut handlers = BTreeMap::new();
     for filter in filters.values() {
-        for (_, target) in calls(&image.instructions(filter)?) {
+        for (_, target) in calls(&instructions(image, filter)?) {
             let Some(bridge) = image.function(target)? else {
                 continue;
             };
-            for instruction in image.instructions(&bridge)? {
-                if !matches!(
-                    instruction.code(),
-                    Code::Call_rel32_64 | Code::Jmp_rel32_64 | Code::Jmp_rel8_64
-                ) {
+            for op in instructions(image, &bridge)? {
+                let inst = op.instruction();
+                if !matches!(inst.mnemonic(), Mnemonic::CALL | Mnemonic::JMP) {
                     continue;
                 }
-                if let Some(function) = image.function(instruction.near_branch_target())? {
+                if let Some(target) = inst.near_branch_target()
+                    && let Some(function) = image.function(target)?
+                {
                     handlers.insert(function.start, function);
                 }
             }
@@ -43,31 +43,27 @@ pub fn input(
     let mut found = Vec::new();
     for function in handlers.values() {
         progress.check()?;
-        let body = image.instructions(function)?;
-        for (index, window) in body.windows(4).enumerate() {
-            let [call, test, branch, origin] = window else {
-                unreachable!();
-            };
-            if call.code() != Code::Call_rm64
-                || call.op0_kind() != OpKind::Register
-                || test.code() != Code::Test_rm32_r32
-                || test.op0_register() != Register::EAX
-                || test.op1_register() != Register::EAX
-                || !matches!(branch.code(), Code::Je_rel8_64 | Code::Je_rel32_64)
-                || origin.code() != Code::Mov_r32_rm32
-                || origin.op1_kind() != OpKind::Memory
+        let body = instructions(image, function)?;
+        for (index, [call, test, branch, origin]) in body.array_windows().enumerate() {
+            if call.instruction().code() != Code::CALL_NEAR_RM64
+                || call.instruction().register(0).is_none()
+                || test.instruction().code() != Code::TEST_RM32_GPR32
+                || !test.instruction().operands().eq([R::EAX.into(); 2])
+                || branch.instruction().mnemonic() != Mnemonic::JZ
+                || origin.instruction().code() != Code::MOV_GPR32_RM32
             {
                 continue;
             }
-            let Ok(buffer) = argument(&body, index, Register::RCX) else {
+            let Ok(buffer) = argument(&body, index, R::RCX) else {
                 continue;
             };
-            if buffer.code() == Code::Lea_r64_m
-                && buffer.memory_base() == Register::RSP
-                && origin.memory_base() == buffer.memory_base()
-                && origin.memory_index() == buffer.memory_index()
-                && origin.memory_index_scale() == buffer.memory_index_scale()
-                && origin.memory_displacement64() == buffer.memory_displacement64() + 4
+            let (Some(a), Some(b)) = (origin.memory(), buffer.memory()) else {
+                continue;
+            };
+            if buffer.instruction().code() == Code::LEA_GPR64_AGEN
+                && b.base == R::RSP
+                && (a.base, a.index, a.scale) == (b.base, b.index, b.scale)
+                && a.displacement == b.displacement + 4
             {
                 found.push((function.clone(), origin.ip()));
             }
@@ -77,148 +73,126 @@ pub fn input(
         return Err("无法唯一定位输入来源检查".into());
     };
     let step = progress.activity("准备远控兼容补丁");
-    let mut body = image.instructions(function)?;
-    let origin = *body
+    let body = instructions(image, function)?;
+    let origin = body
         .iter()
         .find(|instruction| instruction.ip() == *address)
         .ok_or("找不到输入来源读取指令")?;
-    let register = origin.op0_register();
-    let memory = MemoryOperand::new(
-        origin.memory_base(),
-        origin.memory_index(),
-        origin.memory_index_scale(),
-        origin.memory_displacement64() as i64,
-        origin.memory_displ_size(),
-        false,
-        origin.segment_prefix(),
-    );
-    let mut buffer = memory;
+    let register = origin
+        .instruction()
+        .register(0)
+        .ok_or("找不到输入来源寄存器")?;
+    let memory = origin.memory().ok_or("找不到输入来源地址")?;
+    let mut buffer = memory.with_size(8);
     buffer.displacement -= 4;
     let packets = body
         .windows(8)
         .enumerate()
         .filter_map(|(index, block)| {
-            (block[2].mnemonic() == Mnemonic::Cmp
-                && block[3].code() == Code::Setne_rm8
-                && block[3].op0_kind() == OpKind::Register
-                && block[4].mnemonic() == Mnemonic::Cmp
-                && block[4].op0_kind() == OpKind::Register
-                && matches!(
-                    block[4].op1_kind(),
-                    OpKind::Immediate8to32
-                        | OpKind::Immediate8to64
-                        | OpKind::Immediate32
-                        | OpKind::Immediate32to64
-                )
-                && block[4].op0_register().full_register()
-                    != block[3].op0_register().full_register()
-                && block[5].code() == Code::Setne_rm8
-                && block[5].op0_kind() == OpKind::Register
-                && block[5].op0_register() != block[3].op0_register()
-                && block[6].code() == Code::Or_rm8_r8
-                && block[6].op0_register() == block[5].op0_register()
-                && block[6].op1_register() == block[3].op0_register()
-                && matches!(block[7].code(), Code::Je_rel8_64 | Code::Je_rel32_64))
-            .then_some(index)
+            let a = block[3].instruction().register(0)?;
+            let b = block[4].instruction().register(0)?;
+            let c = block[5].instruction().register(0)?;
+            (block[2].instruction().mnemonic() == Mnemonic::CMP
+                && block[3].instruction().mnemonic() == Mnemonic::SETNZ
+                && block[4].instruction().mnemonic() == Mnemonic::CMP
+                && matches!(b.bit_size(Bits64), Some(32 | 64))
+                && block[4].instruction().immediate(1).is_some()
+                && b.enclosing(Bits64) != a.enclosing(Bits64)
+                && block[5].instruction().mnemonic() == Mnemonic::SETNZ
+                && c != a
+                && block[6].instruction().code() == Code::OR_RM8_GPR8
+                && block[6].instruction().operands().eq([c.into(), a.into()])
+                && block[7].instruction().mnemonic() == Mnemonic::JZ)
+                .then_some(index)
         })
         .collect::<Vec<_>>();
     let [packet] = packets[..] else {
         return Err("无法唯一定位文本输入判断".into());
     };
-    let next = body[packet + 7].next_ip();
-    assign(
-        &mut body[packet + 3],
-        Instruction::with_branch(Code::Jne_rel8_64, next)?,
-    );
-    assign(&mut body[packet + 5], Instruction::with(Code::Zero_bytes));
-    assign(&mut body[packet + 6], Instruction::with(Code::Zero_bytes));
-
     let checks = body
         .iter()
         .enumerate()
-        .filter_map(|(index, instruction)| {
-            (instruction.code() == Code::Cmp_rm32_imm8
-                && instruction.op0_register() == register
-                && instruction.immediate8to32() == 2)
-                .then_some(index)
+        .filter_map(|(index, op)| {
+            (op.instruction().code() == Code::CMP_RM32_IMMB
+                && op.instruction().register(0) == Some(register)
+                && op.instruction().immediate(1) == Some(2))
+            .then_some(index)
         })
         .collect::<Vec<_>>();
     let common = checks
         .iter()
         .copied()
         .filter(|index| {
-            body.get(index + 1).is_some_and(|instruction| {
-                matches!(instruction.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
-            })
+            body.get(index + 1)
+                .is_some_and(|op| op.instruction().mnemonic() == Mnemonic::JBE)
         })
         .collect::<Vec<_>>();
     let [common] = common[..] else {
         return Err("无法唯一定位输入来源分支".into());
     };
-    let target = body[common].ip();
-    let branch = body[common + 1];
+    let branch = &body[common + 1];
+    let mut redirects = BTreeMap::new();
     for index in checks {
-        if !body.get(index + 1).is_some_and(|instruction| {
-            matches!(instruction.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
-                && instruction.near_branch_target() == branch.next_ip()
+        if !body.get(index + 1).is_some_and(|op| {
+            op.instruction().mnemonic() == Mnemonic::JNBE
+                && op.instruction().near_branch_target() == Some(branch.end())
         }) {
             continue;
         }
-        assign(
-            &mut body[index],
-            Instruction::with_branch(Code::Jmp_rel8_64, target)?,
-        );
-        assign(&mut body[index + 1], Instruction::with(Code::Zero_bytes));
-        if body.get(index + 2).is_some_and(|instruction| {
-            matches!(instruction.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
-                && instruction.near_branch_target() == branch.near_branch_target()
-        }) {
-            assign(&mut body[index + 2], Instruction::with(Code::Zero_bytes));
-        }
+        let jump = body.get(index + 2).is_some_and(|op| {
+            op.instruction().mnemonic() == Mnemonic::JMP
+                && op.instruction().near_branch_target()
+                    == branch.instruction().near_branch_target()
+        });
+        redirects.insert(index, index + 2 + usize::from(jump));
     }
 
     let clears = body
         .windows(2)
         .enumerate()
         .filter_map(|(index, window)| {
-            (window[0].code() == Code::Mov_rm64_imm32
-                && window[0].op0_kind() == OpKind::Memory
-                && window[0].memory_base() == buffer.base
-                && window[0].memory_index() == buffer.index
-                && window[0].memory_displacement64() == buffer.displacement as u64
-                && window[0].immediate32() == 0
-                && window[1].op0_kind() == OpKind::Register
-                && window[1].op0_register() == Register::RAX
-                && window[1].code() == Code::Mov_r64_rm64)
+            (window[0].instruction().code() == Code::MOV_RM64_IMM32
+                && window[0].memory().is_some_and(|m| {
+                    (m.base, m.index, m.displacement)
+                        == (buffer.base, buffer.index, buffer.displacement)
+                })
+                && window[0].instruction().immediate(1) == Some(0)
+                && window[1].instruction().register(0) == Some(R::RAX)
+                && window[1].instruction().code() == Code::MOV_GPR64_RM64)
                 .then_some(index)
         })
         .collect::<Vec<_>>();
     let [clear] = clears[..] else {
         return Err("无法唯一定位输入来源初始化".into());
     };
-    assign(
-        &mut body[clear],
-        Instruction::with2(Code::Xor_rm32_r32, Register::EAX, Register::EAX)?,
-    );
-    let mut store = Instruction::with2(Code::Mov_rm64_r64, buffer, Register::RAX)?;
-    store.set_ip(image.end() + 4);
-    body.insert(clear + 1, store);
-
-    let index = body
-        .iter()
-        .position(|instruction| instruction.ip() == *address)
-        .ok_or("找不到输入来源读取指令")?;
-    let mut added = [
-        Instruction::with2(Code::Cmp_rm32_imm8, register, 2)?,
-        Instruction::with_branch(Code::Jne_rel8_64, body[index + 1].ip())?,
-        Instruction::with1(Code::Dec_rm32, register)?,
-        Instruction::with2(Code::Mov_rm32_r32, memory, register)?,
-    ];
-    for (offset, instruction) in added.iter_mut().enumerate() {
-        instruction.set_ip(image.end() + offset as u64);
+    let mut code = Block::new(Bits64);
+    let labels = code.map_entries(&body);
+    let mut next = 0;
+    for (i, op) in body.iter().enumerate() {
+        code.place(labels.label(i));
+        if i < next || i == packet + 5 || i == packet + 6 {
+            continue;
+        }
+        if i == packet + 3 {
+            code.branch(Mnemonic::JNZ, x64::target(&labels, body[packet + 7].end()));
+        } else if let Some(&end) = redirects.get(&i) {
+            code.jmp(labels.label(common));
+            next = end;
+        } else if i == clear {
+            x86!(code; xor eax, eax; mov {buffer}, rax;);
+        } else {
+            x64::emit(&mut code, &labels, op);
+            if op.ip() == *address {
+                x86!(code;
+                    cmp {register}, 2;
+                    jnz @{labels.label(i + 1)};
+                    dec {register};
+                    mov {memory}, {register};
+                );
+            }
+        }
     }
-    body.splice(index + 1..index + 1, added);
-    let edits = image.reencode(function, &body)?;
+    let edits = x64::reencode(image, function, &labels, code.encode(function.start)?)?;
     step.finish(format!(
         "输入来源；RVA 0x{:08X}；2 → 1",
         address - image.base(),
@@ -236,18 +210,19 @@ pub fn capture(
     let [check] = checks.values().collect::<Vec<_>>()[..] else {
         return Err("无法唯一定位捕获状态回调".into());
     };
-    let body = image.instructions(check)?;
+    let body = instructions(image, check)?;
     let flags = body
         .iter()
         .enumerate()
-        .filter(|(index, instruction)| {
-            instruction.code() == Code::Test_rm8_imm8
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.immediate8() == 1
+        .filter(|(index, op)| {
+            let inst = op.instruction();
+            inst.code() == Code::TEST_RM8_IMMB_F6R0
+                && inst.register(0).is_some()
+                && inst.immediate(1) == Some(1)
                 && body[index + 1..].iter().any(|test| {
-                    test.code() == Code::Test_rm8_imm8
-                        && test.op0_register() == instruction.op0_register()
-                        && test.immediate8() == 2
+                    test.instruction().code() == Code::TEST_RM8_IMMB_F6R0
+                        && test.instruction().register(0) == inst.register(0)
+                        && test.instruction().immediate(1) == Some(2)
                 })
         })
         .map(|(_, instruction)| instruction)
@@ -256,11 +231,11 @@ pub fn capture(
         return Err("无法唯一定位捕获活动状态".into());
     };
     let step = progress.activity("准备捕获状态补丁");
-    let instruction = Instruction::with2(Code::And_rm8_imm8, flags.op0_register(), 1)?;
-    let mut encoder = Encoder::new(64);
-    encoder.encode(&instruction, flags.ip())?;
-    let bytes = encoder.take_buffer();
-    if bytes.len() != flags.len() {
+    let operands = flags.instruction().operands().collect::<Vec<_>>();
+    let bytes = assemble(Bits64, Mnemonic::AND, &operands, flags.ip())?
+        .bytes()
+        .to_vec();
+    if bytes.len() != flags.bytes().len() {
         return Err("捕获状态指令长度与原指令不同".into());
     }
     let offset = image.offset(flags.ip())?;
@@ -275,13 +250,9 @@ pub fn capture(
     Ok(edits)
 }
 
-fn slot(op: &Instruction) -> (Register, Register, u32, u64) {
-    (
-        op.memory_base(),
-        op.memory_index(),
-        op.memory_index_scale(),
-        op.memory_displacement64(),
-    )
+fn slot(op: &Record) -> Option<(R, R, u8, i64)> {
+    let mem = op.memory()?;
+    Some((mem.base, mem.index, mem.scale, mem.displacement))
 }
 
 pub fn detect(
@@ -290,26 +261,29 @@ pub fn detect(
     targets: &[u64],
     name: &str,
 ) -> Result<Vec<Edit>> {
-    let body = image.instructions(function)?;
+    let body = x64::decoder(image, function)?
+        .records()
+        .map_while(std::result::Result::ok)
+        .collect::<Vec<_>>();
     let mut fields = BTreeSet::new();
     let mut outputs = BTreeSet::new();
     for (index, target) in calls(&body) {
         if !targets.contains(&target) {
             continue;
         }
-        let Ok(arg) = argument(&body, index, Register::RSI) else {
+        let Ok(arg) = argument(&body, index, R::RSI) else {
             continue;
         };
-        if arg.code() != Code::Mov_r32_imm32 {
+        if arg.instruction().code() != Code::MOV_GPR32_IMM32 {
             continue;
         }
-        fields.insert(arg.immediate32());
-        if arg.immediate32() == 19
-            && let Ok(output) = argument(&body, index, Register::RDX)
-            && output.code() == Code::Mov_r64_rm64
-            && output.op1_kind() == OpKind::Memory
+        let value = arg.instruction().immediate(1);
+        fields.extend(value);
+        if value == Some(19)
+            && let Ok(output) = argument(&body, index, R::RDX)
+            && output.instruction().code() == Code::MOV_GPR64_RM64
         {
-            outputs.insert(slot(&output));
+            outputs.extend(slot(output));
         }
     }
     if name == super::EVENT {
@@ -323,59 +297,56 @@ pub fn detect(
         }]);
     }
     let mut found = BTreeMap::new();
-    for (index, pair) in body.windows(2).enumerate() {
-        let [pointer, count] = pair else {
-            unreachable!()
+    for (index, [pointer, count]) in body.array_windows().enumerate() {
+        let Some(mem) = count.memory() else {
+            continue;
         };
-        if pointer.code() != Code::Mov_r64_rm64
-            || pointer.op1_kind() != OpKind::Memory
-            || !outputs.contains(&slot(pointer))
-            || count.code() != Code::Mov_r64_rm64
-            || count.op1_kind() != OpKind::Memory
-            || count.memory_base() != pointer.op0_register()
-            || count.memory_index() != Register::None
-            || count.memory_displacement64() != 16
+        if pointer.instruction().code() != Code::MOV_GPR64_RM64
+            || !slot(pointer).is_some_and(|s| outputs.contains(&s))
+            || count.instruction().code() != Code::MOV_GPR64_RM64
+            || Some(mem.base) != pointer.instruction().register(0)
+            || mem.index != R::INVALID
+            || mem.displacement != 16
         {
             continue;
         }
-        let mut registers = BTreeSet::from([count.op0_register()]);
+        let mut registers = BTreeSet::new();
+        registers.extend(count.instruction().register(0));
         let mut memory = BTreeSet::new();
         let mut compared = false;
         for op in &body[index + 2..] {
-            if op.flow_control() != FlowControl::Next {
+            let inst = op.instruction();
+            if inst.flow().kind != FlowKind::Next {
                 break;
             }
-            match op.mnemonic() {
-                Mnemonic::Cmp => {
-                    compared =
-                        op.op0_kind() == OpKind::Register && registers.contains(&op.op0_register())
+            match inst.mnemonic() {
+                Mnemonic::CMP => {
+                    compared = inst.register(0).is_some_and(|r| registers.contains(&r))
                 }
-                Mnemonic::Cmovg if compared => {
+                Mnemonic::CMOVNLE if compared => {
                     let offset = image.offset(op.ip())?;
                     found.insert(
                         op.ip(),
                         Edit {
-                            range: offset..offset + op.len(),
-                            bytes: vec![0x90; op.len()],
+                            range: offset..offset + op.bytes().len(),
+                            bytes: vec![0x90; op.bytes().len()],
                         },
                     );
                     break;
                 }
-                Mnemonic::Mov => {
-                    let known = match op.op1_kind() {
-                        OpKind::Register => registers.contains(&op.op1_register()),
-                        OpKind::Memory => memory.contains(&slot(op)),
-                        _ => false,
-                    };
-                    if op.op0_kind() == OpKind::Register {
-                        registers.remove(&op.op0_register());
+                Mnemonic::MOV => {
+                    let known = inst.register(1).is_some_and(|r| registers.contains(&r))
+                        || (inst.memory_operand_index() == Some(1)
+                            && slot(op).is_some_and(|s| memory.contains(&s)));
+                    if let Some(reg) = inst.register(0) {
+                        registers.remove(&reg);
                         if known {
-                            registers.insert(op.op0_register());
+                            registers.insert(reg);
                         }
-                    } else if op.op0_kind() == OpKind::Memory {
-                        memory.remove(&slot(op));
+                    } else if let Some(slot) = slot(op) {
+                        memory.remove(&slot);
                         if known {
-                            memory.insert(slot(op));
+                            memory.insert(slot);
                         }
                     }
                 }

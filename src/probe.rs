@@ -1,11 +1,14 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use iced_x86::{Code, Instruction, Mnemonic, OpKind};
+use niceasm::x86::{Code, Mnemonic, Record};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Mode},
-    image::{Image, References, Symbols, calls, functions},
+    image::{
+        Image, References, Symbols, functions,
+        x64::{Op, decoder},
+    },
     progress::Progress,
 };
 
@@ -40,10 +43,10 @@ pub fn scan(symbols: Symbols) -> Box<dyn Analysis> {
     Box::new(Scan { symbols })
 }
 
-fn branch(image: &Image<'_>, instruction: &Instruction) -> Result<Edit> {
-    let bytes = match instruction.code() {
-        Code::Je_rel8_64 | Code::Jle_rel8_64 => vec![0xeb],
-        Code::Je_rel32_64 | Code::Jle_rel32_64 => vec![0x90, 0xe9],
+fn branch(image: &Image<'_>, instruction: &Record) -> Result<Edit> {
+    let bytes = match instruction.instruction().code() {
+        Code::JZ_RELBRB | Code::JLE_RELBRB => vec![0xeb],
+        Code::JZ_RELBRD | Code::JLE_RELBRD => vec![0x90, 0xe9],
         _ => return Err("无法识别检测结果分支".into()),
     };
     let offset = image.offset(instruction.ip())?;
@@ -72,7 +75,11 @@ impl Analysis for Scan {
     ) -> Result<Vec<Mode>> {
         let mut candidates = BTreeMap::new();
         for function in functions(HEX, &self.symbols, references).values() {
-            for (_, target) in calls(&image.instructions(function)?) {
+            for target in decoder(image, function)?
+                .records()
+                .map_while(std::result::Result::ok)
+                .filter_map(|op| op.call_target())
+            {
                 if let Some(function) = image.function(target)? {
                     candidates.insert(function.start, function);
                 }
@@ -81,30 +88,29 @@ impl Analysis for Scan {
         let mut windows = BTreeMap::new();
         for function in candidates.values() {
             progress.check()?;
-            let body = image.instructions(function)?;
+            let body = decoder(image, function)?
+                .records()
+                .map_while(std::result::Result::ok)
+                .collect::<Vec<_>>();
             let mut found = Vec::new();
-            for block in body.windows(5) {
-                let [branch, flag, matched, jump, empty] = block else {
-                    unreachable!();
+            for [branch, flag, matched, jump, empty] in body.array_windows() {
+                let (Some(a), Some(b)) = (matched.memory(), empty.memory()) else {
+                    continue;
                 };
-                if matches!(branch.code(), Code::Je_rel8_64 | Code::Je_rel32_64)
-                    && flag.code() == Code::Mov_r8_imm8
-                    && flag.immediate8() == 1
-                    && matched.code() == Code::Mov_rm32_imm32
-                    && matched.op0_kind() == OpKind::Memory
-                    && matched.immediate32() == 1
-                    && matches!(jump.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
-                    && empty.code() == Code::Mov_rm32_imm32
-                    && empty.op0_kind() == OpKind::Memory
-                    && empty.immediate32() == 2
-                    && matched.memory_base() == empty.memory_base()
-                    && matched.memory_index() == empty.memory_index()
-                    && matched.memory_index_scale() == empty.memory_index_scale()
-                    && matched.memory_displacement64() == empty.memory_displacement64()
-                    && branch.near_branch_target() == empty.ip()
-                    && jump.near_branch_target() == empty.next_ip()
+                if branch.instruction().mnemonic() == Mnemonic::JZ
+                    && flag.instruction().code() == Code::MOV_GPR8_IMMB_B0
+                    && flag.instruction().immediate(1) == Some(1)
+                    && matched.instruction().code() == Code::MOV_RM32_IMM32
+                    && matched.instruction().immediate(1) == Some(1)
+                    && jump.instruction().mnemonic() == Mnemonic::JMP
+                    && empty.instruction().code() == Code::MOV_RM32_IMM32
+                    && empty.instruction().immediate(1) == Some(2)
+                    && (a.base, a.index, a.scale, a.displacement)
+                        == (b.base, b.index, b.scale, b.displacement)
+                    && branch.instruction().near_branch_target() == Some(empty.ip())
+                    && jump.instruction().near_branch_target() == Some(empty.end())
                 {
-                    found.push(*branch);
+                    found.push(branch.clone());
                 }
             }
             if !found.is_empty() {
@@ -130,32 +136,32 @@ impl Analysis for Scan {
         for query in queries.values() {
             for function in references.get(query.start).into_iter().flatten() {
                 progress.check()?;
-                let body = image.instructions(function)?;
-                for block in body.windows(5) {
-                    let [call, first, last, compare, branch] = block else {
-                        unreachable!();
+                let body = decoder(image, function)?
+                    .records()
+                    .map_while(std::result::Result::ok)
+                    .collect::<Vec<_>>();
+                for [call, first, last, compare, branch] in body.array_windows() {
+                    let (Some(a), Some(b)) = (first.memory(), last.memory()) else {
+                        continue;
                     };
-                    if call.code() == Code::Call_rel32_64
-                        && call.near_branch_target() == query.start
-                        && first.code() == Code::Mov_r64_rm64
-                        && first.op1_kind() == OpKind::Memory
-                        && last.code() == Code::Mov_r64_rm64
-                        && last.op1_kind() == OpKind::Memory
-                        && first.memory_base() == last.memory_base()
-                        && first.memory_index() == last.memory_index()
-                        && last.memory_displacement64() == first.memory_displacement64() + 8
-                        && compare.mnemonic() == Mnemonic::Cmp
-                        && compare.op0_register() == first.op0_register()
-                        && compare.op1_register() == last.op0_register()
-                        && matches!(branch.code(), Code::Je_rel8_64 | Code::Je_rel32_64)
-                        && body.iter().any(|instruction| {
-                            instruction.ip() == branch.near_branch_target()
-                                && instruction.code() == Code::Test_rm64_r64
-                                && instruction.op0_register() == first.op0_register()
-                                && instruction.op1_register() == first.op0_register()
+                    if call.call_target() == Some(query.start)
+                        && first.instruction().code() == Code::MOV_GPR64_RM64
+                        && last.instruction().code() == Code::MOV_GPR64_RM64
+                        && a.base == b.base
+                        && a.index == b.index
+                        && b.displacement == a.displacement + 8
+                        && compare.instruction().mnemonic() == Mnemonic::CMP
+                        && compare.instruction().register(0) == first.instruction().register(0)
+                        && compare.instruction().register(1) == last.instruction().register(0)
+                        && branch.instruction().mnemonic() == Mnemonic::JZ
+                        && body.iter().any(|op| {
+                            Some(op.ip()) == branch.instruction().near_branch_target()
+                                && op.instruction().code() == Code::TEST_RM64_GPR64
+                                && op.instruction().register(0) == first.instruction().register(0)
+                                && op.instruction().register(1) == first.instruction().register(0)
                         })
                     {
-                        pipes.insert(branch.ip(), *branch);
+                        pipes.insert(branch.ip(), branch.clone());
                     }
                 }
             }
@@ -173,25 +179,29 @@ impl Analysis for Scan {
         let mut input = BTreeMap::new();
         for function in functions(INPUT, &self.symbols, references).values() {
             progress.check()?;
-            let body = image.instructions(function)?;
-            for block in body.windows(3) {
-                let [compare, branch, interval] = block else {
-                    unreachable!();
-                };
-                if compare.mnemonic() == Mnemonic::Cmp
-                    && compare.op0_kind() == OpKind::Memory
-                    && matches!(branch.code(), Code::Jle_rel8_64 | Code::Jle_rel32_64)
-                    && interval.code() == Code::Imul_r64_rm64_imm32
-                    && interval.op1_kind() == OpKind::Memory
-                    && interval.immediate32() == 1_000_000_000
-                    && body.iter().any(|instruction| {
-                        instruction.ip() > branch.ip()
-                            && instruction.ip() < branch.near_branch_target()
-                            && matches!(instruction.code(), Code::Jge_rel8_64 | Code::Jge_rel32_64)
-                            && instruction.near_branch_target() == branch.near_branch_target()
+            let body = decoder(image, function)?
+                .records()
+                .map_while(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            for [compare, branch, interval] in body.array_windows() {
+                if compare.instruction().mnemonic() == Mnemonic::CMP
+                    && compare.instruction().memory_operand_index() == Some(0)
+                    && branch.instruction().mnemonic() == Mnemonic::JLE
+                    && interval.instruction().code() == Code::IMUL_GPR64_RM64_IMM32
+                    && interval.instruction().memory_operand_index() == Some(1)
+                    && interval.instruction().immediate(2) == Some(1_000_000_000)
+                    && body.iter().any(|op| {
+                        op.ip() > branch.ip()
+                            && branch
+                                .instruction()
+                                .near_branch_target()
+                                .is_some_and(|t| op.ip() < t)
+                            && op.instruction().mnemonic() == Mnemonic::JNL
+                            && op.instruction().near_branch_target()
+                                == branch.instruction().near_branch_target()
                     })
                 {
-                    input.insert(branch.ip(), *branch);
+                    input.insert(branch.ip(), branch.clone());
                 }
             }
         }

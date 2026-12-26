@@ -8,10 +8,6 @@ use std::{
     sync::Arc,
 };
 
-use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Instruction,
-    InstructionBlock, Mnemonic, OpKind, Register,
-};
 use object::endian::LittleEndian as LE;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64, Section};
 use object::read::pe::Import;
@@ -163,26 +159,6 @@ impl ExceptionSite {
             bytes,
         })
     }
-}
-
-pub fn calls(body: &[Instruction]) -> impl DoubleEndedIterator<Item = (usize, u64)> + '_ {
-    body.iter().enumerate().filter_map(|(index, instruction)| {
-        (instruction.code() == Code::Call_rel32_64)
-            .then_some((index, instruction.near_branch_target()))
-    })
-}
-
-pub fn argument(body: &[Instruction], index: usize, register: Register) -> Result<Instruction> {
-    body[..index]
-        .iter()
-        .rev()
-        .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
-        .find(|instruction| {
-            instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register().full_register() == register.full_register()
-        })
-        .copied()
-        .ok_or_else(|| format!("找不到参数寄存器 {register:?}").into())
 }
 
 pub struct References {
@@ -402,7 +378,6 @@ pub struct Image<'a> {
     file: object::File<'a>,
     range: Range<usize>,
     base: u64,
-    end: u64,
     readonly: Vec<(u64, &'a [u8])>,
     functions: OnceCell<std::result::Result<Arc<[Range<u64>]>, String>>,
     unwind: OnceCell<std::result::Result<UnwindDirectory<'a>, String>>,
@@ -443,31 +418,13 @@ impl<'a> Image<'a> {
                 let range = start..end;
                 let bytes = data.get(range.clone()).ok_or("映像范围超出文件")?;
                 let file = object::File::parse(bytes)?;
-                let (base, end) = match &file {
-                    object::File::Pe64(file) => {
-                        let base = file.relative_address_base();
-                        let size =
-                            u64::from(file.nt_headers().optional_header.size_of_image.get(LE));
-                        (base, base.checked_add(size).ok_or("映像地址溢出")?)
-                    }
-                    object::File::MachO64(file) => {
-                        let base = file
-                            .segments()
-                            .find(|segment| segment.name() == Ok(Some("__TEXT")))
-                            .ok_or("找不到 Mach-O 代码段")?
-                            .address();
-                        let end = file
-                            .segments()
-                            .try_fold(base, |end, segment| -> Result<_> {
-                                Ok(end.max(
-                                    segment
-                                        .address()
-                                        .checked_add(segment.size())
-                                        .ok_or("映像地址溢出")?,
-                                ))
-                            })?;
-                        (base, end)
-                    }
+                let base = match &file {
+                    object::File::Pe64(file) => file.relative_address_base(),
+                    object::File::MachO64(file) => file
+                        .segments()
+                        .find(|segment| segment.name() == Ok(Some("__TEXT")))
+                        .ok_or("找不到 Mach-O 代码段")?
+                        .address(),
                     _ => return Err("需要 64 位 PE 或 Mach-O 文件".into()),
                 };
                 let mut readonly = file
@@ -488,7 +445,6 @@ impl<'a> Image<'a> {
                     file,
                     range,
                     base,
-                    end,
                     readonly,
                     functions: OnceCell::new(),
                     unwind: OnceCell::new(),
@@ -666,10 +622,6 @@ impl<'a> Image<'a> {
 
     pub fn base(&self) -> u64 {
         self.base
-    }
-
-    pub fn end(&self) -> u64 {
-        self.end
     }
 
     pub fn bindings(&self) -> Result<Symbols> {
@@ -958,18 +910,6 @@ impl<'a> Image<'a> {
             |address| format!("RVA 0x{:08X}", address - self.base()),
         );
         Ok(format!("{location}；{} → {}", values[0], values[1]))
-    }
-
-    pub fn instructions(&self, function: &Range<u64>) -> Result<Vec<Instruction>> {
-        if self.architecture() != Architecture::X86_64 {
-            return Err("该分析需要 x64 指令".into());
-        }
-        let bytes = self.data(function.start, (function.end - function.start) as usize)?;
-        Ok(
-            Decoder::with_ip(64, bytes, function.start, DecoderOptions::NONE)
-                .into_iter()
-                .collect(),
-        )
     }
 
     pub fn unwind_info(&self, address: u64) -> Result<u64> {
@@ -1356,33 +1296,6 @@ impl<'a> Image<'a> {
                 })
             })
             .collect()
-    }
-
-    pub fn reencode(
-        &self,
-        function: &Range<u64>,
-        instructions: &[Instruction],
-    ) -> Result<Vec<Edit>> {
-        let result = BlockEncoder::encode(
-            64,
-            InstructionBlock::new(instructions, function.start),
-            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-        )?;
-        let mut locations = BTreeMap::new();
-        for (instruction, offset) in instructions.iter().zip(result.new_instruction_offsets) {
-            if offset == u32::MAX {
-                return Err("指令展开后无法对应原异常状态".into());
-            }
-            if locations
-                .insert(instruction.ip(), function.start + u64::from(offset))
-                .is_some()
-            {
-                return Err("待重排指令的位置重复".into());
-            }
-        }
-        self.relocated(function, result.code_buffer, |ip| {
-            locations.get(&ip).copied()
-        })
     }
 
     fn relocated(
