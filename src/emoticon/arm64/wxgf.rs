@@ -1,8 +1,10 @@
-use super::body::Body;
+use super::body::{address, rewrite};
 use super::*;
-use crate::image::arm64::{Op, argument, pointer};
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{Mnemonic, Record};
+use crate::image::arm64::{Op, argument, instructions, pointer};
+use niceasm::{
+    aarch64,
+    aarch64::{Mnemonic, Record, Register, RegisterClass},
+};
 
 fn find_call(b: &[Record], target: u64) -> Result<usize> {
     unique(
@@ -14,8 +16,7 @@ fn find_call(b: &[Record], target: u64) -> Result<usize> {
     )
 }
 pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
-    let mut out = Body::new(image, f)?;
-    let b = &out.ops;
+    let b = &instructions(image, f)?;
     let guard = unique(
         b.windows(2)
             .enumerate()
@@ -52,8 +53,7 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
                 && o.word() >> 22 == 0xf7
                 && o.memory().is_some_and(|s| s.base == 31 && s.offset == 0)
         })
-        .ok_or("找不到重试选项")?
-        .word();
+        .ok_or("找不到重试选项")?;
     let idx = unique(
         b.iter()
             .enumerate()
@@ -109,36 +109,38 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
             .collect(),
         "编码缓冲析构",
     )?;
-    let mut c = out.code();
-    c.push_u32(b[init].encode(out.origin())?);
-    c.push_u32(b[init + 1].word());
-    dynasm!(c; .arch aarch64
-        ; cmp w1, 3
-        ; b.eq >ready
-        ; cmp w1, 1
-        ; b.ne extern fail as usize
-        ; mov w8, 3
-        ; fmov s0, w8
-        ; ready:
-    );
-    c.push_u32(b[init + 2].word());
-    let mut d = out.code();
-    d.push_u32(retry);
-    let mut release = out.code();
-    slot.address(&mut release, 0);
-    dynasm!(release; .arch aarch64
-        ; bl extern drop as usize
-        ; b extern skip as usize
-    );
-    out.replace(guard..guard + 2, c)?;
-    out.replace(init..init + 3, d)?;
-    out.replace(start..idx + 6, release)?;
-    out.finish()
+    rewrite(image, f, b, |i, code, labels| {
+        if i == guard {
+            code.push(b[init]).push(b[init + 1]);
+            let fail = labels.targets(fail).next().ok_or("WXGF 拒绝分支")?;
+            aarch64!(code;
+                cmp w1, #3;
+                b.eq @ready;
+                cmp w1, #1;
+                b.ne @{fail};
+                mov w8, #3;
+                fmov s0, w8;
+                @ready:;
+            );
+            code.push(b[init + 2]);
+            return Ok(Some(guard + 2));
+        }
+        if i == init {
+            code.push(retry);
+            return Ok(Some(init + 3));
+        }
+        if i == start {
+            address(code, slot, Register::X0)?;
+            let skip = labels.targets(skip).next().ok_or("缺少编码返回")?;
+            aarch64!(code; bl @{drop}; b @{skip};);
+            return Ok(Some(idx + 6));
+        }
+        Ok(None)
+    })
 }
-#[allow(clippy::useless_conversion)]
+
 pub(super) fn convert(image: &Image<'_>, f: &Range<u64>, encoder: u64) -> Result<Vec<Edit>> {
-    let mut out = Body::new(image, f)?;
-    let b = &out.ops;
+    let b = &instructions(image, f)?;
     let call = find_call(b, encoder)?;
     let dst = unique(
         b[..b
@@ -204,23 +206,42 @@ pub(super) fn convert(image: &Image<'_>, f: &Range<u64>, encoder: u64) -> Result
     {
         return Err("编码源与临时数据的清理不同".into());
     }
-    let setup = out.code();
-    let mut thrown = out.code();
-    let target = b[first + 1].ip();
-    dynasm!(thrown; .arch aarch64; b extern target as usize);
-    let mut source = out.code();
-    src.address(&mut source, 0);
-    let mut choose = out.code();
-    dynasm!(choose; .arch aarch64
-        ; mov w1, 3
-        ; ldrsb x9, [X(dst), 23]
-        ; mov x10, X(dst
-    );tbz x9,63,>size;ldp x10,x9,[X(dst)];size:;cmp x9,4;b.lo >ready;add x10,x10,x9;ldur w9,[x10,-4];mov w10,0x672e;movk w10,0x6669,LSL 16;cmp w9,w10;b.ne >ready;mov w1,1;ready:;nop);
-    let empty = out.code();
-    out.replace(get + 1..addref + 2, setup)?;
-    out.replace(arg..arg + 1, source)?;
-    out.replace(mode..mode + 1, choose)?;
-    out.replace(call + 1..ei, empty)?;
-    out.replace(landing + 1..landing + 3, thrown)?;
-    out.finish()
+    let dst = Register::new(RegisterClass::X, dst).ok_or("缺少目标路径")?;
+    rewrite(image, f, b, |i, code, labels| {
+        if i == get + 1 {
+            return Ok(Some(addref + 2));
+        }
+        if i == arg {
+            address(code, src, Register::X0)?;
+            return Ok(Some(i + 1));
+        }
+        if i == mode {
+            aarch64!(code;
+                mov w1, #3;
+                ldrsb x9, [{dst}, #23];
+                mov x10, {dst};
+                tbz x9, #63, @size;
+                ldp x10,x9,[{dst}];
+                @size: cmp x9, #4;
+                b.lo @ready;
+                add x10,x10,x9;
+                ldur w9,[x10,-4];
+                mov w10, #0x672e;
+                movk w10, #0x6669, lsl #16;
+                cmp w9, w10;
+                b.ne @ready;
+                mov w1,#1;
+                @ready: nop;
+            );
+            return Ok(Some(i + 1));
+        }
+        if i == call + 1 {
+            return Ok(Some(ei));
+        }
+        if i == landing + 1 {
+            code.branch(Mnemonic::B, labels.label(first + 1));
+            return Ok(Some(landing + 3));
+        }
+        Ok(None)
+    })
 }

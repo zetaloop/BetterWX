@@ -1,8 +1,10 @@
-use super::body::Body;
+use super::body::{address, base, rewrite};
 use super::*;
 use crate::image::arm64::{Op, argument, instructions, pointer, value};
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::Mnemonic;
+use niceasm::{
+    aarch64,
+    aarch64::{Mnemonic, Register},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn menu_api(
@@ -113,8 +115,7 @@ pub(super) fn menu(
     drop: u64,
 ) -> Result<Vec<Edit>> {
     let (blocked, copy_text, path) = api;
-    let mut out = Body::new(image, menu)?;
-    let b = &out.ops;
+    let b = &instructions(image, menu)?;
     let calls = image.calls(menu)?;
     let idx = |a: u64| ((a - menu.start) / 4) as usize;
     let parent = unique(
@@ -226,79 +227,8 @@ pub(super) fn menu(
         })
         .map(|(i, _)| i)
         .ok_or("缺少收藏菜单标题")?;
-    let fav_text = b[text].instruction().branch_target().unwrap();
-    let orig_fav = b[idx(fav.0)].ip();
-    let orig_text = b[text].ip();
-    let mut mark = out.code();
-    dynasm!(mark; .arch aarch64; mov w22, 11);
-    let mut avail = out.code();
-    avail.push_u32(add.word());
-    dynasm!(avail; .arch aarch64
-        ; bl extern blocked as usize
-        ; tbnz w0, 0, >favorite
-    );
-    callback.address(&mut avail, 8);
-    info.load(&mut avail, 0);
-    dynasm!(avail; .arch aarch64; bl extern path as usize);
-    callback.address(&mut avail, 0);
-    dynasm!(avail; .arch aarch64
-        ; ldrsb x8, [x0, 23]
-        ; tbz x8, 63, >size
-        ; ldr x8, [x0, 8]
-        ; size:
-        ; cmp x8, 0
-        ; cset w22, ne
-        ; bl extern drop as usize
-        ; cbnz w22, extern orig_text as usize
-        ; favorite:
-        ; mov w22, 11
-    );
-    avail.push_u32(add.word());
-    let mut label = out.code();
-    dynasm!(label; .arch aarch64
-        ; cmp w22, 1
-        ; b.ne >favorite
-        ; bl extern copy_text as usize
-        ; b >done
-        ; favorite:
-        ; bl extern fav_text as usize
-        ; done:
-        ; nop
-    );
-    let mut role_set = out.code();
-    dynasm!(role_set; .arch aarch64; mov w8, w22);
-    let mut closure = out.code();
-    dynasm!(closure; .arch aarch64
-        ; cmp w22, 1
-        ; b.ne >done
-    );
-    let d = (tab >> 12) as i64 - ((out.origin() + closure.offset().0 as u64) >> 12) as i64;
-    closure.push_u32(0x90000008 | (((d as u32) & 3) << 29) | ((((d as u32) >> 2) & 0x7ffff) << 5));
-    dynasm!(closure; .arch aarch64
-        ; add x8, x8, (tab&0xfff)as u32
-        ; done:
-    );
-    closure.push_u32(b[table_store].word());
-    let mut act = out.code();
-    dynasm!(act; .arch aarch64
-        ; cmp w22, 1
-        ; mov w1, 0x3f9
-        ; mov w8, 0x3f0
-        ; csel w1, w8, w1, eq
-    );
-    let mut repeat = out.code();
-    dynasm!(repeat; .arch aarch64
-        ; cmp w22, 1
-        ; b.ne >done
-        ; mov w22, 11
-    );
-    repeat.push_u32(add.word());
-    dynasm!(repeat; .arch aarch64
-        ; b extern orig_fav as usize
-        ; done:
-    );
-    repeat.push_u32(b[ep].word());
-    let mut removals = vec![];
+    let fav_text = b[text].call_target().ok_or("缺少收藏菜单标题")?;
+    let mut removals = BTreeMap::new();
     for (i, w) in b[..ep].windows(6).enumerate() {
         if w[0].mnemonic() != Mnemonic::LDRSB
             || w[1].mnemonic() != Mnemonic::TBZ
@@ -320,10 +250,7 @@ pub(super) fn menu(
         if w[0].memory() != Some(slot.add(23)) || w[3].memory() != Some(slot.add(16)) {
             continue;
         }
-        let mut c = out.code();
-        slot.address(&mut c, 0);
-        dynasm!(c; .arch aarch64; bl extern drop as usize);
-        removals.push((i, 6, c));
+        removals.insert(i, (6, slot));
     }
     for (i, w) in b[..text].windows(9).enumerate() {
         if w[0].mnemonic() != Mnemonic::LDRSB
@@ -342,32 +269,87 @@ pub(super) fn menu(
         if w[0].memory() != Some(slot.add(23)) || w[3].memory() != Some(slot.add(16)) {
             continue;
         }
-        let mut c = out.code();
-        c.push_u32(w[5].word());
-        slot.address(&mut c, 0);
-        dynasm!(c; .arch aarch64; bl extern drop as usize);
-        c.push_u32(w[8].word());
-        removals.push((i, 9, c));
+        removals.insert(i, (9, slot));
     }
-    for (i, n, c) in removals {
-        out.replace(i..i + 1, c)?;
-        for j in i + 1..i + n {
-            out.replace(j..j + 1, out.code())?;
+    rewrite(image, menu, b, |i, code, labels| {
+        if i == entry {
+            aarch64!(code; mov w22, #11;);
+        } else if i == arg {
+            let favorite = code.label();
+            code.push(add);
+            aarch64!(code; bl @{blocked}; tbnz w0,#0,@{favorite};);
+            address(code, callback, Register::X8)?;
+            let src = base(info)?;
+            if info.offset < 0 {
+                aarch64!(code; ldur x0,[{src}, #{info.offset}];);
+            } else {
+                aarch64!(code; ldr x0,[{src}, #{info.offset}];);
+            }
+            aarch64!(code; bl @{path};);
+            address(code, callback, Register::X0)?;
+            aarch64!(code;
+                ldrsb x8, [x0, #23];
+                tbz x8, #63, @size;
+                ldr x8, [x0, #8];
+                @size: cmp x8, #0;
+                cset w22, ne;
+                bl @{drop};
+                cbnz w22, @{labels.label(text)};
+                @{favorite}: mov w22, #11;
+            );
+            code.push(add);
+        } else if i == text {
+            aarch64!(code;
+                cmp w22,#1;
+                b.ne @favorite;
+                bl @{copy_text};
+                b @done;
+                @favorite: bl @{fav_text};
+                @done: nop;
+            );
+        } else if i == role {
+            aarch64!(code; mov w8,w22;);
+        } else if i == table_store {
+            aarch64!(code;
+                cmp w22,#1;
+                b.ne @done;
+                adrp x8,@{tab};
+                add x8,x8,:lo12:@{tab};
+                @done:;
+            );
+            code.push(b[i]);
+        } else if i == action {
+            aarch64!(code;
+                cmp w22,#1;
+                mov w1,#0x3f9;
+                mov w8,#0x3f0;
+                csel w1,w8,w1,eq;
+            );
+        } else if i == ep {
+            let done = code.label();
+            aarch64!(code;cmp w22,#1; b.ne @{done};mov w22,#11;);
+            code.push(add)
+                .branch(Mnemonic::B, labels.label(idx(fav.0)))
+                .place(done)
+                .push(b[i]);
+        } else if (first..end).contains(&i) {
+            return Ok(Some(i + 1));
+        } else if let Some(&(length, slot)) = removals.get(&i) {
+            if length == 9 {
+                code.push(b[i + 5]);
+            }
+            address(code, slot, Register::X0)?;
+            aarch64!(code;bl @{drop};);
+            if length == 9 {
+                code.push(b[i + 8]);
+            }
+            for j in i + 1..i + length {
+                code.place(labels.label(j));
+            }
+            return Ok(Some(i + length));
+        } else {
+            return Ok(None);
         }
-    }
-    for i in first..end {
-        out.replace(i..i + 1, out.code())?;
-    }
-    for (i, c) in [
-        (entry, mark),
-        (arg, avail),
-        (text, label),
-        (role, role_set),
-        (table_store, closure),
-        (action, act),
-        (ep, repeat),
-    ] {
-        out.replace(i..i + 1, c)?;
-    }
-    out.finish()
+        Ok(Some(i + 1))
+    })
 }
