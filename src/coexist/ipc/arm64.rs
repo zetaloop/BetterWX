@@ -1,16 +1,10 @@
 use super::*;
-use crate::image::arm64::{Assembler, Op, instructions};
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{Mnemonic, Operand, Record, Register};
+use crate::image::arm64::{self, Op, instructions};
+use niceasm::{
+    aarch64,
+    aarch64::{Block, Mnemonic, Operand, Record, Register, RegisterClass},
+};
 
-#[allow(clippy::useless_conversion)]
-fn addr(c: &mut Assembler, n: u8, a: u64) {
-    dynasm!(c;.arch aarch64;adrp X(n),extern (a&!4095) as usize;add XSP(n),XSP(n),(a&4095) as u32);
-}
-#[allow(clippy::useless_conversion)]
-fn load(c: &mut Assembler, n: u8, a: u64) {
-    dynasm!(c;.arch aarch64;adrp X(n),extern (a&!4095) as usize;ldr X(n),[X(n),(a&4095) as u32]);
-}
 fn slot(image: &Image<'_>, b: &[Record], i: usize, send: u64) -> Option<u64> {
     if let Some(a) = objc::arm_selector(image, b, i, send) {
         return Some(a);
@@ -35,7 +29,6 @@ fn slot(image: &Image<'_>, b: &[Record], i: usize, send: u64) -> Option<u64> {
     p.checked_add_signed(pair[1].memory()?.offset)
 }
 
-#[allow(clippy::useless_conversion)]
 pub(super) fn prepare(
     image: &Image<'_>,
     api: &Interface,
@@ -76,18 +69,38 @@ pub(super) fn prepare(
     }
     let a = channel.start;
     let mut b = image.data(a, begin * 4)?.to_vec();
-    let mut c = Assembler::new(body[begin].ip() as usize);
-    dynasm!(c;.arch aarch64;mov x19,x0;cbz x0,>outgoing);
-    load(&mut c, 1, api.name);
-    dynasm!(c;.arch aarch64;bl extern api.send as usize;mov x19,x0;cbz x0,>end;b >own
-        ;outgoing:;mov w0,w1;cbnz w0,>build;own:;bl extern api.pid as usize;build:;str x0,[sp]);
-    addr(&mut c, 0, api.canonical);
-    load(&mut c, 1, api.format);
-    addr(&mut c, 2, api.fmt);
-    dynasm!(c;.arch aarch64;bl extern api.send as usize;cbz x19,>end;mov x1,x0;mov x0,x19;bl extern api.equal as usize;tst w0,255);
-    addr(&mut c, 0, api.canonical);
-    dynasm!(c;.arch aarch64;csel x0,x0,x19,ne;end:);
-    b.extend(c.finalize()?);
+    let mut c = Block::new();
+    aarch64!(c;
+        mov x19, x0;
+        cbz x0, @outgoing;
+        adrp x1, @{api.name};
+        ldr x1, [x1, :lo12:@{api.name}];
+        bl @{api.send};
+        mov x19, x0;
+        cbz x0, @end;
+        b @own;
+        @outgoing: mov w0, w1;
+        cbnz w0, @build;
+        @own: bl @{api.pid};
+        @build: str x0, [sp];
+        adrp x0, @{api.canonical};
+        add x0, x0, :lo12:@{api.canonical};
+        adrp x1, @{api.format};
+        ldr x1, [x1, :lo12:@{api.format}];
+        adrp x2, @{api.fmt};
+        add x2, x2, :lo12:@{api.fmt};
+        bl @{api.send};
+        cbz x19, @end;
+        mov x1, x0;
+        mov x0, x19;
+        bl @{api.equal};
+        tst w0, #255;
+        adrp x0, @{api.canonical};
+        add x0, x0, :lo12:@{api.canonical};
+        csel x0, x0, x19, ne;
+        @end:;
+    );
+    c.encode_into(body[begin].ip(), &mut b)?;
     b.extend(image.data(body[ep].ip(), (end - ep + 1) * 4)?);
     if b.len() as u64 > channel.end - a {
         return Err("启动通道名称超过原函数范围".into());
@@ -112,9 +125,7 @@ pub(super) fn prepare(
     let [name] = hits[..] else {
         return Err("无法唯一定位启动通知的名称读取".into());
     };
-    let mut c = Assembler::new(name.ip() as usize);
-    dynasm!(c;.arch aarch64;bl extern a as usize);
-    edits.push(item(image, name.ip(), c.finalize()?)?);
+    edits.push(arm64::call_patch(image, name.ip(), a)?);
 
     let b = instructions(image, post)?;
     let p = b
@@ -136,12 +147,15 @@ pub(super) fn prepare(
         .unwrap()
         + p
         + 1;
-    let mut c = Assembler::new(b[p].ip() as usize);
-    dynasm!(c;.arch aarch64;mov w1,W(save);mov x0,xzr);
-    edits.push(region(image, b[p].ip()..b[format].ip(), c.finalize()?)?);
-    let mut c = Assembler::new(b[format].ip() as usize);
-    dynasm!(c;.arch aarch64;bl extern a as usize);
-    edits.push(item(image, b[format].ip(), c.finalize()?)?);
+    let save_w = Register::new(RegisterClass::W, save).ok_or("找不到接收进程编号保存")?;
+    let mut c = Block::new();
+    aarch64!(c; mov w1, {save_w}; mov x0, xzr;);
+    edits.push(region(
+        image,
+        b[p].ip()..b[format].ip(),
+        c.encode(b[p].ip())?.0,
+    )?);
+    edits.push(arm64::call_patch(image, b[format].ip(), a)?);
     let n = (format + 1..b.len())
         .find(|&i| slot(image, &b, i, api.send).is_some_and(|s| api.utf8.contains(&s)))
         .ok_or("找不到启动名称的字符串转换")?;
@@ -161,7 +175,7 @@ pub(super) fn prepare(
     };
     let hold = (format + 1..n)
         .find(|&i| b[i].call_target() == Some(api.retain))
-        .and_then(|i| b[i + 1].reg(0))
+        .and_then(|i| b[i + 1].register(0))
         .ok_or("找不到接收进程的 NSString")?;
     let owned = (n + 1..b.len())
         .find(|&i| b[i].call_target() == Some(api.retain))
@@ -173,9 +187,13 @@ pub(super) fn prepare(
     {
         return Err("无法识别通知名的所有权保存".into());
     }
-    let mut c = Assembler::new(b[start].ip() as usize);
-    dynasm!(c;.arch aarch64;mov x0,X(hold);mov X(hold),xzr);
-    edits.push(region(image, b[start].ip()..b[owned].ip(), c.finalize()?)?);
+    let mut c = Block::new();
+    aarch64!(c; mov x0, {hold}; mov {hold}, xzr;);
+    edits.push(region(
+        image,
+        b[start].ip()..b[owned].ip(),
+        c.encode(b[start].ip())?.0,
+    )?);
 
     let b = instructions(image, init)?;
     let n = b
@@ -211,63 +229,69 @@ pub(super) fn prepare(
         .iter()
         .rev()
         .find(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
-        .and_then(|op| op.reg(0))
+        .and_then(|op| op.register(0))
         .ok_or("找不到通知中心寄存器")?;
     let action = b[n + 2..add]
         .iter()
         .find(|op| op.mnemonic() == Mnemonic::MOV && op.reg(0) == Some(3))
-        .and_then(|op| op.reg(1))
+        .and_then(|op| op.register(1))
         .ok_or("找不到通知选择器")?;
     let who = b[n + 2..add]
         .iter()
         .find(|op| op.mnemonic() == Mnemonic::MOV && op.reg(0) == Some(2))
-        .and_then(|op| op.reg(1))
+        .and_then(|op| op.register(1))
         .ok_or("找不到通知观察者")?;
     let sel = b[n + 2..add]
         .iter()
         .find(|op| op.mnemonic() == Mnemonic::MOV && op.reg(0) == Some(1))
-        .and_then(|op| op.reg(1));
-    if ![b[prev + 1..n].to_vec(), b[add + 1..next].to_vec()]
-        .into_iter()
-        .all(|w| {
-            w[0].mnemonic() == Mnemonic::MOV
-                && w[0].reg(1) == Some(reg)
-                && w[1].call_target() == Some(api.release)
-                && w.iter().filter_map(|o| o.call_target()).count() == 3
-                && w.iter().any(|o| o.call_target() == Some(api.retain))
-        })
-        || !b[prev + 1..n]
-            .iter()
-            .map(|op| op.word())
-            .eq(b[add + 1..next]
-                .iter()
-                .map(|op| op.word())
-                .enumerate()
-                .map(|(i, w)| {
-                    if b[add + 1 + i].call_target().is_some()
-                        && b[add + 1 + i].call_target() == b[prev + 1 + i].call_target()
-                    {
-                        b[prev + 1 + i].word()
-                    } else {
-                        w
-                    }
-                }))
-        || !(19..29).contains(&who)
-        || !(19..29).contains(&action)
+        .and_then(|op| op.register(1));
+    let before = &b[prev + 1..n];
+    let after = &b[add + 1..next];
+    if ![before, after].into_iter().all(|w| {
+        w[0].mnemonic() == Mnemonic::MOV
+            && w[0].register(1) == Some(reg)
+            && w[1].call_target() == Some(api.release)
+            && w.iter().filter_map(Op::call_target).count() == 3
+            && w.iter().any(|o| o.call_target() == Some(api.retain))
+    }) || !before
+        .iter()
+        .map(Record::instruction)
+        .eq(after.iter().map(Record::instruction))
+        || !(19..29).contains(&who.number())
+        || !(19..29).contains(&action.number())
     {
         return Err("相邻的分布式通知中心或清理状态不同".into());
     }
     let range = b[prev + 1].ip()..b[next].ip();
-    let mut c = Assembler::new(range.start as usize);
-    load(&mut c, 8, api.marker);
-    dynasm!(c;.arch aarch64;ldrb w8,[x8];cmp w8,b'm' as u32;b.ne >private;mov x0,X(who));
-    addr(&mut c, 1, api.sso);
-    dynasm!(c;.arch aarch64;bl extern api.register as usize;private:;mov x0,xzr;mov w1,wzr;bl extern a as usize;mov x4,x0;mov x0,X(reg));
+    let mut c = Block::new();
+    aarch64!(c;
+        adrp x8, @{api.marker};
+        ldr x8, [x8, :lo12:@{api.marker}];
+        ldrb w8, [x8];
+        cmp w8, #{b'm'};
+        b.ne @private;
+        mov x0, {who};
+        adrp x1, @{api.sso};
+        add x1, x1, :lo12:@{api.sso};
+        bl @{api.register};
+        @private: mov x0, xzr;
+        mov w1, wzr;
+        bl @{a};
+        mov x4, x0;
+        mov x0, {reg};
+    );
     if let Some(s) = sel {
-        dynasm!(c;.arch aarch64;mov x1,X(s));
+        aarch64!(c; mov x1, {s};);
     }
-    dynasm!(c;.arch aarch64;mov x2,X(who);mov x3,X(action);mov x5,xzr;mov w6,4;bl extern add_call as usize;mov x0,X(reg));
-    edits.push(region(image, range.clone(), c.finalize()?)?);
+    aarch64!(c;
+        mov x2, {who};
+        mov x3, {action};
+        mov x5, xzr;
+        mov w6, #4;
+        bl @{add_call};
+        mov x0, {reg};
+    );
+    edits.push(region(image, range.clone(), c.encode(range.start)?.0)?);
     edits.push(cleanup(image, init, range, b[add].ip())?);
     Ok(edits)
 }

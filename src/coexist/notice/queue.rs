@@ -217,8 +217,10 @@ fn arm_queue(
     ids: &[Vec<u64>],
     lookup: u64,
 ) -> Result<Vec<u8>> {
-    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use niceasm::aarch64::Mnemonic;
+    use niceasm::{
+        aarch64,
+        aarch64::{Block, Mnemonic, Register},
+    };
     let b = arm64::instructions(image, f)?;
     let bad = "系统通知提交的寄存器来源不匹配";
     let original = |s: usize| {
@@ -272,17 +274,25 @@ fn arm_queue(
     }
     if let Ok((start, stubs)) = image.section("__objc_stubs") {
         for (i, stub) in stubs.as_chunks::<32>().0.iter().enumerate() {
-            let [page, offset, ..] = stub.as_chunks::<4>().0 else {
+            let pc = start + 32 * i as u64;
+            let mut ops = aarch64::Decoder::new(stub, pc).records();
+            let (Some(Ok(page)), Some(Ok(load))) = (ops.next(), ops.next()) else {
                 continue;
             };
-            let (p, q) = (u32::from_le_bytes(*page), u32::from_le_bytes(*offset));
-            if p & 0x9f00_001f != 0x9000_0001 || q & 0xffc0_03ff != 0xf940_0021 {
+            if page.mnemonic() != Mnemonic::ADRP
+                || page.register(0) != Some(Register::X1)
+                || load.mnemonic() != Mnemonic::LDR
+                || load.register(0) != Some(Register::X1)
+            {
                 continue;
             }
-            let pc = start + 32 * i as u64;
-            let imm = (((p >> 29) & 3) | ((p >> 5) & 0x7ffff) << 2) as i32;
-            let address = (pc & !4095).wrapping_add_signed(i64::from((imm << 11) >> 11) << 12)
-                + u64::from((q >> 10 & 4095) * 8);
+            let Some(address) = load
+                .memory()
+                .filter(|m| m.base == 1)
+                .and_then(|m| page.label()?.checked_add_signed(m.offset))
+            else {
+                continue;
+            };
             for s in [3, 4] {
                 if ids[s].contains(&address) {
                     targets[s] = pc;
@@ -290,7 +300,7 @@ fn arm_queue(
             }
         }
     }
-    let mut c = arm64::Assembler::new(b[pro].ip() as usize);
+    let mut c = Block::new();
     let mut classes = [0; 2];
     for s in 0..2 {
         if targets[s] != o.send {
@@ -308,50 +318,65 @@ fn arm_queue(
     let page = ids[0][0] & !4095;
     let class_page = classes[0] & !4095;
     if targets[0] == o.send {
-        dynasm!(c;.arch aarch64;adrp x21,extern page as usize;adrp x22,extern class_page as usize);
+        aarch64!(c; adrp x21, @{page}; adrp x22, @{class_page};);
     }
-    let msg = |c: &mut arm64::Assembler, s: usize| -> Result<()> {
+    let msg = |c: &mut Block, s: usize| {
         let p = ids[s][0];
         let target = targets[s];
         if target == o.send {
             if s < 2 {
                 let slot = classes[s];
                 if targets[0] == o.send && slot & !4095 == class_page {
-                    dynasm!(c;.arch aarch64;ldr x0,[x22,(slot&4095) as u32]);
+                    aarch64!(c; ldr x0, [x22, :lo12:@{slot}];);
                 } else {
-                    dynasm!(c;.arch aarch64;adrp x8,extern (slot&!4095) as usize;ldr x0,[x8,(slot&4095) as u32]);
+                    aarch64!(c; adrp x8, @{slot}; ldr x0, [x8, :lo12:@{slot}];);
                 }
             }
             if targets[0] == o.send && p & !4095 == page {
-                dynasm!(c;.arch aarch64;ldr x1,[x21,(p&4095) as u32]);
+                aarch64!(c; ldr x1, [x21, :lo12:@{p}];);
             } else {
-                dynasm!(c;.arch aarch64;adrp x8,extern (p&!4095) as usize;ldr x1,[x8,(p&4095) as u32]);
+                aarch64!(c; adrp x8, @{p}; ldr x1, [x8, :lo12:@{p}];);
             }
         }
-        dynasm!(c;.arch aarch64;bl extern target as usize);
-        Ok(())
+        c.branch(Mnemonic::BL, target);
     };
+    let submit = c.label();
+    let done = c.label();
     let meta = o.metadata;
     let keys = o.keys[0];
-    dynasm!(c;.arch aarch64;mov x19,x0;ldr x0,[x19,(id+8) as u32]);
-    msg(&mut c, 3)?;
-    dynasm!(c;.arch aarch64;cbz x0,>tag;adrp x1,extern (meta&!4095) as usize;add x1,x1,(meta&4095) as u32
-        ;bl extern lookup as usize;tag:;mov x20,x0
-        ;adrp x1,extern (keys&!4095) as usize;add x1,x1,(keys&4095) as u32;ldr x0,[x1,8];bl extern o.get as usize
-        ;cmp x0,x20;b.eq >submit;mov x2,x20);
-    msg(&mut c, 4)?;
-    dynasm!(c;.arch aarch64;cbz w0,>done;submit:;ldp x2,x3,[x19,id as i32];mov x4,xzr);
-    msg(&mut c, 0)?;
-    dynasm!(c;.arch aarch64;mov x19,x0);
-    msg(&mut c, 1)?;
-    dynasm!(c;.arch aarch64;mov x2,x19;mov x3,xzr);
-    msg(&mut c, 2)?;
-    dynasm!(c;.arch aarch64;done:);
+    aarch64!(c; mov x19, x0; ldr x0, [x19, #{id + 8}];);
+    msg(&mut c, 3);
+    aarch64!(c;
+        cbz x0, @tag;
+        adrp x1, @{meta};
+        add x1, x1, :lo12:@{meta};
+        bl @{lookup};
+        @tag: mov x20, x0;
+        adrp x1, @{keys};
+        add x1, x1, :lo12:@{keys};
+        ldr x0, [x1, #8];
+        bl @{o.get};
+        cmp x0, x20;
+        b.eq @{submit};
+        mov x2, x20;
+    );
+    msg(&mut c, 4);
+    aarch64!(c;
+        cbz w0, @{done};
+        @{submit}: ldp x2, x3, [x19, #{id}];
+        mov x4, xzr;
+    );
+    msg(&mut c, 0);
+    aarch64!(c; mov x19, x0;);
+    msg(&mut c, 1);
+    aarch64!(c; mov x2, x19; mov x3, xzr;);
+    msg(&mut c, 2);
+    c.place(done);
     for op in &b[ep..last] {
-        c.push_u32(op.word());
+        c.push(op);
     }
-    dynasm!(c;.arch aarch64;ret);
+    aarch64!(c; ret;);
     let mut code = image.data(f.start, pro * 4)?.to_vec();
-    code.extend(c.finalize()?);
+    c.encode_into(b[pro].ip(), &mut code)?;
     Ok(code)
 }

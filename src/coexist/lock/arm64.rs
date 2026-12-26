@@ -3,21 +3,15 @@ use crate::{
     feature::Edit,
     image::{
         Image,
-        arm64::{Assembler, Op, argument, instructions, patch, value},
+        arm64::{Op, argument, instructions, padded, value},
     },
 };
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{Condition, Mnemonic, Operand, Record, RegisterClass};
+use niceasm::{
+    aarch64,
+    aarch64::{Block, Condition, Mnemonic, Operand, Record, RegisterClass},
+};
 use std::ops::Range;
 
-#[allow(clippy::useless_conversion)]
-fn page(image: &Image<'_>, pc: u64, file: u64, save: u8) -> Result<Edit> {
-    let mut code = Assembler::new(pc as usize);
-    dynasm!(code;.arch aarch64; adrp X(save),extern (file & !4095) as usize; add x0,XSP(save),(file & 4095) as u32);
-    patch(image, pc..pc + 8, code)
-}
-
-#[allow(clippy::useless_conversion)]
 pub(super) fn acquire(
     image: &Image<'_>,
     function: &Range<u64>,
@@ -88,14 +82,29 @@ pub(super) fn acquire(
     }
     // Cache the repeated file page in a saved register unused by the native function.
     let spare = crate::image::arm64::unused_saved(&b, b[k - 1].ip()..site)?;
-    let mut edits = vec![page(image, b[k - 1].ip(), file, spare)?];
-    let mut code = Assembler::new(pre[0].ip() as usize);
+    let pc = b[k - 1].ip();
+    let mut code = Block::new();
+    aarch64!(code; adrp {spare}, @{file}; add x0, {spare}, :lo12:@{file};);
+    let mut edits = vec![padded(image, pc..pc + 8, code.encode(pc)?.0)?];
+    let mut code = Block::new();
     // IsValid reads the descriptor and only writes W0, its scratch register and flags.
-    dynasm!(code;.arch aarch64; adrp x1,extern (marker & !4095) as usize; add x0,XSP(spare),(file&4095) as u32);
-    edits.push(patch(image, pre[0].ip()..pre[2].ip(), code)?);
-    let mut code = Assembler::new(pre[4].ip() as usize);
-    dynasm!(code;.arch aarch64; add x0,XSP(spare),(file&4095) as u32; ldr x1,[x1,(marker&4095) as u32]; ldrb w1,[x1]);
-    edits.push(patch(image, pre[4].ip()..site, code)?);
+    aarch64!(code; adrp x1, @{marker}; add x0, {spare}, :lo12:@{file};);
+    edits.push(padded(
+        image,
+        pre[0].ip()..pre[2].ip(),
+        code.encode(pre[0].ip())?.0,
+    )?);
+    let mut code = Block::new();
+    aarch64!(code;
+        add x0, {spare}, :lo12:@{file};
+        ldr x1, [x1, :lo12:@{marker}];
+        ldrb w1, [x1];
+    );
+    edits.push(padded(
+        image,
+        pre[4].ip()..site,
+        code.encode(pre[4].ip())?.0,
+    )?);
 
     let b = instructions(image, worker)?;
     let call = ((syscall - worker.start) / 4) as usize;
@@ -135,13 +144,19 @@ pub(super) fn acquire(
         return Err("无法定位 flock 的类型和起点".into());
     }
     let a = b[start].ip();
-    let mut code = Assembler::new(a as usize);
-    dynasm!(code;.arch aarch64
-        ; lsr x10,x1,32; cmp w10,1; csel x11,x10,xzr,hi; cset w12,hi
-        ; stp x11,x12,[sp,slot.offset as i32]
-        ; cmp x1,1; cset w8,ne; orr w8,w1,w8,LSL 1
-        ; orr w9,wzr,0xaaaaaaaau32; stp w9,w8,[sp,(slot.offset+16) as i32]
+    let mut code = Block::new();
+    aarch64!(code;
+        lsr x10, x1, #32;
+        cmp w10, #1;
+        csel x11, x10, xzr, hi;
+        cset w12, hi;
+        stp x11, x12, [sp, #{slot.offset}];
+        cmp x1, #1;
+        cset w8, ne;
+        orr w8, w1, w8, lsl #1;
+        orr w9, wzr, #0xaaaaaaaa;
+        stp w9, w8, [sp, #{slot.offset + 16}];
     );
-    edits.push(patch(image, a..b[local].ip(), code)?);
+    edits.push(padded(image, a..b[local].ip(), code.encode(a)?.0)?);
     Ok((fd.offset, edits))
 }

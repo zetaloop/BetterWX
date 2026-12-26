@@ -1,7 +1,9 @@
 use super::*;
-use crate::image::arm64::{Assembler, Op, instructions};
-use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-use niceasm::aarch64::{Mnemonic, Record};
+use crate::image::arm64::{Op, instructions};
+use niceasm::{
+    aarch64,
+    aarch64::{Block, Mnemonic, Operand, Record},
+};
 
 fn same_drop(native: &[Record], inline: &[Record], arg: Record) -> bool {
     let nret = native
@@ -132,7 +134,7 @@ pub(super) fn encode(
     let segment =
         |lo, hi| &b[((lo - function.start) / 4) as usize..((hi - function.start) / 4) as usize];
     let mut second = origin;
-    let mut c = Assembler::new(origin as usize);
+    let mut c = Block::new();
     let mut states = Vec::new();
     if let Some((a, state, signal)) = shape.first {
         let own = at(signal.0 - 4)?;
@@ -143,39 +145,55 @@ pub(super) fn encode(
             return Err("登录临时对象的释放与原生析构不同".into());
         }
         second = signal.0 + 4;
-        states.push((origin, Some(state)));
-        c.push_u32(arg(a)?.word());
-        dynasm!(c;.arch aarch64;bl extern shape.destructor as usize);
-        states.push((origin + c.offset().0 as u64, Some(signal.0)));
-        c.push_u32(own.word());
-        dynasm!(c;.arch aarch64;bl extern signal.1 as usize);
+        states.push((c.here(), Some(state)));
+        c.push(arg(a)?);
+        aarch64!(c; bl @{shape.destructor};);
+        states.push((c.here(), Some(signal.0)));
+        c.push(own);
+        aarch64!(c; bl @{signal.1};);
     }
     if !same_drop(&native, segment(second, area.end), last) {
         return Err("登录状态对象的释放与原生析构不同".into());
     }
-    states.push((origin + c.offset().0 as u64, Some(shape.last.1)));
-    c.push_u32(last.word());
-    dynasm!(c;.arch aarch64;bl extern shape.destructor as usize;b extern area.end as usize);
-    let stamp = origin + c.offset().0 as u64;
+    states.push((c.here(), Some(shape.last.1)));
+    c.push(last);
+    aarch64!(c; bl @{shape.destructor}; b @{area.end};);
+    let stamp = c.here();
     states.push((stamp, None));
     if logout {
-        dynasm!(c;.arch aarch64;mov x2,xzr);
+        aarch64!(c; mov x2, xzr;);
     } else {
-        dynasm!(c;.arch aarch64
-            ; sub sp,sp,64
-            ; mov w8,8;str w8,[sp,48]
-            ; adrp x8,extern (api.task&!4095) as usize;ldr x8,[x8,(api.task&4095) as u32];ldr w0,[x8]
-            ; mov w1,15;mov x2,sp;add x3,sp,48;bl extern api.info as usize
-            ; mov x2,xzr;cbnz w0,>done
-            ; add x0,sp,32;mov w1,16;bl extern api.random as usize
-            ; mov x0,xzr;mov x1,sp;mov w2,48;bl extern api.data as usize
-            ; bl extern api.autorelease as usize;mov x2,x0
-            ; done:;add sp,sp,64
+        aarch64!(c;
+            sub sp, sp, #64;
+            mov w8, #8;
+            str w8, [sp, #48];
+            adrp x8, @{api.task};
+            ldr x8, [x8, :lo12:@{api.task}];
+            ldr w0, [x8];
+            mov w1, #15;
+            mov x2, sp;
+            add x3, sp, #48;
+            bl @{api.info};
+            mov x2, xzr;
+            cbnz w0, @done;
+            add x0, sp, #32;
+            mov w1, #16;
+            bl @{api.random};
+            mov x0, xzr;
+            mov x1, sp;
+            mov w2, #48;
+            bl @{api.data};
+            bl @{api.autorelease};
+            mov x2, x0;
+            @done: add sp, sp, #64;
         );
     }
-    dynasm!(c;.arch aarch64
-        ; adrp x1,extern (api.keys&!4095) as usize;add x1,x1,(api.keys&4095) as u32;ldr x0,[x1,8]
-        ; mov w3,0x301;bl extern api.store as usize
+    aarch64!(c;
+        adrp x1, @{api.keys};
+        add x1, x1, :lo12:@{api.keys};
+        ldr x0, [x1, #8];
+        mov w3, #0x301;
+        bl @{api.store};
     );
     if logout {
         let save = b
@@ -183,18 +201,25 @@ pub(super) fn encode(
             .take_while(|q| q.ip() < entry.ip())
             .find(|q| q.mnemonic() == Mnemonic::MOV && q.reg(1) == Some(1))
             .and_then(|q| q.register(0))
-            .map(|r| r.number())
-            .filter(|r| (19..29).contains(r))
+            .filter(|r| (19..29).contains(&r.number()))
             .ok_or("找不到登出参数保存")?;
-        c.push_u32(0xaa0003e1 | u32::from(save) << 16);
+        aarch64!(c; mov x1, {save};);
     }
-    c.push_u32(entry.word());
-    dynasm!(c;.arch aarch64;b extern (entry.ip()+4) as usize);
-    let mut head = Assembler::new(entry.ip() as usize);
-    dynasm!(head;.arch aarch64;b extern stamp as usize);
+    c.push(entry);
+    c.branch(Mnemonic::B, entry.ip() + 4);
+    let (body, layout) = c.encode(origin)?;
+    let address = |label| layout.label_ip(label).ok_or("缺少登录状态标签");
+    let head = aarch64::assemble(
+        Mnemonic::B,
+        &[Operand::Address(address(stamp)?)],
+        entry.ip(),
+    )?;
     Ok(Code {
-        entry: edit(image, entry.ip(), head.finalize()?)?,
-        body: edit(image, origin, c.finalize()?)?,
-        states,
+        entry: edit(image, entry.ip(), head.to_le_bytes().to_vec())?,
+        body: edit(image, origin, body)?,
+        states: states
+            .into_iter()
+            .map(|(label, site)| Ok((address(label)?, site)))
+            .collect::<Result<_>>()?,
     })
 }

@@ -88,8 +88,10 @@ fn aarch64(
     selectors: &[u64],
     target: u64,
 ) -> Result<Code> {
-    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use niceasm::aarch64::Mnemonic;
+    use niceasm::{
+        aarch64,
+        aarch64::{Block, Mnemonic},
+    };
     let body = arm64::instructions(image, post)?;
     let pair = unique(
         body.windows(2).enumerate().filter_map(|(i, ops)| {
@@ -123,13 +125,19 @@ fn aarch64(
     }) {
         return Err("通知编号存在额外入口".into());
     }
-    let mut code = arm64::Assembler::new(start as usize);
-    dynasm!(code;.arch aarch64;mov x0,x22;mov x22,xzr);
-    let invoke = start + code.offset().0 as u64;
-    dynasm!(code;.arch aarch64;bl extern target as usize
-        ;mov x22,x0;bl extern retain as usize;mov x23,x0
-        ;b extern end as usize);
-    Ok((area, body[call].ip(), invoke..invoke + 4, code.finalize()?))
+    let mut code = Block::new();
+    aarch64!(code; mov x0, x22; mov x22, xzr;);
+    let invoke = code.here();
+    aarch64!(code;
+        bl @{target};
+        mov x22, x0;
+        bl @{retain};
+        mov x23, x0;
+        b @{end};
+    );
+    let (bytes, layout) = code.encode(start)?;
+    let invoke = layout.label_ip(invoke).ok_or(bad)?;
+    Ok((area, body[call].ip(), invoke..invoke + 4, bytes))
 }
 
 fn x64(

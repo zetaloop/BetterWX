@@ -126,7 +126,7 @@ impl Op for Record {
     }
 }
 
-pub fn unused_saved(body: &[Record], live: Range<u64>) -> Result<u8> {
+pub fn unused_saved(body: &[Record], live: Range<u64>) -> Result<Register> {
     let stack_pair = |op: &Record| {
         op.register(0)
             .is_some_and(|r| r.class() == RegisterClass::X)
@@ -170,7 +170,6 @@ pub fn unused_saved(body: &[Record], live: Range<u64>) -> Result<u8> {
                 && saved == 1
                 && restored
         })
-        .map(Register::number)
         .ok_or_else(|| "找不到原函数已保存的空闲寄存器".into())
 }
 

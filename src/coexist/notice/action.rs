@@ -61,8 +61,10 @@ fn aarch64(
     selectors: &[u64],
     target: u64,
 ) -> Result<Code> {
-    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-    use niceasm::aarch64::Mnemonic;
+    use niceasm::{
+        aarch64,
+        aarch64::{Block, Condition, Mnemonic, Register},
+    };
     let body = arm64::instructions(image, function)?;
     let bad = "通知对象的原生取值不匹配";
     let i = (0..body.len())
@@ -77,7 +79,7 @@ fn aarch64(
     let exit = body[..i]
         .iter()
         .rev()
-        .find(|op| op.word() & 0xff00001f == 0x54000001)
+        .find(|op| op.mnemonic() == Mnemonic::B && op.condition() == Some(Condition::Ne))
         .and_then(|op| op.instruction().branch_target())
         .ok_or(bad)?;
     let j = body
@@ -99,19 +101,15 @@ fn aarch64(
         "通知参数",
     )?;
     let start = body[i].ip();
-    let mut code = arm64::Assembler::new(start as usize);
+    let mut code = Block::new();
     // Some implementations only retain the response, not the completion block.
-    if source == 4 {
-        code.push_u32(release.word() | 1);
-    } else {
-        dynasm!(code;.arch aarch64;mov x1,xzr);
-    }
-    dynasm!(code;.arch aarch64;bl extern target as usize;cbz x0,extern exit as usize);
+    let completion = if source == 4 { saved } else { Register::XZR };
+    aarch64!(code; mov x1, {completion}; bl @{target}; cbz x0, @{exit};);
     Ok((
         start..owned_call.ip() + 4,
         start,
         start + 8,
-        code.finalize()?,
+        code.encode(start)?.0,
     ))
 }
 

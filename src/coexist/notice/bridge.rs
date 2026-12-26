@@ -257,10 +257,14 @@ pub(super) fn prepare(
     let call = publish::dictionary(image, &post, o.send)?;
     let target = template.address("_notificationUserInfo")?;
     let bytes = if template.arm {
-        use dynasmrt::{DynasmLabelApi, dynasm};
-        let mut code = arm64::Assembler::new(call.start as usize);
-        dynasm!(code;.arch aarch64;bl extern target as usize);
-        code.finalize()?
+        use niceasm::aarch64;
+        aarch64::assemble(
+            aarch64::Mnemonic::BL,
+            &[aarch64::Operand::Address(target)],
+            call.start,
+        )?
+        .to_le_bytes()
+        .to_vec()
     } else {
         let mut code = iced_x86::code_asm::CodeAssembler::new(64)?;
         for _ in 5..call.end - call.start {

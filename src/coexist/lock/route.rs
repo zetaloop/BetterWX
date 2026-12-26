@@ -245,13 +245,17 @@ impl Dispatch<'_> {
         root: &Range<u64>,
         site: u64,
     ) -> Result<(Range<u64>, Vec<u8>, Vec<u8>)> {
-        use crate::image::arm64::{Assembler, Op, instructions, value};
-        use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
-        use niceasm::aarch64::Mnemonic;
+        use crate::image::arm64::{Op, instructions, value};
+        use niceasm::{
+            aarch64,
+            aarch64::{Block, Mnemonic, Operand},
+        };
         let body = instructions(image, root)?;
         let i = ((site - root.start) / 4 + 1) as usize;
         let test = body[i];
-        if test.mnemonic() != Mnemonic::TBZ || test.reg(0) != Some(0) || test.word() >> 19 & 31 != 0
+        if test.mnemonic() != Mnemonic::TBZ
+            || test.reg(0) != Some(0)
+            || test.instruction().operand(1) != Some(Operand::Immediate(0))
         {
             return Err("无法识别实例锁的成功与转发分支".into());
         }
@@ -284,30 +288,58 @@ impl Dispatch<'_> {
             .filter(|a| (exit.ip()..root.end).contains(a))
             .ok_or("找不到启动分派收尾")?;
         let address = test.ip();
-        let mut c = Assembler::new(address as usize);
+        let mut c = Block::new();
         let file = self.lock.file;
         let marker = self.marker;
         let field = u32::try_from(self.lock.descriptor)?;
         let (initialize, post) = self.handoff(image, send)?;
-        dynasm!(c;.arch aarch64
-            ; tbnz w0,0,>accepted
-            ; adrp x21,extern (file&!4095) as usize; add x21,x21,(file&4095) as u32
-            ; adrp x8,extern (marker&!4095) as usize; ldr x8,[x8,(marker&4095) as u32]; ldrb w22,[x8]
-            ; retry:; ldr w0,[x21,field]; tbnz w0,31,>fail
-            ; mov w9,1; stp x22,x9,[sp,8]; mov w9,3; stp wzr,w9,[sp,24]
-            ; add x8,sp,8; str x8,[sp]; mov w1,7; bl extern self.lock.fcntl as usize
-            ; cbz w0,>check; bl extern self.errno as usize; ldr w8,[x0]; cmp w8,4; b.eq <retry
-            ; fail:; mov w20,0; b >close
-            ; check:; ldp x8,x9,[sp,8]; ldp w20,w10,[sp,24]
-            ; cmp x8,x22; ccmp x9,1,0,eq; ccmp w10,3,0,eq; csel w20,w20,wzr,eq
-            ; close:; mov x0,x21; bl extern self.lock.close as usize; cmp w20,0; b.le >rejected
-            ; bl extern get as usize; bl extern initialize as usize; mov x1,x19; mov w0,w20; bl extern post as usize
-            ; rejected:; mov w20,0; b extern end as usize
-            ; accepted:; mov w20,1; b extern end as usize
+        aarch64!(c;
+            tbnz w0, #0, @accepted;
+            adrp x21, @{file};
+            add x21, x21, :lo12:@{file};
+            adrp x8, @{marker};
+            ldr x8, [x8, :lo12:@{marker}];
+            ldrb w22, [x8];
+            @retry: ldr w0, [x21, #{field}];
+            tbnz w0, #31, @fail;
+            mov w9, #1;
+            stp x22, x9, [sp, #8];
+            mov w9, #3;
+            stp wzr, w9, [sp, #24];
+            add x8, sp, #8;
+            str x8, [sp];
+            mov w1, #7;
+            bl @{self.lock.fcntl};
+            cbz w0, @check;
+            bl @{self.errno};
+            ldr w8, [x0];
+            cmp w8, #4;
+            b.eq @retry;
+            @fail: mov w20, #0;
+            b @close;
+            @check: ldp x8, x9, [sp, #8];
+            ldp w20, w10, [sp, #24];
+            cmp x8, x22;
+            ccmp x9, #1, #0, eq;
+            ccmp w10, #3, #0, eq;
+            csel w20, w20, wzr, eq;
+            @close: mov x0, x21;
+            bl @{self.lock.close};
+            cmp w20, #0;
+            b.le @rejected;
+            bl @{get};
+            bl @{initialize};
+            mov x1, x19;
+            mov w0, w20;
+            bl @{post};
+            @rejected: mov w20, #0;
+            b @{end};
+            @accepted: mov w20, #1;
+            b @{end};
         );
         Ok((
             address..end,
-            c.finalize()?,
+            c.encode(address)?.0,
             0xd503201fu32.to_le_bytes().to_vec(),
         ))
     }
