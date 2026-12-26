@@ -619,6 +619,7 @@ pub(super) fn worker(
         ldp x0, x22, [x21];
         @length: cmp x22, #12;
         b.lo @{invalid};
+        mov x1, x22;
         @{format}: bl @{api.format};
         sub w8, w0, #1;
         cmp w8, #7;
@@ -720,9 +721,7 @@ pub(super) fn worker(
     let drop_file = c.here();
     aarch64!(c; mov x19, x0;);
     buf.address(&mut c, Register::X0)?;
-    aarch64!(c; bl @{api.shared_drop};);
-    dest.address(&mut c, Register::X0)?;
-    aarch64!(c; bl @{api.string_drop}; b @{cleanup};);
+    aarch64!(c; bl @{api.shared_drop}; b @{temp};);
     let drop_suffix = c.here();
     aarch64!(c; mov x19, x0; @{cleanup}:;);
     suffix.address(&mut c, Register::X0)?;

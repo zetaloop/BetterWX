@@ -276,6 +276,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
         cmovb rdi, qword [r12 + 16];
         cmp rbx, 12;
         jb @invalid;
+        mov rsi, rbx;
         @{format_label}: call @{native.format};
         cmp eax, 8;
         jnbe @sniff;

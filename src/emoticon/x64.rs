@@ -1113,7 +1113,8 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
                     mov rbx, [rax];
                     test rbx, rbx;
                     jz @{data_failed};
-                    cmp qword [rbx + 16], 12;
+                    mov rdx, [rbx + 16];
+                    cmp rdx, 12;
                     jb @{data_failed};
                     mov rcx, rbx;
                     cmp qword [rbx + 24], 16;
@@ -1163,7 +1164,7 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
                     cmp word [rcx + 4], 0x6139;
                     jnz @{data_failed};
                     @{gif}: mov ecx, 0x6669_672e;
-                    mov edx, 4;
+                    mov dl, 4;
                     xor r9d, r9d;
                     @{assigned}: mov [rbp + {formats}], ecx;
                     mov [rbp + {formats + 4}], r9b;
