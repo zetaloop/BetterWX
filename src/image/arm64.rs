@@ -2,11 +2,11 @@ use std::ops::Range;
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
 use niceasm::aarch64::{
-    Code, Condition, Decoder, FlowKind, Mnemonic, Offset, Operand, Record, Register, RegisterClass,
-    Storage, Writeback,
+    Block, Code, Condition, Decoder, EntryMap, FlowKind, Mnemonic, Offset, Operand, Record,
+    Register, RegisterClass, Storage, Writeback,
 };
 
-use super::Image;
+use super::{ExceptionSite, Image};
 use crate::{Result, feature::Edit};
 
 mod analysis;
@@ -287,23 +287,59 @@ pub fn pointer(body: &[Record], index: usize, register: u8) -> Result<Slot> {
     Err("参数不是栈内对象".into())
 }
 
-pub fn patch(image: &Image<'_>, range: Range<u64>, mut code: Assembler) -> Result<Edit> {
+pub fn reencode(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    code: Block<'_>,
+    labels: &EntryMap,
+) -> Result<(Vec<u8>, Vec<ExceptionSite>)> {
+    let (bytes, layout) = code.encode(function.start)?;
+    let mapped = |address: u64| -> Result<u64> {
+        if address == function.end {
+            return Ok(function.start + bytes.len() as u64);
+        }
+        labels
+            .targets(address)
+            .find_map(|target| match target {
+                niceasm::aarch64::Target::Label(label, 0) => layout.label_ip(label),
+                _ => None,
+            })
+            .ok_or_else(|| format!("找不到异常位置对应的指令 {address:x}").into())
+    };
+    let mut sites = image.exception_sites(function.start)?;
+    for site in &mut sites {
+        site.range = mapped(site.range.start)?..mapped(site.range.end)?;
+        if site.landing != 0 {
+            site.landing = mapped(site.landing)?;
+        }
+    }
+    Ok((bytes, sites))
+}
+
+pub fn patch(image: &Image<'_>, range: Range<u64>, code: Assembler) -> Result<Edit> {
+    padded(image, range, code.finalize()?)
+}
+
+pub fn padded(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
     let size = usize::try_from(range.end - range.start)?;
-    if code.offset().0 > size {
+    if bytes.len() > size {
         return Err(format!(
             "RVA {:#x} 的指令空间不足：需要 {} 字节，可用 {size} 字节",
             range.start - image.base(),
-            code.offset().0
+            bytes.len()
         )
         .into());
     }
-    while code.offset().0 < size {
-        dynasm!(code; .arch aarch64; nop);
+    if bytes.len() < size {
+        let nop = niceasm::aarch64::assemble(Mnemonic::NOP, &[], 0)?.to_le_bytes();
+        while bytes.len() < size {
+            bytes.extend_from_slice(&nop);
+        }
     }
     let offset = image.offset(range.start)?;
     Ok(Edit {
         range: offset..offset + size,
-        bytes: code.finalize()?,
+        bytes,
     })
 }
 

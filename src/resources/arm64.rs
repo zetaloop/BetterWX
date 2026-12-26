@@ -4,8 +4,9 @@ use std::{
 };
 
 use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
+use niceasm::aarch64;
 use niceasm::aarch64::{
-    Code, Condition, FlowKind, Mnemonic, Operand, Record, Register, RegisterClass,
+    Block, Code, Condition, FlowKind, Mnemonic, Operand, Record, Register, RegisterClass,
 };
 
 use super::{ALL, DOWNLOAD, IMAGE, LOAD, NOTIFY, RESUME, SAVE, TRANSFERS, VIDEO, unique};
@@ -14,7 +15,9 @@ use crate::{
     feature::Edit,
     image::{
         ExceptionSite, Image,
-        arm64::{Assembler, Op, Slot, argument, call_patch, instructions, patch, pointer, value},
+        arm64::{
+            self, Assembler, Op, Slot, argument, call_patch, instructions, patch, pointer, value,
+        },
     },
 };
 
@@ -452,7 +455,7 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let call = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, op)| (op.call_target().is_some()).then_some(index))
+            .filter_map(|(index, op)| op.call_target().map(|_| index))
             .collect(),
         "待下载任务的集合插入",
     )?;
@@ -460,11 +463,11 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
         .iter()
         .enumerate()
         .filter_map(|(index, op)| {
-            let (dst, src) = (op.reg(0)?, op.reg(1)?);
+            let (dst, src) = (op.register(0)?, op.reg(1)?);
             (op.mnemonic() == Mnemonic::MOV
                 && op.instruction().code() == Code::ORR_64_LOG_SHIFT
                 && matches!(src, 2 | 3)
-                && dst >= 19)
+                && dst.number() >= 19)
                 .then_some((index, dst, src))
         })
         .collect();
@@ -493,39 +496,12 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             .collect(),
         "任务查询的优先级条件",
     )?;
-    let field = body[check].reg(0).ok_or("找不到任务优先级")?;
+    let field = body[check].register(0).ok_or("找不到任务优先级")?;
     let entered = body[..check]
         .iter()
         .position(|op| op.reg(0) == Some(29) && op.mnemonic() == Mnemonic::ADD)
         .ok_or("找不到任务查询的栈帧")?;
-    let mut changed = BTreeMap::new();
-    let mut code = Assembler::new(0);
-    code.push_u32(body[entered].word());
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; mov X(filter), x2; mov X(output), x3);
-    }
-    changed.insert(entered, code.finalize()?);
-    let mut code = Assembler::new(0);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; cbz W(filter), extern 0usize);
-    }
-    let condition = u32::from_le_bytes(code.finalize()?.as_slice().try_into()?);
-    let include = body[check + 1].ip() + 4;
-    let mut code = Assembler::new(0);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; cmp W(field), W(filter));
-    }
-    changed.insert(check, code.finalize()?);
     let receiver = argument(&body, call, 0)?;
-    let mut code = Assembler::new(0);
-    #[allow(clippy::useless_conversion)]
-    {
-        dynasm!(code; .arch aarch64; mov x0, X(output));
-    }
-    changed.insert(receiver, code.finalize()?);
     let mut removed = Vec::new();
     for &(index, stored, original) in &saved {
         removed.push(index);
@@ -533,64 +509,39 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             .find(|&index| {
                 body[index].mnemonic() == Mnemonic::MOV
                     && body[index].reg(0) == Some(original)
-                    && body[index].reg(1) == Some(stored)
+                    && body[index].reg(1) == Some(stored.number())
             })
             .ok_or("找不到任务查询的参数恢复")?;
         removed.push(restored);
     }
-    let mut locations = BTreeMap::new();
-    let mut encoded = Vec::new();
+    let mut code = Block::new();
+    let labels = code.map_entries(&body);
+    let include = code.label();
+    let filter_w =
+        Register::new(RegisterClass::W, filter.number()).ok_or("找不到优先级参数保存")?;
     for (index, op) in body.iter().enumerate() {
-        if op.instruction().branch_target().is_none() && op.label().is_some() {
-            return Err("无法重排任务查询的相对寻址指令".into());
-        }
-        locations.insert(op.ip(), function.start + encoded.len() as u64 * 4);
-        if index == check {
-            encoded.push((condition, Some(include)));
-        }
+        code.place(labels.label(index));
         if removed.contains(&index) {
             continue;
         }
-        if let Some(bytes) = changed.get(&index) {
-            encoded.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|word| (u32::from_le_bytes(*word), None)),
-            );
+        if index == entered {
+            code.push(op);
+            aarch64!(code; mov {filter}, x2; mov {output}, x3;);
+        } else if index == check {
+            aarch64!(code; cbz {filter_w}, @{include}; cmp {field}, {filter_w};);
+        } else if index == receiver {
+            aarch64!(code; mov x0, {output};);
         } else {
-            encoded.push((op.word(), op.instruction().branch_target()));
+            code.push_mapped(&labels, op);
+        }
+        if index == check + 1 {
+            code.place(include);
         }
     }
-    locations.insert(function.end, function.start + encoded.len() as u64 * 4);
-    let mut code = Assembler::new(function.start as usize);
-    for (mut word, target) in encoded {
-        let address = function.start + code.offset().0 as u64;
-        if let Some(target) = target {
-            let target = *locations.get(&target).unwrap_or(&target);
-            let mut inst = niceasm::aarch64::decode(word, address)?;
-            let index = inst
-                .operands()
-                .position(|operand| matches!(operand, Operand::Address(_)))
-                .ok_or("无法重排任务查询的相对寻址指令")?;
-            inst.set_operand(index, Operand::Address(target))?;
-            word = niceasm::aarch64::encode(&inst, address)?;
-        }
-        code.push_u32(word);
-    }
-    let mut edits = vec![patch(image, function.clone(), code)?];
-    for site in image.exception_sites(function.start)? {
-        let start = *locations
-            .get(&site.range.start)
-            .ok_or("找不到异常范围起点")?;
-        let end = *locations.get(&site.range.end).ok_or("找不到异常范围终点")?;
-        let landing = if site.landing == 0 {
-            0
-        } else {
-            *locations.get(&site.landing).ok_or("找不到异常清理入口")?
-        };
-        edits.push(site.edit(function.start, start..end, landing)?);
+    let (bytes, sites) = arm64::reencode(image, function, code, &labels)?;
+    let mut edits = vec![arm64::padded(image, function.clone(), bytes)?];
+    for site in sites {
+        edits.push(site.edit(function.start, site.range.clone(), site.landing)?);
     }
     Ok(edits)
 }
