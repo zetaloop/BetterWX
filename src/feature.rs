@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    Result, appex, browser, coexist, credentials,
+    Result, appex, browser, coexist, copy_limit, credentials,
     data::Data,
     emoticon, icon,
     image::{Image, Query, References, Symbols},
@@ -260,6 +260,7 @@ pub const FEATURES: &[Feature] = &[
     crate::notify::FEATURE,
     time::FEATURE,
     timestamps::FEATURE,
+    copy_limit::FEATURE,
     viewer::FEATURE,
     emoticon::FEATURE,
     writable::FEATURE,
