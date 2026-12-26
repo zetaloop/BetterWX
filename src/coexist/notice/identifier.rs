@@ -147,124 +147,131 @@ fn x64(
     selectors: &[u64],
     target: u64,
 ) -> Result<Code> {
-    use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register::*, code_asm::*};
-    let b = image.instructions(post)?;
+    use crate::image::x64::{Op, instructions};
+    use niceasm::{
+        x86,
+        x86::{Bitness::Bits64, Block, Mnemonic, Record, Register as R},
+    };
+    let b = instructions(image, post)?;
     let bad = "通知编号的原生参数不匹配";
     let selector = b
         .iter()
         .position(|op| {
-            op.is_ip_rel_memory_operand() && selectors.contains(&op.ip_rel_memory_address())
+            op.instruction()
+                .ip_relative_memory_address()
+                .is_some_and(|p| selectors.contains(&p))
         })
         .ok_or(bad)?;
     let call = selector
         + b[selector..]
             .iter()
-            .position(|op| op.mnemonic() == Mnemonic::Call)
+            .position(|op| op.instruction().flow().is_call())
             .ok_or(bad)?;
-    let mut usage = iced_x86::InstructionInfoFactory::new();
     let retained = b[..selector]
         .iter()
         .enumerate()
         .filter_map(|(i, op)| {
-            (op.mnemonic() == Mnemonic::Call
-                && (op.is_ip_rel_memory_operand() && op.ip_rel_memory_address() == retain
-                    || matches!(op.op0_register(), RBX | R12 | R13 | R14 | R15)
-                        && b[..i]
-                            .iter()
-                            .rev()
-                            .find(|prior| {
-                                usage.info(prior).used_registers().iter().any(|used| {
-                                    used.register().full_register() == op.op0_register()
-                                        && matches!(
-                                            used.access(),
-                                            iced_x86::OpAccess::Write
-                                                | iced_x86::OpAccess::CondWrite
-                                                | iced_x86::OpAccess::ReadWrite
-                                                | iced_x86::OpAccess::ReadCondWrite
-                                        )
-                                })
-                            })
-                            .is_some_and(|def| {
-                                def.is_ip_rel_memory_operand()
-                                    && def.ip_rel_memory_address() == retain
-                            })))
-            .then_some(i)
+            let inst = op.instruction();
+            if !inst.flow().is_call() {
+                return None;
+            }
+            let address = if let Some(reg @ (R::RBX | R::R12 | R::R13 | R::R14 | R::R15)) =
+                inst.register(0)
+            {
+                b[..i]
+                    .iter()
+                    .rfind(|prior| prior.writes(reg))?
+                    .instruction()
+                    .ip_relative_memory_address()
+            } else {
+                inst.ip_relative_memory_address()
+            };
+            (address == Some(retain)).then_some(i)
         })
         .collect::<Vec<_>>();
     let calls = retained.last_chunk::<2>().ok_or(bad)?;
-    let input = b[calls[0] - 1];
-    if input.mnemonic() != Mnemonic::Mov
-        || input.op0_register() != RDI
-        || input.op1_kind() != OpKind::Register
-        || b[selector - 1].op0_register() != R12
-        || b[selector - 1].op1_register() != RAX
-        || b[call + 1].op0_register() != RCX
-        || b[call + 1].op1_register() != R12
-        || b[call + 2].mnemonic() != Mnemonic::Test
-        || b[call + 3].mnemonic() != Mnemonic::Jne
+    let input = &b[calls[0] - 1];
+    if input.instruction().mnemonic() != Mnemonic::MOV
+        || input.instruction().register(0) != Some(R::RDI)
+        || input.instruction().register(1).is_none()
+        || !b[selector - 1]
+            .instruction()
+            .operands()
+            .eq([R::R12.into(), R::RAX.into()])
+        || !b[call + 1]
+            .instruction()
+            .operands()
+            .eq([R::RCX.into(), R::R12.into()])
+        || b[call + 2].instruction().mnemonic() != Mnemonic::TEST
+        || b[call + 3].instruction().mnemonic() != Mnemonic::JNZ
     {
         return Err(bad.into());
     }
-    let end = b[call + 3].near_branch_target();
-    let join = b
-        .binary_search_by_key(&end, Instruction::ip)
-        .map_err(|_| bad)?;
-    let save = b[join];
-    if save.mnemonic() != Mnemonic::Mov || save.memory_base() != RBP || save.op1_register() != RCX {
+    let end = b[call + 3].instruction().near_branch_target().ok_or(bad)?;
+    let join = b.binary_search_by_key(&end, Record::ip).map_err(|_| bad)?;
+    let save = &b[join];
+    let owner = save
+        .memory()
+        .filter(|m| m.base == R::RBP)
+        .ok_or(bad)?
+        .displacement;
+    if save.instruction().mnemonic() != Mnemonic::MOV
+        || save.instruction().register(1) != Some(R::RCX)
+    {
         return Err(bad.into());
     }
-    let area = input.ip()..save.next_ip();
+    let area = input.ip()..save.end();
     if b.iter().any(|op| {
         !area.contains(&op.ip())
-            && (op.is_jcc_short_or_near() || op.is_jmp_short_or_near())
-            && (area.start + 1..area.end).contains(&op.near_branch_target())
+            && op.instruction().flow().is_jump()
+            && op
+                .instruction()
+                .near_branch_target()
+                .is_some_and(|t| (area.start + 1..area.end).contains(&t))
     }) {
         return Err("通知编号存在额外入口".into());
     }
-    let mut c = CodeAssembler::new(64)?;
-    c.add_instruction(input)?;
-    c.xor(r12d, r12d)?;
+    let mut c = Block::new(Bits64);
+    c.push(input);
+    x86!(c; xor r12d,r12d;);
     let mut slots = Vec::new();
     for op in &b[selector + 1..call] {
-        if op.mnemonic() != Mnemonic::Mov {
+        let inst = op.instruction();
+        if inst.mnemonic() != Mnemonic::MOV {
             return Err(bad.into());
         }
-        if op.op0_kind() == OpKind::Memory && op.memory_base() == RBP {
-            if op.op1_register() == RAX {
-                let slot = op.memory_displacement64() as i64;
+        if inst.memory_operand_index() == Some(0)
+            && let Some(mem) = op.memory().filter(|m| m.base == R::RBP)
+        {
+            if inst.register(1) == Some(R::RAX) {
+                let slot = mem.displacement;
                 slots.push(slot);
-                c.mov(qword_ptr(rbp + slot), 0)?;
+                x86!(c; mov qword [rbp + {slot}],0;);
             } else {
-                c.add_instruction(*op)?;
+                c.push(op);
             }
-        } else if !(op.op0_register() == RDI && op.op1_register() == RAX) {
+        } else if !inst.operands().eq([R::RDI.into(), R::RAX.into()]) {
             return Err(bad.into());
         }
     }
-    let mut invoke = c.create_label();
-    let mut after = c.create_label();
-    c.set_label(&mut invoke)?;
-    c.call(target)?;
-    c.set_label(&mut after)?;
-    c.mov(r12, rax)?;
+    let invoke = c.here();
+    c.call(target);
+    let after = c.here();
+    x86!(c; mov r12, rax;);
     for slot in slots {
-        c.mov(qword_ptr(rbp + slot), rax)?;
+        x86!(c; mov [rbp + {slot}], rax;);
     }
-    c.mov(rdi, rax)?;
-    c.add_instruction(Instruction::with1(
-        Code::Call_rm64,
-        super::super::relative(retain),
-    )?)?;
-    c.mov(qword_ptr(rbp + save.memory_displacement64() as i64), rax)?;
-    c.jmp(area.end)?;
-    let code = c.assemble_options(
-        area.start,
-        iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-    )?;
+    x86!(c;
+        mov rdi, rax;
+        call qword [rip + @{retain}];
+        mov [rbp + {owner}], rax;
+        jmp @{area.end};
+    );
+    let (bytes, layout) = c.encode(area.start)?;
     Ok((
         area,
         b[call].ip(),
-        code.label_ip(&invoke)?..code.label_ip(&after)?,
-        code.inner.code_buffer,
+        layout.label_ip(invoke).ok_or(bad)?..layout.label_ip(after).ok_or(bad)?,
+        bytes,
     ))
 }

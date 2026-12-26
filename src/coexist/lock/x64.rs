@@ -1,21 +1,21 @@
 use std::ops::Range;
 
-use iced_x86::{
-    Code, Instruction, MemoryOperand, Mnemonic, OpKind, Register,
-    code_asm::{
-        CodeAssembler, al, byte_ptr, dword_ptr, eax, ecx, edx, esi, ptr, qword_ptr, rax, rbp, rdx,
-        rsi,
-    },
+use niceasm::{
+    x86,
+    x86::{Bitness::Bits64, Block, Code, Mnemonic, Record, Register as R},
 };
 
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, argument},
+    image::{
+        Image,
+        x64::{Op, argument, instructions},
+    },
 };
 
-fn patch(image: &Image<'_>, range: Range<u64>, code: &mut CodeAssembler) -> Result<Edit> {
-    let mut bytes = code.assemble(range.start)?;
+fn patch(image: &Image<'_>, range: Range<u64>, code: Block) -> Result<Edit> {
+    let mut bytes = code.encode(range.start)?.0;
     let n = usize::try_from(range.end - range.start)?;
     if bytes.len() > n {
         return Err("实例锁改写超出原指令范围".into());
@@ -37,7 +37,7 @@ pub(super) fn acquire(
     worker: &Range<u64>,
     syscall: u64,
 ) -> Result<(i64, Vec<Edit>)> {
-    let b = image.instructions(function)?;
+    let b = instructions(image, function)?;
     let idx = b
         .iter()
         .position(|i| i.ip() == site)
@@ -46,133 +46,136 @@ pub(super) fn acquire(
         .get(..idx)
         .and_then(|s| s.last_chunk::<6>())
         .ok_or("找不到锁文件有效性检查")?;
-    let addr = |i: &Instruction| {
-        i.code() == Code::Lea_r64_m
-            && i.op0_register() == Register::RDI
-            && i.is_ip_rel_memory_operand()
-            && i.ip_rel_memory_address() == file
+    let addr = |op: &Record| {
+        let inst = op.instruction();
+        inst.mnemonic() == Mnemonic::LEA
+            && inst.register(0) == Some(R::RDI)
+            && inst.ip_relative_memory_address() == Some(file)
     };
     if !addr(object)
         || !addr(reload)
-        || valid.code() != Code::Call_rel32_64
-        || test.code() != Code::Test_rm8_r8
-        || test.op0_register() != Register::AL
-        || test.op1_register() != Register::AL
-        || skip.mnemonic() != Mnemonic::Je
-        || mode.code() != Code::Mov_r32_imm32
-        || mode.op0_register() != Register::ESI
-        || mode.immediate32() != 1
+        || test.instruction().mnemonic() != Mnemonic::TEST
+        || !test.instruction().operands().eq([R::AL.into(); 2])
+        || skip.instruction().mnemonic() != Mnemonic::JZ
+        || mode.instruction().code() != Code::MOV_GPR32_IMM32
+        || mode.instruction().register(0) != Some(R::ESI)
+        || mode.instruction().immediate(1) != Some(1)
     {
         return Err("无法识别实例锁的文件和独占模式".into());
     }
-    let target = valid.near_branch_target();
+    let target = valid.call_target().ok_or("找不到文件有效性读取")?;
     let f = image
         .function(target)?
         .filter(|r| r.start == target)
         .ok_or("找不到文件有效性读取")?;
-    let body = image.instructions(&f)?;
+    let body = instructions(image, &f)?;
     let mut pred = body
         .iter()
-        .take_while(|i| i.mnemonic() != Mnemonic::Ret)
-        .filter(|i| {
-            !(i.code() == Code::Push_r64 && i.op0_register() == Register::RBP
-                || i.code() == Code::Pop_r64 && i.op0_register() == Register::RBP
-                || i.mnemonic() == Mnemonic::Mov
-                    && i.op0_register() == Register::RBP
-                    && i.op1_register() == Register::RSP
-                || i.mnemonic() == Mnemonic::Nop)
+        .take_while(|op| op.instruction().mnemonic() != Mnemonic::RET)
+        .filter(|op| {
+            let i = op.instruction();
+            !(matches!(i.mnemonic(), Mnemonic::PUSH | Mnemonic::POP)
+                && i.register(0) == Some(R::RBP)
+                || i.mnemonic() == Mnemonic::MOV
+                    && i.register(0) == Some(R::RBP)
+                    && i.register(1) == Some(R::RSP)
+                || i.mnemonic() == Mnemonic::NOP)
         });
     let field = pred
         .next()
-        .filter(|i| {
-            i.code() == Code::Cmp_rm32_imm8
-                && i.memory_base() == Register::RDI
-                && i.memory_index() == Register::None
-                && i.immediate8() == 255
+        .filter(|op| {
+            op.instruction().code() == Code::CMP_RM32_IMMB
+                && op.instruction().immediate(1) == Some(u64::MAX)
         })
+        .and_then(Op::memory)
+        .filter(|m| m.base == R::RDI && m.index == R::INVALID)
         .ok_or("无法定位锁文件描述符")?;
-    if !pred
-        .next()
-        .is_some_and(|i| i.mnemonic() == Mnemonic::Setne && i.op0_register() == Register::AL)
-        || pred.next().is_some()
+    if !pred.next().is_some_and(|op| {
+        op.instruction().mnemonic() == Mnemonic::SETNZ
+            && op.instruction().register(0) == Some(R::AL)
+    }) || pred.next().is_some()
     {
         return Err("文件有效性读取不保留文件对象".into());
     }
-    let mut code = CodeAssembler::new(64)?;
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RSI,
-        MemoryOperand::with_base_displ_size(Register::RIP, marker as i64, 4),
-    )?)?;
-    code.movzx(esi, byte_ptr(rsi))?;
-    let select = patch(image, reload.ip()..site, &mut code)?;
+    let mut code = Block::new(Bits64);
+    x86!(code; mov rsi, [rip + @{marker}]; movzx esi, byte [rsi];);
+    let select = patch(image, reload.ip()..site, code)?;
 
-    let b = image.instructions(worker)?;
+    let b = instructions(image, worker)?;
     let call = b
         .iter()
         .position(|i| i.ip() == syscall)
         .ok_or("找不到文件锁系统调用")?;
-    let cmd = argument(&b, call, Register::RSI)?;
-    let record = argument(&b, call, Register::RDX)?.op1_register();
-    let fd = argument(&b, call, Register::RDI)?.op1_register();
-    let local = b[..call]
+    let cmd = argument(&b, call, R::RSI)?.instruction();
+    let record = argument(&b, call, R::RDX)?
+        .instruction()
+        .register(1)
+        .ok_or("找不到 flock 参数")?;
+    let fd = argument(&b, call, R::RDI)?
+        .instruction()
+        .register(1)
+        .ok_or("找不到文件描述符参数")?;
+    let (local, offset) = b[..call]
         .iter()
-        .rfind(|i| {
-            i.code() == Code::Lea_r64_m
-                && i.op0_register() == record
-                && i.memory_base() == Register::RBP
-                && i.memory_index() == Register::None
+        .rev()
+        .find_map(|op| {
+            let inst = op.instruction();
+            let mem = op.memory()?;
+            (inst.mnemonic() == Mnemonic::LEA
+                && inst.register(0) == Some(record)
+                && mem.base == R::RBP
+                && mem.index == R::INVALID)
+                .then_some((op.ip(), mem.displacement))
         })
         .ok_or("找不到 flock 栈位置")?;
     let begins: Vec<_> = b
-        .windows(3)
-        .filter(|w| {
-            w[0].mnemonic() == Mnemonic::Xor
-                && w[0].op0_register() == Register::EAX
-                && w[0].op1_register() == Register::EAX
-                && w[1].mnemonic() == Mnemonic::Mov
-                && w[1].op1_register() == Register::RSI
-                && w[2].mnemonic() == Mnemonic::Shr
-                && w[2].op0_register() == w[1].op0_register()
-                && w[2].immediate8() == 32
+        .array_windows()
+        .filter_map(|[zero, save, shift]| {
+            let (x, m, s) = (zero.instruction(), save.instruction(), shift.instruction());
+            (x.mnemonic() == Mnemonic::XOR
+                && x.operands().eq([R::EAX.into(); 2])
+                && m.mnemonic() == Mnemonic::MOV
+                && m.register(1) == Some(R::RSI)
+                && s.mnemonic() == Mnemonic::SHR
+                && s.register(0) == m.register(0)
+                && s.immediate(1) == Some(32))
+            .then_some(zero.ip())
         })
         .collect();
-    let [begin] = begins.as_slice() else {
+    let [begin] = begins[..] else {
         return Err("无法定位文件锁参数构造".into());
     };
-    if cmd.code() != Code::Mov_r32_imm32
-        || cmd.immediate32() != 8
-        || local.ip() <= begin[0].ip()
-        || !b.iter().any(|i| {
-            i.ip() >= begin[0].ip()
-                && i.ip() < local.ip()
-                && i.mnemonic() == Mnemonic::Mov
-                && i.op0_register() == fd
-                && i.op1_kind() == OpKind::Register
-                && i.op1_register() == Register::EDI
+    if cmd.code() != Code::MOV_GPR32_IMM32
+        || cmd.immediate(1) != Some(8)
+        || local <= begin
+        || !b.iter().any(|op| {
+            (begin..local).contains(&op.ip())
+                && op.instruction().mnemonic() == Mnemonic::MOV
+                && op.instruction().operands().eq([fd.into(), R::EDI.into()])
         })
     {
         return Err("无法识别 F_SETLK 参数".into());
     }
-    let offset = local.memory_displacement64() as i64;
-    let mut code = CodeAssembler::new(64)?;
-    code.mov(rdx, rsi)?;
-    code.shr(rdx, 32)?;
-    code.xor(eax, eax)?;
-    code.cmp(edx, 1)?;
-    code.seta(al)?;
-    code.cmovbe(edx, eax)?;
-    code.mov(qword_ptr(rbp + offset + 8), rax)?;
-    code.mov(qword_ptr(rbp + offset), rdx)?;
-    code.xor(eax, eax)?;
-    code.cmp(rsi, 1)?;
-    code.setne(al)?;
-    code.lea(ecx, ptr(rsi + rax * 2))?;
-    code.add_instruction(Instruction::with2(Code::Mov_rm32_r32, fd, Register::EDI)?)?;
-    code.mov(dword_ptr(rbp + offset + 16), 0xaaaaaaaau32)?;
-    code.mov(dword_ptr(rbp + offset + 20), ecx)?;
+    let mut code = Block::new(Bits64);
+    x86!(code;
+        mov rdx, rsi;
+        shr rdx, 32;
+        xor eax, eax;
+        cmp edx, 1;
+        setnbe al;
+        cmovbe edx, eax;
+        mov qword [rbp + {offset + 8}], rax;
+        mov qword [rbp + {offset}], rdx;
+        xor eax, eax;
+        cmp rsi, 1;
+        setnz al;
+        lea ecx, [rsi + rax*2];
+        mov {fd}, edi;
+        mov dword [rbp + {offset + 16}], 0xaaaaaaaa;
+        mov dword [rbp + {offset + 20}], ecx;
+    );
     Ok((
-        field.memory_displacement64() as i64,
-        vec![select, patch(image, begin[0].ip()..local.ip(), &mut code)?],
+        field.displacement,
+        vec![select, patch(image, begin..local, code)?],
     ))
 }

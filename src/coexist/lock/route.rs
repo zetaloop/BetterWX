@@ -113,130 +113,108 @@ impl Dispatch<'_> {
         root: &Range<u64>,
         site: u64,
     ) -> Result<(Range<u64>, Vec<u8>, Vec<u8>)> {
-        use iced_x86::{Code, Instruction, Mnemonic, Register, code_asm::*};
-        let body = image.instructions(root)?;
+        use crate::image::x64::{Op, instructions};
+        use niceasm::{
+            x86,
+            x86::{Bitness::Bits64, Block, Mnemonic, Record, Register as R},
+        };
+        let body = instructions(image, root)?;
         let i = body
             .iter()
             .position(|i| i.ip() == site)
             .ok_or("找不到实例锁返回位置")?
             + 1;
-        let test = body[i];
-        let branch = body[i + 1];
-        if test.code() != Code::Test_rm8_r8
-            || test.op0_register() != Register::AL
-            || test.op1_register() != Register::AL
-            || branch.mnemonic() != Mnemonic::Je
+        let test = &body[i];
+        let branch = body[i + 1].instruction();
+        if test.instruction().mnemonic() != Mnemonic::TEST
+            || !test.instruction().operands().eq([R::AL.into(); 2])
+            || branch.mnemonic() != Mnemonic::JZ
         {
             return Err("无法识别实例锁的成功与转发分支".into());
         }
+        let to = branch.near_branch_target().ok_or("找不到启动参数转发")?;
         let forward = body
-            .binary_search_by_key(&branch.near_branch_target(), Instruction::ip)
+            .binary_search_by_key(&to, Record::ip)
             .map_err(|_| "找不到启动参数转发")?;
         let [get, receiver, payload, send, result, exit] = body
             .get(forward..)
             .and_then(|b| b.first_chunk::<6>())
             .ok_or("找不到启动参数处理")?;
-        if get.code() != Code::Call_rel32_64
-            || receiver.mnemonic() != Mnemonic::Mov
-            || receiver.op0_register() != Register::RDI
-            || receiver.op1_register() != Register::RAX
-            || payload.mnemonic() != Mnemonic::Mov
-            || payload.op0_register() != Register::RSI
-            || payload.op1_register() != Register::RBX
-            || send.code() != Code::Call_rel32_64
-            || result.mnemonic() != Mnemonic::Xor
-            || result.op0_register() != Register::R14D
-            || result.op1_register() != Register::R14D
-            || exit.mnemonic() != Mnemonic::Jmp
-            || !body[..i]
-                .iter()
-                .any(|ins| ins.code() == Code::Push_r64 && ins.op0_register() == Register::R15)
+        let get = get.call_target().ok_or("找不到启动参数读取调用")?;
+        let send = send.call_target().ok_or("找不到启动参数转发调用")?;
+        let is = |op: &Record, mnemonic, dst: R, src: R| {
+            op.instruction().mnemonic() == mnemonic
+                && op.instruction().operands().eq([dst.into(), src.into()])
+        };
+        if !is(receiver, Mnemonic::MOV, R::RDI, R::RAX)
+            || !is(payload, Mnemonic::MOV, R::RSI, R::RBX)
+            || !is(result, Mnemonic::XOR, R::R14D, R::R14D)
+            || exit.instruction().mnemonic() != Mnemonic::JMP
+            || !body[..i].iter().any(|op| {
+                op.instruction().mnemonic() == Mnemonic::PUSH
+                    && op.instruction().register(0) == Some(R::R15)
+            })
         {
             return Err("无法识别启动参数转发与返回值".into());
         }
-        let end = exit.near_branch_target();
-        if !(exit.ip()..root.end).contains(&end) {
-            return Err("找不到启动分派收尾".into());
-        }
+        let end = exit
+            .instruction()
+            .near_branch_target()
+            .filter(|a| (exit.ip()..root.end).contains(a))
+            .ok_or("找不到启动分派收尾")?;
         let fd = self
             .lock
             .file
             .checked_add_signed(self.lock.descriptor)
             .ok_or("文件描述符地址无效")?;
-        let mem =
-            |addr| iced_x86::MemoryOperand::with_base_displ_size(Register::RIP, addr as i64, 4);
-        let mut c = CodeAssembler::new(64)?;
-        let (mut retry, mut check, mut fail, mut close, mut rejected, mut accepted) = (
-            c.create_label(),
-            c.create_label(),
-            c.create_label(),
-            c.create_label(),
-            c.create_label(),
-            c.create_label(),
+        let (initialize, post) = self.handoff(image, send)?;
+        let mut c = Block::new(Bits64);
+        x86!(c;
+            test al, al;
+            jnz @accepted;
+            mov rax, [rip + @{self.marker}];
+            movzx r15d, byte [rax];
+            @retry: mov edi, [rip + @{fd}];
+            test edi, edi;
+            js @fail;
+            mov qword [rsp], r15;
+            mov qword [rsp + 8], 1;
+            mov dword [rsp + 16], 0;
+            mov dword [rsp + 20], 3;
+            mov rdx, rsp;
+            mov esi, 7;
+            xor eax, eax;
+            call @{self.lock.fcntl};
+            test eax, eax;
+            jz @check;
+            call @{self.errno};
+            cmp dword [rax], 4;
+            jz @retry;
+            @fail: xor r14d, r14d;
+            jmp @close;
+            @check: cmp qword [rsp], r15;
+            jnz @fail;
+            cmp qword [rsp + 8], 1;
+            jnz @fail;
+            cmp dword [rsp + 20], 3;
+            jnz @fail;
+            mov r14d, dword [rsp + 16];
+            @close: lea rdi, [rip + @{self.lock.file}];
+            call @{self.lock.close};
+            test r14d, r14d;
+            jle @rejected;
+            call @{get};
+            mov rdi, rax;
+            call @{initialize};
+            mov rsi, rbx;
+            mov edi, r14d;
+            call @{post};
+            @rejected: xor r14d, r14d;
+            jmp @{end};
+            @accepted: mov r14d, 1;
+            jmp @{end};
         );
-        c.test(al, al)?;
-        c.jnz(accepted)?;
-        c.add_instruction(Instruction::with2(
-            Code::Mov_r64_rm64,
-            Register::RAX,
-            mem(self.marker),
-        )?)?;
-        c.movzx(r15d, byte_ptr(rax))?;
-        c.set_label(&mut retry)?;
-        c.add_instruction(Instruction::with2(
-            Code::Mov_r32_rm32,
-            Register::EDI,
-            mem(fd),
-        )?)?;
-        c.test(edi, edi)?;
-        c.js(fail)?;
-        c.mov(qword_ptr(rsp), r15)?;
-        c.mov(qword_ptr(rsp + 8), 1)?;
-        c.mov(dword_ptr(rsp + 16), 0)?;
-        c.mov(dword_ptr(rsp + 20), 3)?;
-        c.mov(rdx, rsp)?;
-        c.mov(esi, 7)?;
-        c.xor(eax, eax)?;
-        c.call(self.lock.fcntl)?;
-        c.test(eax, eax)?;
-        c.jz(check)?;
-        c.call(self.errno)?;
-        c.cmp(dword_ptr(rax), 4)?;
-        c.je(retry)?;
-        c.set_label(&mut fail)?;
-        c.xor(r14d, r14d)?;
-        c.jmp(close)?;
-        c.set_label(&mut check)?;
-        c.cmp(qword_ptr(rsp), r15)?;
-        c.jne(fail)?;
-        c.cmp(qword_ptr(rsp + 8), 1)?;
-        c.jne(fail)?;
-        c.cmp(dword_ptr(rsp + 20), 3)?;
-        c.jne(fail)?;
-        c.mov(r14d, dword_ptr(rsp + 16))?;
-        c.set_label(&mut close)?;
-        c.add_instruction(Instruction::with2(
-            Code::Lea_r64_m,
-            Register::RDI,
-            mem(self.lock.file),
-        )?)?;
-        c.call(self.lock.close)?;
-        c.test(r14d, r14d)?;
-        c.jle(rejected)?;
-        let (initialize, post) = self.handoff(image, send.near_branch_target())?;
-        c.call(get.near_branch_target())?;
-        c.mov(rdi, rax)?;
-        c.call(initialize)?;
-        c.mov(rsi, rbx)?;
-        c.mov(edi, r14d)?;
-        c.call(post)?;
-        c.set_label(&mut rejected)?;
-        c.xor(r14d, r14d)?;
-        c.jmp(end)?;
-        c.set_label(&mut accepted)?;
-        c.mov(r14d, 1)?;
-        c.jmp(end)?;
-        Ok((test.ip()..end, c.assemble(test.ip())?, vec![0x90; 5]))
+        Ok((test.ip()..end, c.encode(test.ip())?.0, vec![0x90; 5]))
     }
 
     fn arm64(

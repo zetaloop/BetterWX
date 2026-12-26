@@ -1,30 +1,21 @@
 use super::*;
-use iced_x86::{Code, Instruction, MemoryOperand, Mnemonic, Register, code_asm::*};
+use crate::image::x64::{Op, argument, dword, instructions};
+use niceasm::{
+    x86,
+    x86::{Bitness::Bits64, Block, Code, Instruction, Mnemonic, Record, Register as R},
+};
 
-fn rip(addr: u64) -> MemoryOperand {
-    MemoryOperand::with_base_displ_size(Register::RIP, addr as i64, 4)
+fn message(op: &Record, api: &Interface) -> bool {
+    op.instruction().code() == Code::CALL_NEAR_RM64
+        && op.instruction().ip_relative_memory_address() == Some(api.send)
 }
-fn load(c: &mut CodeAssembler, reg: Register, addr: u64) -> Result<()> {
-    c.add_instruction(Instruction::with2(Code::Mov_r64_rm64, reg, rip(addr))?)?;
-    Ok(())
-}
-fn address(c: &mut CodeAssembler, reg: Register, addr: u64) -> Result<()> {
-    c.add_instruction(Instruction::with2(Code::Lea_r64_m, reg, rip(addr))?)?;
-    Ok(())
-}
-fn send(c: &mut CodeAssembler, api: &Interface) -> Result<()> {
-    c.add_instruction(Instruction::with1(Code::Call_rm64, rip(api.send))?)?;
-    Ok(())
-}
-fn message(i: &Instruction, api: &Interface) -> bool {
-    i.code() == Code::Call_rm64
-        && i.is_ip_rel_memory_operand()
-        && i.ip_rel_memory_address() == api.send
-}
-fn selector(b: &[Instruction], i: usize, api: &Interface, names: &[u64]) -> bool {
+
+fn selector(b: &[Record], i: usize, api: &Interface, names: &[u64]) -> bool {
     message(&b[i], api)
-        && crate::image::argument(b, i, Register::RSI).is_ok_and(|v| {
-            v.is_ip_rel_memory_operand() && names.contains(&v.ip_rel_memory_address())
+        && argument(b, i, R::RSI).is_ok_and(|op| {
+            op.instruction()
+                .ip_relative_memory_address()
+                .is_some_and(|p| names.contains(&p))
         })
 }
 
@@ -38,116 +29,104 @@ pub(super) fn prepare(
 ) -> Result<Vec<Edit>> {
     let a = channel.start;
     let pro = image.prologue(channel)?;
-    let body = image.instructions(channel)?;
+    let body = instructions(image, channel)?;
     let ret = body
         .iter()
-        .position(|i| i.mnemonic() == Mnemonic::Ret)
+        .position(|i| i.instruction().mnemonic() == Mnemonic::RET)
         .ok_or("找不到启动命令的收尾")?;
     let ep = body[..ret]
         .iter()
         .rposition(|i| {
-            !(i.mnemonic() == Mnemonic::Pop
-                || i.mnemonic() == Mnemonic::Add && i.op0_register() == Register::RSP)
+            !(i.instruction().mnemonic() == Mnemonic::POP
+                || i.instruction().mnemonic() == Mnemonic::ADD
+                    && i.instruction().register(0) == Some(R::RSP))
         })
         .ok_or("找不到栈恢复指令")?
         + 1;
     if !body[..ret].iter().any(|i| {
         i.ip() < a + pro as u64
-            && i.mnemonic() == Mnemonic::Push
-            && i.op0_register() == Register::RBX
+            && i.instruction().mnemonic() == Mnemonic::PUSH
+            && i.instruction().register(0) == Some(R::RBX)
     }) {
         return Err("名称转换没有保存寄存器".into());
     }
     let mut b = image.data(a, pro)?.to_vec();
-    let mut c = CodeAssembler::new(64)?;
-    let (mut outgoing, mut own, mut build, mut end) = (
-        c.create_label(),
-        c.create_label(),
-        c.create_label(),
-        c.create_label(),
+    let mut c = Block::new(Bits64);
+    x86!(c;
+        mov rbx, rdi;
+        test rbx, rbx;
+        jz @outgoing;
+        mov rsi, [rip + @{api.name}];
+        call qword [rip + @{api.send}];
+        mov rbx, rax;
+        test rax, rax;
+        jz @end;
+        jmp @own;
+        @outgoing: mov ecx, esi;
+        test ecx, ecx;
+        jnz @build;
+        @own: call @{api.pid};
+        mov ecx, eax;
+        @build: lea rdi, [rip + @{api.canonical}];
+        mov rsi, [rip + @{api.format}];
+        lea rdx, [rip + @{api.fmt}];
+        xor eax, eax;
+        call qword [rip + @{api.send}];
+        test rbx, rbx;
+        jz @end;
+        mov rdi, rbx;
+        mov rsi, rax;
+        call @{api.equal};
+        test al, al;
+        lea rax, [rip + @{api.canonical}];
+        cmovz rax, rbx;
+        @end: ;
     );
-    c.mov(rbx, rdi)?;
-    c.test(rbx, rbx)?;
-    c.jz(outgoing)?;
-    load(&mut c, Register::RSI, api.name)?;
-    send(&mut c, api)?;
-    c.mov(rbx, rax)?;
-    c.test(rax, rax)?;
-    c.jz(end)?;
-    c.jmp(own)?;
-    c.set_label(&mut outgoing)?;
-    c.mov(ecx, esi)?;
-    c.test(ecx, ecx)?;
-    c.jnz(build)?;
-    c.set_label(&mut own)?;
-    c.call(api.pid)?;
-    c.mov(ecx, eax)?;
-    c.set_label(&mut build)?;
-    address(&mut c, Register::RDI, api.canonical)?;
-    load(&mut c, Register::RSI, api.format)?;
-    address(&mut c, Register::RDX, api.fmt)?;
-    c.xor(eax, eax)?;
-    send(&mut c, api)?;
-    c.test(rbx, rbx)?;
-    c.jz(end)?;
-    c.mov(rdi, rbx)?;
-    c.mov(rsi, rax)?;
-    c.call(api.equal)?;
-    c.test(al, al)?;
-    address(&mut c, Register::RAX, api.canonical)?;
-    c.cmovz(rax, rbx)?;
-    c.set_label(&mut end)?;
-    c.zero_bytes()?;
-    b.extend(c.assemble(a + pro as u64)?);
-    b.extend(image.data(
-        body[ep].ip(),
-        (body[ret].next_ip() - body[ep].ip()) as usize,
-    )?);
+    c.encode_into(a + pro as u64, &mut b)?;
+    b.extend(image.data(body[ep].ip(), (body[ret].end() - body[ep].ip()) as usize)?);
     if b.len() as u64 > channel.end - a {
         return Err("启动通道名称超过原函数范围".into());
     }
     let mut edits = vec![item(image, a, b)?];
-    let b = image.instructions(handle)?;
+    let b = instructions(image, handle)?;
     let hits = b
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.code() == Code::Call_rel32_64 && i.near_branch_target() == api.strlen)
+        .filter(|(_, i)| i.call_target() == Some(api.strlen))
         .filter_map(|(i, _)| {
             let u = b[..i]
                 .iter()
-                .rposition(|o| o.mnemonic() == Mnemonic::Call)?;
+                .rposition(|o| o.instruction().mnemonic() == Mnemonic::CALL)?;
             if !selector(&b, u, api, &api.text) {
                 return None;
             }
             let n = (0..u).rfind(|&j| selector(&b, j, api, &api.names))?;
-            Some(b[n])
+            Some(&b[n])
         })
         .collect::<Vec<_>>();
     let [name] = hits[..] else {
         return Err("无法唯一定位启动通知的名称读取".into());
     };
-    let mut c = CodeAssembler::new(64)?;
-    c.call(a)?;
-    edits.push(region(
-        image,
-        name.ip()..name.next_ip(),
-        c.assemble(name.ip())?,
-    )?);
-
-    let b = image.instructions(post)?;
+    let redirect = |op: &Record| {
+        let mut c = Block::new(Bits64);
+        c.call(a);
+        region(image, op.ip()..op.end(), c.encode(op.ip())?.0)
+    };
+    edits.push(redirect(name)?);
+    let b = instructions(image, post)?;
     let p = b
         .iter()
-        .position(|i| i.code() == Code::Call_rel32_64 && i.near_branch_target() == api.pid)
+        .position(|i| i.call_target() == Some(api.pid))
         .ok_or("找不到原生发送编号")?;
     let assigns = b[..p]
         .iter()
-        .filter(|i| {
-            i.mnemonic() == Mnemonic::Mov
-                && i.op1_register() == Register::RDI
-                && matches!(
-                    i.op0_register(),
-                    Register::R12 | Register::R13 | Register::R14 | Register::R15
-                )
+        .filter_map(|op| {
+            let inst = op.instruction();
+            let save = inst.register(0)?;
+            (inst.mnemonic() == Mnemonic::MOV
+                && inst.register(1) == Some(R::RDI)
+                && matches!(save, R::R12 | R::R13 | R::R14 | R::R15))
+            .then_some(save)
         })
         .collect::<Vec<_>>();
     let [save] = assigns[..] else {
@@ -159,25 +138,18 @@ pub(super) fn prepare(
         .ok_or("找不到进程编号格式化")?
         + p
         + 1;
-    let mut c = CodeAssembler::new(64)?;
-    c.xor(edi, edi)?;
-    c.add_instruction(Instruction::with2(
-        Code::Mov_r32_rm32,
-        Register::ESI,
-        save.op0_register().full_register32(),
-    )?)?;
+    let mut c = Block::new(Bits64);
+    x86!(c; xor edi, edi;);
+    c.push(Instruction::new(
+        Code::MOV_GPR32_RM32,
+        &[R::ESI.into(), dword(save)?.into()],
+    )?);
     edits.push(region(
         image,
         b[p].ip()..b[format].ip(),
-        c.assemble(b[p].ip())?,
+        c.encode(b[p].ip())?.0,
     )?);
-    let mut c = CodeAssembler::new(64)?;
-    c.call(a)?;
-    edits.push(region(
-        image,
-        b[format].ip()..b[format].next_ip(),
-        c.assemble(b[format].ip())?,
-    )?);
+    edits.push(redirect(&b[format])?);
     let conv = b
         .iter()
         .enumerate()
@@ -186,64 +158,64 @@ pub(super) fn prepare(
         .ok_or("找不到通道名的 NSString 转换")?;
     let begin = b[..conv]
         .iter()
-        .rposition(|i| i.mnemonic() == Mnemonic::Test && i.memory_base() == save.op0_register())
+        .rposition(|i| {
+            i.instruction().mnemonic() == Mnemonic::TEST
+                && i.memory().is_some_and(|m| m.base == save)
+        })
         .ok_or("找不到原通道名的长短字符串分派")?;
     let pidreg = b[p + 1..conv]
-        .windows(2)
-        .find(|w| {
-            w[0].code() == Code::Call_rel32_64
-                && w[0].near_branch_target() == api.retain
-                && w[1].mnemonic() == Mnemonic::Mov
-                && w[1].op1_register() == Register::RAX
+        .array_windows()
+        .find_map(|[call, op]| {
+            let inst = op.instruction();
+            (call.call_target() == Some(api.retain)
+                && inst.mnemonic() == Mnemonic::MOV
+                && inst.register(1) == Some(R::RAX))
+            .then_some(inst.register(0)?)
         })
-        .ok_or("找不到接收进程的 NSString")?[1]
-        .op0_register();
-    if b[conv + 2].near_branch_target() != api.retain
-        || b[conv + 3].op0_register() != save.op0_register()
+        .ok_or("找不到接收进程的 NSString")?;
+    if b[conv + 2].call_target() != Some(api.retain)
+        || b[conv + 3].instruction().register(0) != Some(save)
     {
         return Err("找不到通知名称的所有权交接".into());
     }
-    let mut c = CodeAssembler::new(64)?;
-    c.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RAX,
-        pidreg,
-    )?)?;
-    c.add_instruction(Instruction::with2(
-        Code::Xor_rm32_r32,
-        pidreg.full_register32(),
-        pidreg.full_register32(),
-    )?)?;
-    edits.push(region(
-        image,
-        b[begin - 1].ip()..b[conv + 3].ip(),
-        c.assemble(b[begin - 1].ip())?,
+    let mut c = Block::new(Bits64);
+    c.push(Instruction::new(
+        Code::MOV_GPR64_RM64,
+        &[R::RAX.into(), pidreg.into()],
     )?);
-    let b = image.instructions(init)?;
+    let low = dword(pidreg)?;
+    x86!(c; xor {low}, {low};);
+    let start = b[begin - 1].ip();
+    edits.push(region(image, start..b[conv + 3].ip(), c.encode(start)?.0)?);
+    let b = instructions(image, init)?;
     let n = b
         .iter()
         .position(|i| {
-            i.code() == Code::Lea_r64_m
-                && i.op0_register() == Register::R8
-                && i.is_ip_rel_memory_operand()
-                && i.ip_rel_memory_address() == api.canonical
+            let inst = i.instruction();
+            inst.mnemonic() == Mnemonic::LEA
+                && inst.register(0) == Some(R::R8)
+                && inst.ip_relative_memory_address() == Some(api.canonical)
         })
         .ok_or("找不到启动命令的原生订阅")?;
-    let pos = b[n..]
+    let pos = n + b[n..]
         .iter()
         .position(|i| message(i, api))
-        .ok_or("找不到启动命令订阅调用")?
-        + n;
-    let action = crate::image::argument(&b, pos, Register::RCX)?;
-    if !action.is_ip_rel_memory_operand()
-        || b[n - 1].memory_base() != Register::RSP
-        || b[n - 1].immediate32() != 4
+        .ok_or("找不到启动命令订阅调用")?;
+    let action = argument(&b, pos, R::RCX)?
+        .instruction()
+        .ip_relative_memory_address()
+        .ok_or("找不到通知选择器")?;
+    if b[n - 1].memory().is_none_or(|m| m.base != R::RSP)
+        || b[n - 1].instruction().immediate(1) != Some(4)
     {
         return Err("无法识别启动命令的观察者参数".into());
     }
     let previous = b[..n]
         .iter()
-        .rposition(|i| i.mnemonic() == Mnemonic::Lea && i.op0_register() == Register::R8)
+        .rposition(|i| {
+            i.instruction().mnemonic() == Mnemonic::LEA
+                && i.instruction().register(0) == Some(R::R8)
+        })
         .ok_or("找不到相邻的通知登记")?;
     let previous = b[previous..n].iter().position(|i| message(i, api)).unwrap() + previous;
     let before = &b[previous + 1..n - 1];
@@ -251,41 +223,41 @@ pub(super) fn prepare(
         return Err("无法复用相邻的分布式通知中心".into());
     };
     if !message(dc, api)
-        || rel.mnemonic() != Mnemonic::Call
-        || class.op0_register() != Register::RDI
-        || save.op0_register() != Register::RBX
-        || save.op1_register() != Register::R12
-        || sel.op0_register() != Register::RSI
-        || pass.op0_register() != Register::RDI
-        || retain.near_branch_target() != api.retain
-        || center.op0_register() != Register::R13
-        || drop.op1_register() != Register::R13
+        || rel.instruction().mnemonic() != Mnemonic::CALL
+        || class.instruction().register(0) != Some(R::RDI)
+        || save.instruction().register(0) != Some(R::RBX)
+        || save.instruction().register(1) != Some(R::R12)
+        || sel.instruction().register(0) != Some(R::RSI)
+        || pass.instruction().register(0) != Some(R::RDI)
+        || retain.call_target() != Some(api.retain)
+        || center.instruction().register(0) != Some(R::R13)
+        || drop.instruction().register(1) != Some(R::R13)
     {
         return Err("相邻通知中心的所有权不同".into());
     }
-    let range = drop.ip()..b[pos].next_ip();
-    let mut c = CodeAssembler::new(64)?;
-    let mut private = c.create_label();
-    c.mov(rbx, r12)?;
-    load(&mut c, Register::RAX, api.marker)?;
-    c.cmp(byte_ptr(rax), b'm' as i32)?;
-    c.jne(private)?;
-    c.mov(rdi, r12)?;
-    address(&mut c, Register::RSI, api.sso)?;
-    c.call(api.register)?;
-    c.set_label(&mut private)?;
-    c.xor(edi, edi)?;
-    c.xor(esi, esi)?;
-    c.call(a)?;
-    c.mov(r8, rax)?;
-    c.mov(qword_ptr(rsp), 4)?;
-    c.mov(rdi, r13)?;
-    c.mov(rsi, r14)?;
-    c.mov(rdx, r12)?;
-    load(&mut c, Register::RCX, action.ip_rel_memory_address())?;
-    c.xor(r9d, r9d)?;
-    send(&mut c, api)?;
-    edits.push(region(image, range.clone(), c.assemble(range.start)?)?);
+    let range = drop.ip()..b[pos].end();
+    let mut c = Block::new(Bits64);
+    x86!(c;
+        mov rbx, r12;
+        mov rax, [rip + @{api.marker}];
+        cmp byte [rax], {b'm'};
+        jnz @private;
+        mov rdi, r12;
+        lea rsi, [rip + @{api.sso}];
+        call @{api.register};
+        @private: xor edi, edi;
+        xor esi, esi;
+        call @{a};
+        mov r8, rax;
+        mov qword [rsp], 4;
+        mov rdi, r13;
+        mov rsi, r14;
+        mov rdx, r12;
+        mov rcx, [rip + @{action}];
+        xor r9d, r9d;
+        call qword [rip + @{api.send}];
+    );
+    edits.push(region(image, range.clone(), c.encode(range.start)?.0)?);
     edits.push(cleanup(image, init, range, b[pos].ip())?);
     Ok(edits)
 }

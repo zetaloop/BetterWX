@@ -544,15 +544,14 @@ impl<'a> Image<'a> {
 
     pub fn calls(&self, function: &Range<u64>) -> Result<Vec<(u64, u64)>> {
         match self.architecture() {
-            Architecture::X86_64 => Ok(x64::decoder(self, function)?
-                .records()
-                .flatten()
-                .filter_map(|op| {
-                    let inst = op.instruction();
-                    (inst.flow().kind == niceasm::FlowKind::DirectCall)
-                        .then_some((op.ip(), inst.near_branch_target()?))
-                })
-                .collect()),
+            Architecture::X86_64 => {
+                use x64::Op;
+                Ok(x64::decoder(self, function)?
+                    .records()
+                    .flatten()
+                    .filter_map(|op| Some((op.ip(), op.call_target()?)))
+                    .collect())
+            }
             Architecture::Aarch64 => {
                 use arm64::Op;
                 Ok(arm64::decoder(self, function)?

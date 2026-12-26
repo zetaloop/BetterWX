@@ -1,9 +1,5 @@
 use std::ops::Range;
 
-use iced_x86::{
-    Code, Instruction, MemoryOperand, Mnemonic, Register,
-    code_asm::{CodeAssembler, rax, rbx, rdi, rdx},
-};
 use niceasm::aarch64;
 use niceasm::aarch64::{Block, Mnemonic as ArmMnemonic};
 use object::Architecture;
@@ -129,24 +125,27 @@ pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edi
 }
 
 fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
-    let b = image.instructions(f)?;
-    let pos =
-        |pred: &dyn Fn(&Instruction) -> bool| b.iter().position(pred).ok_or("找不到图标路径参数");
-    let load = |i: &Instruction, selectors: &[u64]| {
-        i.code() == Code::Mov_r64_rm64
-            && i.op0_register() == Register::RSI
-            && i.is_ip_rel_memory_operand()
-            && selectors.contains(&i.ip_rel_memory_address())
+    use crate::image::x64::{Op, instructions};
+    use niceasm::{
+        x86,
+        x86::{Bitness::Bits64, Code, Mnemonic, Record, Register as R},
     };
-    let send = |i: &Instruction| {
-        i.code() == Code::Call_rm64
-            && i.is_ip_rel_memory_operand()
-            && i.ip_rel_memory_address() == api.send
+    let b = instructions(image, f)?;
+    let pos = |pred: &dyn Fn(&Record) -> bool| b.iter().position(pred).ok_or("找不到图标路径参数");
+    let load = |op: &Record, selectors: &[u64]| {
+        let i = op.instruction();
+        i.code() == Code::MOV_GPR64_RM64
+            && i.register(0) == Some(R::RSI)
+            && i.ip_relative_memory_address()
+                .is_some_and(|p| selectors.contains(&p))
     };
-    let start = b[pos(&|i| {
-        i.mnemonic() == Mnemonic::Mov
-            && i.op0_register() == Register::RDI
-            && i.op1_register() == Register::RDX
+    let send = |op: &Record| {
+        op.instruction().code() == Code::CALL_NEAR_RM64
+            && op.instruction().ip_relative_memory_address() == Some(api.send)
+    };
+    let start = b[pos(&|op| {
+        let i = op.instruction();
+        i.mnemonic() == Mnemonic::MOV && i.operands().eq([R::RDI.into(), R::RDX.into()])
     })?]
     .ip();
     let sel = pos(&|i| load(i, &api.utf8))?;
@@ -158,31 +157,33 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
     let slot = b[sel..call]
         .iter()
         .find(|i| {
-            i.code() == Code::Mov_rm64_r64
-                && i.memory_base() == Register::RBP
-                && i.op1_register() == Register::RAX
+            i.instruction().code() == Code::MOV_RM64_GPR64
+                && i.memory().is_some_and(|m| m.base == R::RBP)
+                && i.instruction().register(1) == Some(R::RAX)
         })
         .ok_or("找不到图标路径所有者")?;
     let ctor = call
         + 1
         + b[call + 1..]
             .iter()
-            .position(|i| i.code() == Code::Call_rel32_64)
+            .position(|i| i.call_target().is_some())
             .ok_or("找不到图标路径字节串构造")?;
     let buffer = b[call + 1..ctor]
         .iter()
-        .find(|i| {
-            i.code() == Code::Lea_r64_m
-                && i.op0_register() == Register::RDI
-                && i.memory_base() == Register::RBP
+        .find_map(|op| {
+            let i = op.instruction();
+            let mem = op.memory()?;
+            (i.mnemonic() == Mnemonic::LEA && i.register(0) == Some(R::RDI) && mem.base == R::RBP)
+                .then_some(mem.displacement)
         })
         .ok_or("找不到图标路径字节串")?;
     let limit = b[ctor + 1..]
         .iter()
-        .find(|i| {
-            i.code() == Code::Mov_r64_rm64
-                && i.memory_base() == Register::RBP
-                && i.memory_displacement64() == buffer.memory_displacement64()
+        .find(|op| {
+            op.instruction().code() == Code::MOV_GPR64_RM64
+                && op
+                    .memory()
+                    .is_some_and(|m| m.base == R::RBP && m.displacement == buffer)
         })
         .ok_or("找不到图标路径字节串读取")?
         .ip();
@@ -194,39 +195,38 @@ fn x64(image: &Image<'_>, f: &Range<u64>, api: &Native) -> Result<PathCode> {
             .ok_or("找不到图标模板调用")?;
     let arg = b[template..setter]
         .iter()
-        .find(|i| {
-            i.code() == Code::Mov_r32_imm32
-                && i.op0_register() == Register::EDX
-                && i.immediate32() == 1
+        .find(|op| {
+            let i = op.instruction();
+            i.code() == Code::MOV_GPR32_IMM32
+                && i.register(0) == Some(R::EDX)
+                && i.immediate(1) == Some(1)
         })
         .ok_or("找不到图标模板值")?;
-    let relative = |addr| MemoryOperand::with_base_displ_size(Register::RIP, addr as i64, 4);
-    let mut code = CodeAssembler::new(64)?;
-    code.mov(rbx, rdx)?;
-    code.call(api.home)?;
-    code.mov(rdi, rax)?;
-    code.mov(rdx, rbx)?;
-    code.add_instruction(Instruction::with2(
-        Code::Mov_r64_rm64,
-        Register::RSI,
-        relative(api.append),
-    )?)?;
-    code.add_instruction(Instruction::with1(Code::Call_rm64, relative(api.send))?)?;
-    code.mov(rdi, rax)?;
-    code.call(api.retain)?;
-    code.add_instruction(*slot)?;
-    let owned = start + code.assemble(start)?.len() as u64;
-    code.mov(rdi, rax)?;
-    code.add_instruction(b[sel])?;
-    for i in &b[call..=ctor] {
-        code.add_instruction(*i)?;
+    let mut code = x86::Block::new(Bits64);
+    x86!(code;
+        mov rbx, rdx;
+        call @{api.home};
+        mov rdi, rax;
+        mov rdx, rbx;
+        mov rsi, [rip + @{api.append}];
+        call qword [rip + @{api.send}];
+        mov rdi, rax;
+        call @{api.retain};
+    );
+    code.push(slot);
+    let owned = code.here();
+    x86!(code; mov rdi, rax;);
+    code.push(&b[sel]);
+    for op in &b[call..=ctor] {
+        code.push(op);
     }
+    let (bytes, layout) = code.encode(start)?;
     Ok(PathCode {
         start,
         limit,
-        owned,
-        bytes: code.assemble(start)?,
-        template: arg.next_ip() - 4,
+        owned: layout.label_ip(owned).ok_or("找不到图标路径持有位置")?,
+        bytes,
+        template: arg.end() - 4,
         mono: 1,
         color: 0,
     })

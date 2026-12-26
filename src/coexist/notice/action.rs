@@ -120,69 +120,68 @@ fn x64(
     selectors: &[u64],
     target: u64,
 ) -> Result<Code> {
-    use iced_x86::{BlockEncoderOptions, Instruction, Mnemonic, OpKind, Register::*, code_asm::*};
-    let b = image.instructions(function)?;
+    use crate::image::x64::{Op, instructions};
+    use niceasm::{
+        x86,
+        x86::{Bitness::Bits64, Block, Mnemonic, Record, Register as R},
+    };
+    let b = instructions(image, function)?;
     let bad = "通知对象的原生取值不匹配";
     let sel = b
         .iter()
         .position(|op| {
-            op.is_ip_rel_memory_operand() && selectors.contains(&op.ip_rel_memory_address())
+            op.instruction()
+                .ip_relative_memory_address()
+                .is_some_and(|p| selectors.contains(&p))
         })
         .ok_or(bad)?;
-    let [select, input, call, pass, retain] = b.get(sel..sel + 5).ok_or(bad)? else {
-        return Err(bad.into());
-    };
-    if select.mnemonic() != Mnemonic::Mov
-        || select.op0_register() != RSI
-        || input.mnemonic() != Mnemonic::Mov
-        || input.op0_register() != RDI
-        || input.memory_base() != RBP
-        || call.mnemonic() != Mnemonic::Call
-        || pass.op0_register() != RDI
-        || pass.op1_register() != RAX
-        || !retain.is_call_near()
-        || retain.near_branch_target() != owned
+    let [select, input, call, pass, retain] =
+        b.get(sel..).and_then(|s| s.first_chunk::<5>()).ok_or(bad)?;
+    if select.instruction().mnemonic() != Mnemonic::MOV
+        || select.instruction().register(0) != Some(R::RSI)
+        || input.instruction().mnemonic() != Mnemonic::MOV
+        || input.instruction().register(0) != Some(R::RDI)
+        || input.memory().is_none_or(|m| m.base != R::RBP)
+        || !call.instruction().flow().is_call()
+        || !pass
+            .instruction()
+            .operands()
+            .eq([R::RDI.into(), R::RAX.into()])
+        || retain.call_target() != Some(owned)
     {
         return Err(bad.into());
     }
     let exit = b[..sel]
         .iter()
         .rev()
-        .find(|op| op.mnemonic() == Mnemonic::Jne)
-        .ok_or(bad)?
-        .near_branch_target();
-    let j = b
-        .binary_search_by_key(&exit, Instruction::ip)
-        .map_err(|_| bad)?;
-    let mut complete = *b.get(j + 1).ok_or(bad)?;
-    if complete.mnemonic() != Mnemonic::Mov
-        || complete.op0_register() != RDI
-        || !(complete.op1_register() == R14
-            || complete.op1_kind() == OpKind::Memory && complete.memory_base() == RBP)
+        .find(|op| op.instruction().mnemonic() == Mnemonic::JNZ)
+        .and_then(|op| op.instruction().near_branch_target())
+        .ok_or(bad)?;
+    let j = b.binary_search_by_key(&exit, Record::ip).map_err(|_| bad)?;
+    let complete = b.get(j + 1).ok_or(bad)?;
+    let mut source = *complete.instruction();
+    if source.mnemonic() != Mnemonic::MOV
+        || source.register(0) != Some(R::RDI)
+        || !(source.register(1) == Some(R::R14)
+            || complete.memory().is_some_and(|m| m.base == R::RBP))
     {
         return Err(bad.into());
     }
-    let mut code = CodeAssembler::new(64)?;
-    let mut after = code.create_label();
-    if complete == *input {
-        code.xor(esi, esi)?;
+    let mut code = Block::new(Bits64);
+    if source == *input.instruction() {
+        x86!(code; xor esi, esi;);
     } else {
-        complete.set_op0_register(RSI);
-        code.add_instruction(complete)?;
+        source.set_operand(0, R::RSI.into())?;
+        code.push(source);
     }
-    code.add_instruction(*input)?;
-    code.call(target)?;
-    code.set_label(&mut after)?;
-    code.test(rax, rax)?;
-    code.je(exit)?;
-    let code = code.assemble_options(
-        select.ip(),
-        BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-    )?;
+    code.push(input).call(target);
+    let after = code.here();
+    x86!(code; test rax, rax; jz @{exit};);
+    let (bytes, layout) = code.encode(select.ip())?;
     Ok((
-        select.ip()..retain.next_ip(),
+        select.ip()..retain.end(),
         call.ip(),
-        code.label_ip(&after)?,
-        code.inner.code_buffer,
+        layout.label_ip(after).ok_or(bad)?,
+        bytes,
     ))
 }

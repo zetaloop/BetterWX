@@ -18,16 +18,65 @@ pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'
 }
 
 pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
-    Ok(decoder(image, function)?
-        .records()
-        .collect::<std::result::Result<_, _>>()?)
+    let bytes = image.data(function.start, (function.end - function.start) as usize)?;
+    let mut decoder = Decoder::new(Bits64, bytes, function.start);
+    // Mach-O function ranges extend through alignment bytes up to the next entry.
+    let end = if image.format() == object::BinaryFormat::MachO {
+        bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)
+    } else {
+        bytes.len()
+    };
+    let mut body = Vec::new();
+    while decoder.position() < end {
+        body.push(decoder.decode_record()?);
+    }
+    Ok(body)
+}
+
+pub trait Op {
+    fn end(&self) -> u64;
+    fn call_target(&self) -> Option<u64>;
+    fn memory(&self) -> Option<niceasm::x86::Memory>;
+    fn writes(&self, register: Register) -> bool;
+}
+
+impl Op for Record {
+    fn end(&self) -> u64 {
+        self.ip() + self.bytes().len() as u64
+    }
+
+    fn call_target(&self) -> Option<u64> {
+        let inst = self.instruction();
+        (inst.flow().kind == FlowKind::DirectCall).then_some(inst.near_branch_target()?)
+    }
+
+    fn memory(&self) -> Option<niceasm::x86::Memory> {
+        let inst = self.instruction();
+        match inst.operand(inst.memory_operand_index()?)? {
+            Operand::Memory(mem) => Some(mem),
+            _ => None,
+        }
+    }
+
+    fn writes(&self, register: Register) -> bool {
+        self.instruction().effects(Bits64).registers().any(|used| {
+            used.access.may_write() && used.register.enclosing(Bits64) == register.enclosing(Bits64)
+        })
+    }
+}
+
+pub fn dword(register: Register) -> Result<Register> {
+    Register::all()
+        .find(|r| {
+            r.class() == RegisterClass::GPR32 && r.enclosing(Bits64) == register.enclosing(Bits64)
+        })
+        .ok_or_else(|| format!("找不到 {register} 对应的 32 位通用寄存器").into())
 }
 
 pub fn calls(body: &[Record]) -> impl DoubleEndedIterator<Item = (usize, u64)> + '_ {
-    body.iter().enumerate().filter_map(|(index, op)| {
-        let inst = op.instruction();
-        (inst.flow().kind == FlowKind::DirectCall).then_some((index, inst.near_branch_target()?))
-    })
+    body.iter()
+        .enumerate()
+        .filter_map(|(index, op)| Some((index, op.call_target()?)))
 }
 
 pub fn argument(body: &[Record], index: usize, register: Register) -> Result<&Record> {
