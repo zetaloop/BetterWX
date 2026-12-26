@@ -1,13 +1,13 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use niceasm::x86::{Code, Mnemonic, Record};
+use niceasm::x86::{Code, FlowKind, Mnemonic, Record};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Mode},
     image::{
         Image, References, Symbols, functions,
-        x64::{Op, decoder},
+        x64::{Op, argument, calls, decoder},
     },
     progress::Progress,
 };
@@ -140,15 +140,38 @@ impl Analysis for Scan {
                     .records()
                     .map_while(std::result::Result::ok)
                     .collect::<Vec<_>>();
-                for [call, first, last, compare, branch] in body.array_windows() {
+                for (index, target) in calls(&body) {
+                    if target != query.start {
+                        continue;
+                    }
+                    let result = &body[index + 1..];
+                    let Some(end) = result
+                        .iter()
+                        .position(|op| op.instruction().flow().kind != FlowKind::Next)
+                    else {
+                        continue;
+                    };
+                    let [.., compare, branch] = &result[..=end] else {
+                        continue;
+                    };
+                    let (Some(first), Some(last)) = (
+                        compare.instruction().register(0),
+                        compare.instruction().register(1),
+                    ) else {
+                        continue;
+                    };
+                    let (Ok(first), Ok(last)) = (
+                        argument(result, end - 1, first),
+                        argument(result, end - 1, last),
+                    ) else {
+                        continue;
+                    };
                     let (Some(a), Some(b)) = (first.memory(), last.memory()) else {
                         continue;
                     };
-                    if call.call_target() == Some(query.start)
-                        && first.instruction().code() == Code::MOV_GPR64_RM64
+                    if first.instruction().code() == Code::MOV_GPR64_RM64
                         && last.instruction().code() == Code::MOV_GPR64_RM64
-                        && a.base == b.base
-                        && a.index == b.index
+                        && (a.base, a.index, a.scale) == (b.base, b.index, b.scale)
                         && b.displacement == a.displacement + 8
                         && compare.instruction().mnemonic() == Mnemonic::CMP
                         && compare.instruction().register(0) == first.instruction().register(0)
