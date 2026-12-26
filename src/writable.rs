@@ -95,23 +95,14 @@ impl Analysis for Scan {
                 }
             }
             object::Architecture::Aarch64 if macos => {
-                use dynasmrt::{DynasmApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
-                use exarmo_aarch64::Instruction;
-                let body = image.data(function.start, (function.end - function.start) as usize)?;
-                for (index, bytes) in body.as_chunks::<4>().0.iter().enumerate() {
-                    let Ok(Instruction::MovMovz32Movewide { Wd, imm }) =
-                        exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes))
-                    else {
+                use crate::image::arm64::{Op, decoder};
+                use niceasm::aarch64::Register;
+                for mut op in decoder(image, function)?.records().flatten() {
+                    let Some((Register::W2, mode @ (0o444 | 0o555))) = op.movz() else {
                         continue;
                     };
-                    if Wd.num() != 2 || !matches!(imm, 0o444 | 0o555) {
-                        continue;
-                    }
-                    let address = function.start + index as u64 * 4;
-                    let mut code =
-                        VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
-                    dynasm!(code; .arch aarch64; mov w2, imm | 0o200);
-                    patches.push((address, code.finalize()?));
+                    op.edit(|inst| inst.set_operand(1, (mode | 0o200).into()))?;
+                    patches.push((op.ip(), op.word().to_le_bytes().to_vec()));
                 }
             }
             _ => return Err("无法分析该架构的文件权限".into()),

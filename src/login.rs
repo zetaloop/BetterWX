@@ -3,14 +3,14 @@ use std::{
     ops::Range,
 };
 
-use dynasmrt::{DynasmLabelApi, VecAssembler, aarch64::Aarch64Relocation, dynasm};
 use iced_x86::{Code, Encoder, Instruction, OpKind, Register};
+use niceasm::aarch64;
 use object::{Architecture, BinaryFormat};
 
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions, locate},
+    image::{Image, References, Symbols, arm64, functions, locate},
     instance,
     progress::Progress,
     xlog,
@@ -191,11 +191,13 @@ impl Analysis for Scan {
                 encoder.encode(&instruction, site)?;
                 encoder.take_buffer()
             }
-            Architecture::Aarch64 => {
-                let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(site)?);
-                dynasm!(code; .arch aarch64; bl extern handler.start as usize);
-                code.finalize()?
-            }
+            Architecture::Aarch64 => aarch64::assemble(
+                aarch64::Mnemonic::BL,
+                &[aarch64::Operand::Address(handler.start)],
+                site,
+            )?
+            .to_le_bytes()
+            .to_vec(),
             _ => return Err("无法改写该架构的登录调用".into()),
         };
         step.finish(format!(
@@ -319,16 +321,16 @@ pub fn methods(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeMap<u64,
             }
         }
         Architecture::Aarch64 => {
-            for (site, target) in image.calls(function)? {
-                if site == function.start {
-                    continue;
-                }
-                if let Ok(exarmo_aarch64::Instruction::MovOrr64LogShift { Xd, Xm }) =
-                    exarmo_aarch64::decode_bytes(image.data(site - 4, 4)?)
-                    && Xd.num() == 0
-                    && (19..=29).contains(&Xm.num())
+            use arm64::Op;
+            let body: Vec<_> = arm64::decoder(image, function)?.records().collect();
+            for pair in body.array_windows() {
+                if let [Ok(receiver), Ok(call)] = pair
+                    && let Some(target) = call.call_target()
+                    && receiver.mnemonic() == aarch64::Mnemonic::MOV
+                    && receiver.register(0) == Some(aarch64::Register::X0)
+                    && matches!(receiver.reg(1), Some(19..=29))
                 {
-                    found.entry(target).or_default().push(site);
+                    found.entry(target).or_default().push(call.ip());
                 }
             }
         }

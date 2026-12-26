@@ -21,6 +21,7 @@ pub trait Op {
         self.register(index).map(Register::number)
     }
     fn call_target(&self) -> Option<u64>;
+    fn movz(&self) -> Option<(Register, u32)>;
     fn label(&self) -> Option<u64>;
     fn condition(&self) -> Option<Condition>;
     fn memory(&self) -> Option<Slot>;
@@ -47,6 +48,17 @@ impl Op for Record {
         } else {
             None
         }
+    }
+
+    fn movz(&self) -> Option<(Register, u32)> {
+        let inst = self.instruction();
+        if inst.code() != Code::MOVZ_32_MOVEWIDE {
+            return None;
+        }
+        let Operand::Immediate(value) = inst.preferred().operand(1)? else {
+            return None;
+        };
+        Some((self.register(0)?, value as u32))
     }
 
     fn label(&self) -> Option<u64> {
@@ -162,9 +174,13 @@ pub fn unused_saved(body: &[Record], live: Range<u64>) -> Result<u8> {
         .ok_or_else(|| "找不到原函数已保存的空闲寄存器".into())
 }
 
-pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
+pub fn decoder<'a>(image: &Image<'a>, function: &Range<u64>) -> Result<Decoder<'a>> {
     let bytes = image.data(function.start, (function.end - function.start) as usize)?;
-    Ok(Decoder::new(bytes, function.start)
+    Ok(Decoder::new(bytes, function.start))
+}
+
+pub fn instructions(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Record>> {
+    Ok(decoder(image, function)?
         .records()
         .collect::<std::result::Result<_, _>>()?)
 }

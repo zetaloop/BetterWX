@@ -552,8 +552,7 @@ impl<'a> Image<'a> {
             }
             Architecture::Aarch64 => {
                 use arm64::Op;
-                let bytes = self.data(function.start, (function.end - function.start) as usize)?;
-                Ok(niceasm::aarch64::Decoder::new(bytes, function.start)
+                Ok(arm64::decoder(self, function)?
                     .records()
                     .filter_map(|result| {
                         let op = result.ok()?;

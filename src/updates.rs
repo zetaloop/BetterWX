@@ -239,7 +239,7 @@ fn automatic(
         }
         Architecture::Aarch64 => {
             use arm64::Op;
-            use niceasm::aarch64::{Code, Operand, Register};
+            use niceasm::aarch64::Register;
 
             let body = arm64::instructions(image, function)?;
             let (start, stubs) = image.section("__stubs")?;
@@ -250,9 +250,7 @@ fn automatic(
                 true,
             )?;
             for (index, op) in body.iter().enumerate() {
-                if op.instruction().code() != Code::MOVZ_32_MOVEWIDE
-                    || op.register(0) != Some(Register::W2)
-                    || op.instruction().operand(1) != Some(Operand::Immediate(1))
+                if op.movz() != Some((Register::W2, 1))
                     || !objc::arm_selector(image, &body, index + 1, send)
                         .is_some_and(|slot| selectors.contains(&slot))
                 {

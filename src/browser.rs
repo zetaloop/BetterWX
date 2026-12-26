@@ -139,34 +139,21 @@ impl Analysis for Scan {
                 (value.ip(), bytes)
             }
             object::Architecture::Aarch64 => {
-                use dynasmrt::{VecAssembler, aarch64::Aarch64Relocation, dynasm};
-                use exarmo_aarch64::{Mnemonic, Operand, Reg};
-                let body = image.data(getter.start, (getter.end - getter.start) as usize)?;
-                let values: Vec<_> = body
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, bytes)| {
-                        let instruction =
-                            exarmo_aarch64::decode_word(u32::from_le_bytes(*bytes)).ok()?;
-                        if instruction.mnemonic() != Mnemonic::Ldrb {
-                            return None;
-                        }
-                        let operands = instruction.operands();
-                        let Some(Operand::Reg(operand)) = operands.first() else {
-                            return None;
-                        };
-                        matches!(operand.reg, Reg::W(register) if register.num() == 0)
-                            .then_some(getter.start + index as u64 * 4)
+                use crate::image::arm64::{Op, decoder};
+                use niceasm::aarch64::{Mnemonic, Register, assemble};
+                let values: Vec<_> = decoder(image, &getter)?
+                    .records()
+                    .flatten()
+                    .filter(|op| {
+                        op.mnemonic() == Mnemonic::LDRB && op.register(0) == Some(Register::W0)
                     })
+                    .map(|op| op.ip())
                     .collect();
                 let [address] = values[..] else {
                     return Err("无法唯一定位系统浏览器偏好返回值".into());
                 };
-                let mut code = VecAssembler::<Aarch64Relocation>::new(usize::try_from(address)?);
-                dynasm!(code; .arch aarch64; mov w0, 1);
-                (address, code.finalize()?)
+                let word = assemble(Mnemonic::MOV, &[Register::W0.into(), 1u32.into()], address)?;
+                (address, word.to_le_bytes().to_vec())
             }
             _ => return Err("无法分析该架构的浏览器设置".into()),
         };
