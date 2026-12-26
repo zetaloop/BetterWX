@@ -22,7 +22,7 @@ impl<'a> Constants<'a> {
             return;
         }
         for (index, byte) in bytes.into_iter().enumerate() {
-            let address = address + index as u64;
+            let address = address.wrapping_add(index as u64);
             if let Some(byte) = byte {
                 self.bytes.insert(address, byte);
             } else {
