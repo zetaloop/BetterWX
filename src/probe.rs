@@ -1,6 +1,9 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
-use niceasm::x86::{Code, FlowKind, Mnemonic, Record};
+use niceasm::x86::{Code, FlowKind, Mnemonic, Record, Register};
 
 use crate::{
     Result,
@@ -200,12 +203,20 @@ impl Analysis for Scan {
         ));
 
         let mut input = BTreeMap::new();
+        let mut callbacks = BTreeSet::new();
         for function in functions(INPUT, &self.symbols, references).values() {
             progress.check()?;
             let body = decoder(image, function)?
                 .records()
                 .map_while(std::result::Result::ok)
                 .collect::<Vec<_>>();
+            for (index, target) in calls(&body) {
+                if let Ok(value) = argument(&body, index, Register::R8)
+                    && value.instruction().immediate(1) == Some(3)
+                {
+                    callbacks.insert(target);
+                }
+            }
             for [compare, branch, interval] in body.array_windows() {
                 if compare.instruction().mnemonic() == Mnemonic::CMP
                     && compare.instruction().memory_operand_index() == Some(0)
@@ -237,6 +248,55 @@ impl Analysis for Scan {
             "输入活动；RVA 0x{:08X}；未命中",
             input.ip() - image.base(),
         ));
+        let mut audio = BTreeMap::new();
+        for lookup in callbacks {
+            for caller in references.get(lookup).into_iter().flatten() {
+                let body = decoder(image, caller)?
+                    .records()
+                    .map_while(std::result::Result::ok)
+                    .collect::<Vec<_>>();
+                for (index, target) in calls(&body) {
+                    if target != lookup {
+                        continue;
+                    }
+                    let Ok(value) = argument(&body, index, Register::R8) else {
+                        continue;
+                    };
+                    let inst = value.instruction();
+                    let kind = if inst.mnemonic() == Mnemonic::XOR
+                        && inst.operands().eq([Register::R8D.into(); 2])
+                    {
+                        0
+                    } else if inst.mnemonic() == Mnemonic::MOV && inst.immediate(1) == Some(2) {
+                        2
+                    } else {
+                        continue;
+                    };
+                    let tail = &body[index + 1..];
+                    let Some(end) = tail
+                        .iter()
+                        .position(|op| op.instruction().flow().kind != FlowKind::Next)
+                    else {
+                        continue;
+                    };
+                    let [.., test, jump] = &tail[..=end] else {
+                        continue;
+                    };
+                    if test.instruction().mnemonic() == Mnemonic::TEST
+                        && test.instruction().operands().eq([Register::RCX.into(); 2])
+                        && jump.instruction().mnemonic() == Mnemonic::JZ
+                        && let Some(exit) = jump.instruction().near_branch_target()
+                        && body.iter().any(|op| op.ip() == exit)
+                    {
+                        audio.insert((kind, jump.ip()), branch(image, jump)?);
+                    }
+                }
+            }
+        }
+        if audio.keys().map(|(kind, _)| *kind).collect::<Vec<_>>() != [0, 2] {
+            return Err("无法唯一定位音频活动通知".into());
+        }
+        edits.extend(audio.into_values());
         Ok(vec![Mode::enabled(edits)])
     }
 }

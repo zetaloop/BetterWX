@@ -4,7 +4,10 @@ use std::{
     ops::Range,
 };
 
-use niceasm::aarch64::{Condition, FlowKind, Mnemonic};
+use niceasm::{
+    aarch64,
+    aarch64::{Block, Condition, FlowKind, Mnemonic},
+};
 
 use crate::{
     Result,
@@ -47,6 +50,66 @@ pub fn window(
         return Err("找不到窗口共享调用".into());
     }
     Ok(edits)
+}
+
+pub fn capture(image: &Image<'_>, candidates: &BTreeMap<u64, Range<u64>>) -> Result<Vec<Edit>> {
+    let mut found = Vec::new();
+    for function in candidates.values() {
+        let body = arm64::instructions(image, function)?;
+        for ops in body.windows(8) {
+            let [
+                present,
+                merge,
+                screen,
+                screen_merge,
+                audio,
+                audio_merge,
+                next,
+                jump,
+            ] = ops
+            else {
+                unreachable!()
+            };
+            if present.mnemonic() == Mnemonic::LDRB
+                && present.memory().is_some_and(|m| m.offset == 0x28)
+                && merge.mnemonic() == Mnemonic::ORR
+                && screen.mnemonic() == Mnemonic::LDRB
+                && screen.memory() == present.memory().map(|m| m.add(1))
+                && audio.mnemonic() == Mnemonic::LDRB
+                && audio.memory() == present.memory().map(|m| m.add(2))
+                && screen_merge.mnemonic() == Mnemonic::ORR
+                && audio_merge.mnemonic() == Mnemonic::ORR
+                && next.mnemonic() == Mnemonic::LDR
+                && jump.mnemonic() == Mnemonic::CBNZ
+                && jump.label() == Some(present.ip())
+            {
+                let registers = [screen_merge.register(0), audio_merge.register(0)];
+                let mut edits = Vec::new();
+                for register in registers {
+                    let register = register.ok_or("缺少捕获状态寄存器")?;
+                    let mut writes = 0;
+                    for op in &body {
+                        if op.register(0) == Some(register)
+                            && matches!(op.mnemonic(), Mnemonic::UBFX | Mnemonic::ORR)
+                        {
+                            let mut code = Block::new();
+                            aarch64!(code; mov {register}, #0;);
+                            edits.push(arm64::patch(image, op.ip()..op.ip() + 4, code)?);
+                            writes += 1;
+                        }
+                    }
+                    if writes != 2 {
+                        return Err("捕获状态汇总的来源不符合预期".into());
+                    }
+                }
+                found.push(edits);
+            }
+        }
+    }
+    let [edits] = &found[..] else {
+        return Err("无法唯一定位捕获结果汇总".into());
+    };
+    Ok(edits.clone())
 }
 
 pub fn detect(

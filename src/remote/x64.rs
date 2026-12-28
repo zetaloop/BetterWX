@@ -453,6 +453,59 @@ pub fn sharing(
     Ok(found)
 }
 
+pub fn aggregate(image: &Image<'_>, candidates: &BTreeMap<u64, Range<u64>>) -> Result<Vec<Edit>> {
+    let mut found = Vec::new();
+    for function in candidates.values() {
+        let body = instructions(image, function)?;
+        for ops in body.windows(6) {
+            let [load, merge, audio, next, test, jump] = ops else {
+                unreachable!()
+            };
+            if load.instruction().mnemonic() == Mnemonic::MOVQ
+                && load.memory().is_some_and(|m| m.displacement == 0x28)
+                && merge.instruction().mnemonic() == Mnemonic::POR
+                && merge.instruction().register(1) == load.instruction().register(0)
+                && audio.instruction().mnemonic() == Mnemonic::OR
+                && audio.memory().is_some_and(|m| {
+                    m.displacement == 0x2a && load.memory().is_some_and(|l| l.base == m.base)
+                })
+                && next.memory().is_some_and(|m| m.displacement == 0)
+                && test.instruction().mnemonic() == Mnemonic::TEST
+                && jump.instruction().mnemonic() == Mnemonic::JNZ
+                && jump.instruction().near_branch_target() == Some(load.ip())
+            {
+                let vector = merge.instruction().register(0).ok_or("缺少状态向量")?;
+                let audio = x64::dword(
+                    audio
+                        .instruction()
+                        .register(0)
+                        .ok_or("缺少音频状态寄存器")?,
+                )?;
+                found.push((function.clone(), body.clone(), jump.end(), vector, audio));
+            }
+        }
+    }
+    let [(function, body, at, vector, audio)] = &found[..] else {
+        return Err("无法唯一定位捕获结果汇总".into());
+    };
+    let mut code = Block::new(Bits64);
+    let labels = code.map_entries(body);
+    for (i, op) in body.iter().enumerate() {
+        code.place(labels.label(i));
+        if op.ip() == *at {
+            x86!(code;
+                psllq { *vector }, 56;
+                psrlq { *vector }, 56;
+                xor { *audio }, { *audio };
+            );
+        }
+        if op.instruction().mnemonic() != Mnemonic::NOP {
+            x64::emit(&mut code, &labels, op);
+        }
+    }
+    x64::reencode(image, function, &labels, code.encode(function.start)?)
+}
+
 fn slot(op: &Record) -> Option<(R, R, u8, i64)> {
     let mem = op.memory()?;
     Some((mem.base, mem.index, mem.scale, mem.displacement))

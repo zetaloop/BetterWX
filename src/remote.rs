@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use object::{Architecture, BinaryFormat};
 
@@ -21,6 +24,8 @@ const SESSION: &str = "GetSystemMetrics";
 const WINDOW: &str = "SetWindowDisplayAffinity";
 const SHARING: &str = "setSharingType:";
 const SEND: &str = "_objc_msgSend";
+const PROTECTION: &str = "anti_scrn_rcd_win";
+const RECOVER: &str = "recover_scrn_rcd";
 
 pub const FEATURE: Feature = Feature {
     id: "remote",
@@ -55,7 +60,7 @@ fn checks(image: &Image<'_>) -> [&'static str; 2] {
 
 fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     let names = checks(image);
-    match image.format() {
+    let mut symbols = match image.format() {
         BinaryFormat::MachO => {
             let mut imports = image.imports()?;
             imports.retain(|name, _| names.contains(&name.as_str()) || name == SEND);
@@ -81,7 +86,7 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
                 selectors
             };
             imports.insert(SHARING.to_owned(), addresses);
-            Ok(imports)
+            imports
         }
         _ => {
             let mut symbols =
@@ -95,9 +100,14 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
                         .ok_or_else(|| format!("找不到系统接口：{name}"))?,
                 );
             }
-            Ok(symbols)
+            symbols
         }
-    }
+    };
+    symbols.extend(image.find_many(
+        [PROTECTION, RECOVER].map(|name| (name, format!("{name}\0").into_bytes())),
+        progress,
+    )?);
+    Ok(symbols)
 }
 
 fn scan(symbols: Symbols) -> Box<dyn Analysis> {
@@ -165,6 +175,139 @@ impl Analysis for Scan {
         } else {
             edits.extend(x64::sharing(image, &self.symbols, references, progress)?);
         }
+        edits.extend(policy(image, &self.symbols, references)?);
+        if image.format() == BinaryFormat::MachO {
+            let mut candidates = BTreeMap::new();
+            for report in functions(RECOVER, &self.symbols, references).values() {
+                for caller in references.get(report.start).into_iter().flatten() {
+                    candidates.insert(caller.start, caller.clone());
+                }
+            }
+            edits.extend(if image.architecture() == Architecture::Aarch64 {
+                arm64::capture(image, &candidates)?
+            } else {
+                x64::aggregate(image, &candidates)?
+            });
+        }
         Ok(vec![Mode::enabled(edits)])
     }
+}
+
+fn flags(image: &Image<'_>, function: &Range<u64>) -> Result<BTreeSet<u64>> {
+    use crate::image::{arm64, x64};
+    let mut found = BTreeSet::new();
+    if image.architecture() == Architecture::Aarch64 {
+        use arm64::Op;
+        use niceasm::aarch64::{Mnemonic, Offset, Operand, Record, Writeback};
+        fn pointer(body: &[Record], index: usize, register: u8) -> Option<u64> {
+            let index = arm64::argument(body, index, register).ok()?;
+            let op = body[index];
+            if op.mnemonic() == Mnemonic::ADRP {
+                op.label()
+            } else {
+                let slot = op.adjustment()?;
+                pointer(body, index, slot.base)?.checked_add_signed(slot.offset)
+            }
+        }
+        let body = arm64::instructions(image, function)?;
+        for (index, op) in body.iter().enumerate() {
+            if op.mnemonic() == Mnemonic::LDRB
+                && let Some(Operand::Memory(mem)) = op.instruction().operand(1)
+                && let Some(address) = pointer(&body, index, mem.base.register.number())
+                && let Offset::Immediate(offset) = mem.offset
+            {
+                found.insert(
+                    address.wrapping_add_signed(if mem.writeback == Writeback::Post {
+                        0
+                    } else {
+                        offset.signed()
+                    }),
+                );
+            }
+        }
+    } else {
+        use x64::Op;
+        for op in x64::instructions(image, function)? {
+            if op.memory().is_some_and(|m| m.size == 1)
+                && let Some(address) = op.instruction().ip_relative_memory_address()
+            {
+                found.insert(address);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn policy(image: &Image<'_>, symbols: &Symbols, references: &References) -> Result<Vec<Edit>> {
+    let mut candidates = BTreeMap::new();
+    for caller in functions(PROTECTION, symbols, references).values() {
+        for (_, address) in image.calls(caller)? {
+            if let Some(function) = image.function(address)? {
+                let fields = flags(image, &function)?;
+                if let Some(&first) = fields.first()
+                    && fields == BTreeSet::from([first, first + 3])
+                {
+                    candidates.insert(function.start, (function, first));
+                }
+            }
+        }
+    }
+    let [(screen, state)] = candidates.values().collect::<Vec<_>>()[..] else {
+        return Err("无法唯一定位屏幕保护状态".into());
+    };
+    let audio = references
+        .get(state + 1)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| match flags(image, f) {
+            Ok(fields) if fields == BTreeSet::from([state + 1, state + 4]) => Some(Ok(f)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let [audio] = audio[..] else {
+        return Err("无法唯一定位音频保护状态".into());
+    };
+    let changes = references
+        .get(state + 3)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| match flags(image, f) {
+            Ok(fields) if fields == BTreeSet::from([state + 3]) => Some(Ok(f)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let [change] = changes[..] else {
+        return Err("无法唯一定位保护状态通知".into());
+    };
+    let mut edits = [screen, audio]
+        .into_iter()
+        .map(|function| {
+            let offset = image.offset(function.start)?;
+            let bytes = if image.architecture() == Architecture::Aarch64 {
+                [0x52800000u32, 0xd65f03c0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect()
+            } else {
+                vec![0x31, 0xc0, 0xc3]
+            };
+            Ok(Edit {
+                range: offset..offset + bytes.len(),
+                bytes,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let offset = image.offset(change.start)?;
+    let bytes = if image.architecture() == Architecture::Aarch64 {
+        0xd65f03c0u32.to_le_bytes().to_vec()
+    } else {
+        vec![0xc3]
+    };
+    edits.push(Edit {
+        range: offset..offset + bytes.len(),
+        bytes,
+    });
+    Ok(edits)
 }
