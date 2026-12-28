@@ -5,7 +5,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, objc},
     progress::Progress,
     xlog,
 };
@@ -17,6 +17,10 @@ const FILTER: &str = "virtual mmui::WeChatNativeEventFilter::nativeEventFilter";
 const CHECK: &str = "kernel::service::CheckCallbackWin";
 const EVENT: &str = "_CGEventGetIntegerValueField";
 const TASK: &str = "_task_info";
+const SESSION: &str = "GetSystemMetrics";
+const WINDOW: &str = "SetWindowDisplayAffinity";
+const SHARING: &str = "setSharingType:";
+const SEND: &str = "_objc_msgSend";
 
 pub const FEATURE: Feature = Feature {
     id: "remote",
@@ -54,10 +58,45 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     match image.format() {
         BinaryFormat::MachO => {
             let mut imports = image.imports()?;
-            imports.retain(|name, _| names.contains(&name.as_str()));
+            imports.retain(|name, _| names.contains(&name.as_str()) || name == SEND);
+            let selectors = objc::selectors(image, image.chained_pointers()?, SHARING)?;
+            let addresses = if image.architecture() == Architecture::Aarch64 {
+                let (base, code) = image.section("__objc_stubs")?;
+                let stubs =
+                    crate::image::arm64::instructions(image, &(base..base + code.len() as u64))?;
+                selectors
+                    .iter()
+                    .copied()
+                    .chain(
+                        stubs
+                            .windows(2)
+                            .filter(|pair| {
+                                objc::arm_pointer(pair, 1)
+                                    .is_some_and(|slot| selectors.contains(&slot))
+                            })
+                            .map(|pair| pair[0].ip()),
+                    )
+                    .collect()
+            } else {
+                selectors
+            };
+            imports.insert(SHARING.to_owned(), addresses);
             Ok(imports)
         }
-        _ => xlog::find(image, &[FILTER, "wechat_application.cc", CHECK], progress),
+        _ => {
+            let mut symbols =
+                xlog::find(image, &[FILTER, "wechat_application.cc", CHECK], progress)?;
+            let mut imports = image.imports()?;
+            for name in [SESSION, WINDOW] {
+                symbols.insert(
+                    name.to_owned(),
+                    imports
+                        .remove(name)
+                        .ok_or_else(|| format!("找不到系统接口：{name}"))?,
+                );
+            }
+            Ok(symbols)
+        }
     }
 }
 
@@ -87,7 +126,7 @@ impl Analysis for Scan {
             let candidates = functions(name, &self.symbols, references);
             match name {
                 FILTER => edits.extend(x64::input(image, &candidates, progress)?),
-                CHECK => edits.extend(x64::capture(image, &candidates, progress)?),
+                CHECK => edits.extend(x64::capture(image, &candidates, references, progress)?),
                 _ => {
                     let targets = self
                         .symbols
@@ -117,6 +156,14 @@ impl Analysis for Scan {
                     step.finish(format!("{label}；RVA 0x{:08X}", address - image.base()));
                 }
             }
+        }
+        if image.format() == BinaryFormat::Pe {
+            edits.extend(x64::session(image, &self.symbols, references, progress)?);
+            edits.extend(x64::window(image, &self.symbols, references, progress)?);
+        } else if image.architecture() == Architecture::Aarch64 {
+            edits.extend(arm64::window(image, &self.symbols, references, progress)?);
+        } else {
+            edits.extend(x64::sharing(image, &self.symbols, references, progress)?);
         }
         Ok(vec![Mode::enabled(edits)])
     }

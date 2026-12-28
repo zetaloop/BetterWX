@@ -9,8 +9,45 @@ use niceasm::aarch64::{Condition, FlowKind, Mnemonic};
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, arm64},
+    image::{Image, References, Symbols, arm64, functions, objc},
+    progress::Progress,
 };
+
+pub fn window(
+    image: &Image<'_>,
+    symbols: &Symbols,
+    references: &References,
+    progress: &Progress,
+) -> Result<Vec<Edit>> {
+    let mut edits = Vec::new();
+    let (base, stubs) = image.section("__stubs")?;
+    let send = objc::import(
+        symbols,
+        &(base..base + stubs.len() as u64),
+        super::SEND,
+        true,
+    )?;
+    for function in functions(super::SHARING, symbols, references).values() {
+        progress.check()?;
+        let body = arm64::instructions(image, function)?;
+        for (index, op) in body.iter().enumerate() {
+            if !objc::arm_selector(image, &body, index, send)
+                .is_some_and(|selector| symbols[super::SHARING].contains(&selector))
+            {
+                continue;
+            }
+            let offset = image.offset(op.ip())?;
+            edits.push(Edit {
+                range: offset..offset + 4,
+                bytes: 0xd503201fu32.to_le_bytes().to_vec(),
+            });
+        }
+    }
+    if edits.is_empty() {
+        return Err("找不到窗口共享调用".into());
+    }
+    Ok(edits)
+}
 
 pub fn detect(
     image: &Image<'_>,

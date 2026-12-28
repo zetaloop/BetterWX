@@ -2,14 +2,14 @@ use crate::{
     Result,
     feature::Edit,
     image::{
-        Image,
+        Image, References, Symbols, functions,
         x64::{self, Op, argument, calls, instructions},
     },
     progress::Progress,
 };
 use niceasm::{
     x86,
-    x86::{Bitness::Bits64, Block, Code, FlowKind, Mnemonic, Record, Register as R, assemble},
+    x86::{Bitness::Bits64, Block, Code, FlowKind, Mnemonic, Record, Register as R},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -204,9 +204,9 @@ pub fn input(
 pub fn capture(
     image: &Image<'_>,
     checks: &BTreeMap<u64, Range<u64>>,
+    references: &References,
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
-    let mut edits = Vec::new();
     let [check] = checks.values().collect::<Vec<_>>()[..] else {
         return Err("无法唯一定位捕获状态回调".into());
     };
@@ -231,23 +231,226 @@ pub fn capture(
         return Err("无法唯一定位捕获活动状态".into());
     };
     let step = progress.activity("准备捕获状态补丁");
-    let operands = flags.instruction().operands().collect::<Vec<_>>();
-    let bytes = assemble(Bits64, Mnemonic::AND, &operands, flags.ip())?
-        .bytes()
-        .to_vec();
-    if bytes.len() != flags.bytes().len() {
-        return Err("捕获状态指令长度与原指令不同".into());
+    let prologue = check.start + image.prologue(check)? as u64;
+    let mut code = Block::new(Bits64);
+    let labels = code.map_entries(&body);
+    for (i, op) in body.iter().enumerate() {
+        code.place(labels.label(i));
+        if op.ip() == prologue {
+            x86!(code; and ecx, 1;);
+        }
+        if op.ip() < prologue || op.instruction().mnemonic() != Mnemonic::NOP {
+            x64::emit(&mut code, &labels, op);
+        }
     }
-    let offset = image.offset(flags.ip())?;
-    edits.push(Edit {
-        range: offset..offset + bytes.len(),
-        bytes,
-    });
+    let mut edits = x64::reencode(image, check, &labels, code.encode(check.start)?)?;
+    let outputs = body
+        .iter()
+        .filter_map(|op| {
+            (op.instruction().mnemonic() == Mnemonic::OR
+                && op.instruction().memory_operand_index() == Some(0))
+            .then(|| op.memory())
+            .flatten()
+            .filter(|mem| mem.size == 1 && !matches!(mem.base, R::RSP | R::RBP))
+        })
+        .collect::<Vec<_>>();
+    let audio = outputs
+        .iter()
+        .map(|mem| mem.displacement)
+        .max()
+        .ok_or("找不到捕获结果字段")?;
+    if outputs.len() != 3
+        || !outputs
+            .iter()
+            .all(|mem| mem.base == outputs[0].base && mem.index == R::INVALID)
+        || !outputs.iter().any(|mem| mem.displacement == audio - 1)
+        || !outputs.iter().any(|mem| mem.displacement == audio - 2)
+    {
+        return Err("捕获结果字段不符合预期".into());
+    }
+    let mut stores = BTreeMap::new();
+    for caller in references.get(check.start).into_iter().flatten() {
+        for mut op in instructions(image, caller)? {
+            if op.instruction().mnemonic() == Mnemonic::MOV
+                && op.instruction().immediate(1) == Some(1)
+                && op.memory().is_some_and(|mem| {
+                    mem.size == 1
+                        && mem.displacement == audio
+                        && mem.index == R::INVALID
+                        && !matches!(mem.base, R::RSP | R::RBP | R::RIP)
+                })
+            {
+                op.edit(|inst| inst.set_operand(1, 0u8.into()))?;
+                let offset = image.offset(op.ip())?;
+                stores.insert(
+                    op.ip(),
+                    Edit {
+                        range: offset..offset + op.bytes().len(),
+                        bytes: op.bytes().to_vec(),
+                    },
+                );
+            }
+        }
+    }
+    let [(address, store)] = &stores.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("无法唯一定位录音活动写入".into());
+    };
+    edits.push(store.clone());
     step.finish(format!(
-        "捕获活动；RVA 0x{:08X}；TEST → AND",
+        "捕获状态；RVA 0x{:08X}；录音活动 0x{:08X}",
         flags.ip() - image.base(),
+        address - image.base(),
     ));
     Ok(edits)
+}
+
+pub fn session(
+    image: &Image<'_>,
+    symbols: &Symbols,
+    references: &References,
+    progress: &Progress,
+) -> Result<Vec<Edit>> {
+    let mut found = Vec::new();
+    for function in functions(super::SESSION, symbols, references).values() {
+        progress.check()?;
+        let body = instructions(image, function)?;
+        if !body
+            .iter()
+            .any(|op| op.instruction().immediate(1) == Some(0x400000088))
+        {
+            continue;
+        }
+        for [metric, call, test, branch] in body.array_windows() {
+            if metric.instruction().code() == Code::MOV_GPR32_IMM32
+                && metric.instruction().register(0) == Some(R::ECX)
+                && metric.instruction().immediate(1) == Some(0x1000)
+                && symbols[super::SESSION]
+                    .contains(&call.instruction().ip_relative_memory_address().unwrap_or(0))
+                && test.instruction().code() == Code::TEST_RM32_GPR32
+                && test.instruction().operands().eq([R::EAX.into(); 2])
+                && branch.instruction().mnemonic() == Mnemonic::JZ
+            {
+                let offset = image.offset(test.ip())?;
+                found.push(Edit {
+                    range: offset..offset + test.bytes().len(),
+                    bytes: vec![0x31, 0xc0],
+                });
+            }
+        }
+    }
+    let [edit] = found.as_slice() else {
+        return Err("无法唯一定位远程桌面检查".into());
+    };
+    if edit.range.len() != edit.bytes.len() {
+        return Err("远程桌面检查指令长度改变".into());
+    }
+    Ok(found)
+}
+
+pub fn window(
+    image: &Image<'_>,
+    symbols: &Symbols,
+    references: &References,
+    progress: &Progress,
+) -> Result<Vec<Edit>> {
+    let mut edits = Vec::new();
+    let mut main = 0;
+    let mut auxiliary = 0;
+    for function in functions(super::WINDOW, symbols, references).values() {
+        progress.check()?;
+        let body = instructions(image, function)?;
+        for (index, argument) in body.iter().enumerate() {
+            if argument.instruction().code() == Code::MOV_RM64_GPR64
+                && argument.instruction().register(1) == Some(R::RDX)
+                && let Some(register @ (R::RSI | R::RDI)) = argument.instruction().register(0)
+                && let Some([check, branch]) = body[index + 1..].windows(2).take(3).find(|pair| {
+                    pair[0].instruction().code() == Code::TEST_RM64_GPR64
+                        && pair[0].instruction().operands().eq([R::RDX.into(); 2])
+                        && pair[1].instruction().mnemonic() == Mnemonic::JZ
+                })
+                && body.iter().any(|op| {
+                    op.ip() == branch.instruction().near_branch_target().unwrap_or(0)
+                        && op.instruction().code() == Code::XOR_RM32_GPR32
+                        && op.instruction().operands().eq([R::EDX.into(); 2])
+                })
+            {
+                let offset = image.offset(argument.ip())?;
+                edits.push(Edit {
+                    range: offset..offset + argument.bytes().len(),
+                    bytes: vec![0x31, if register == R::RSI { 0xf6 } else { 0xff }, 0x90],
+                });
+                let offset = image.offset(check.ip())?;
+                edits.push(Edit {
+                    range: offset..offset + check.bytes().len(),
+                    bytes: vec![0x48, 0x31, 0xd2],
+                });
+                main += 1;
+            }
+        }
+        for [argument, call] in body.array_windows() {
+            if argument.instruction().code() == Code::MOV_GPR32_IMM32
+                && argument.instruction().register(0) == Some(R::EDX)
+                && argument.instruction().immediate(1) == Some(0x11)
+                && symbols[super::WINDOW]
+                    .contains(&call.instruction().ip_relative_memory_address().unwrap_or(0))
+            {
+                let offset = image.offset(argument.ip())?;
+                let mut bytes = vec![0x31, 0xd2];
+                bytes.resize(argument.bytes().len(), 0x90);
+                edits.push(Edit {
+                    range: offset..offset + bytes.len(),
+                    bytes,
+                });
+                auxiliary += 1;
+            }
+        }
+    }
+    if main != 1
+        || auxiliary != 1
+        || edits
+            .iter()
+            .any(|edit| edit.range.len() != edit.bytes.len())
+    {
+        return Err("无法唯一定位窗口捕获限制".into());
+    }
+    Ok(edits)
+}
+
+pub fn sharing(
+    image: &Image<'_>,
+    symbols: &Symbols,
+    references: &References,
+    progress: &Progress,
+) -> Result<Vec<Edit>> {
+    let mut found = Vec::new();
+    for function in functions(super::SHARING, symbols, references).values() {
+        progress.check()?;
+        let body = instructions(image, function)?;
+        for (index, call) in body.iter().enumerate() {
+            if call.instruction().flow().is_call()
+                && call
+                    .instruction()
+                    .ip_relative_memory_address()
+                    .is_some_and(|slot| symbols[super::SEND].contains(&slot))
+                && let Ok(selector) = argument(&body, index, R::RSI)
+                && selector
+                    .instruction()
+                    .ip_relative_memory_address()
+                    .is_some_and(|slot| symbols[super::SHARING].contains(&slot))
+            {
+                let offset = image.offset(call.ip())?;
+                let bytes = vec![0x90; call.bytes().len()];
+                found.push(Edit {
+                    range: offset..offset + bytes.len(),
+                    bytes,
+                });
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err("找不到窗口共享调用".into());
+    }
+    Ok(found)
 }
 
 fn slot(op: &Record) -> Option<(R, R, u8, i64)> {
