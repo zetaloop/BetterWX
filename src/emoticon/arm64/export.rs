@@ -42,7 +42,12 @@ pub(super) fn api(
             .calls(r)?
             .into_iter()
             .filter(|(_, t)| *t == cast)
-            .map(|(pc, _)| Ok((image.literal(r, pc, 1)?, image.literal(r, pc, 2)?)))
+            .map(|(pc, _)| {
+                let [Some(from), Some(to)] = arm64::literals(image, r, pc, [1, 2])? else {
+                    return Err("参数不是静态地址".into());
+                };
+                Ok((from, to))
+            })
             .collect()
     };
     let meta = named(INFO)?;

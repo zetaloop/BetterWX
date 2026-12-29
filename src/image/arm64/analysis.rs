@@ -400,13 +400,13 @@ fn trace(
     Ok(constants.finish())
 }
 
-pub(crate) fn literal(
+pub(crate) fn literals<const N: usize>(
     image: &Image<'_>,
     function: &Range<u64>,
     site: u64,
-    register: usize,
-) -> Result<u64> {
-    let mut value = None;
+    registers: [usize; N],
+) -> Result<[Option<u64>; N]> {
+    let mut addresses = [None; N];
     trace(
         image.memory(),
         &(function.start..site + 4),
@@ -415,11 +415,12 @@ pub(crate) fn literal(
         |_, _, _| Ok(()),
         |address, values| {
             if address == site {
-                value = values.get(register).filter(|v| v.pointer).map(|v| v.number);
+                addresses =
+                    registers.map(|r| values.get(r).filter(|v| v.pointer).map(|v| v.number));
             }
         },
     )?;
-    value.ok_or_else(|| "参数不是静态地址".into())
+    Ok(addresses)
 }
 
 pub(in crate::image) fn analyze(

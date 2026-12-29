@@ -134,8 +134,8 @@ impl Scan {
                 for (i, op) in body.iter().enumerate() {
                     if op.instruction().flow().kind == niceasm::FlowKind::DirectCall
                         && let Some(version) = arm64::value(&body, i, 0)
-                        && let [Ok(tree), Ok(names), Ok(data)] =
-                            [1, 2, 3].map(|p| image.literal(function, op.ip(), p))
+                        && let Ok([Some(tree), Some(names), Some(data)]) =
+                            arm64::literals(image, function, op.ip(), [1, 2, 3])
                     {
                         register(version, tree, names, data)?;
                     }

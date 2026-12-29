@@ -10,7 +10,8 @@ use super::{ExceptionSite, Image};
 use crate::{Result, feature::Edit};
 
 mod analysis;
-pub(super) use analysis::{Analysis, analyze, literal};
+pub(crate) use analysis::literals;
+pub(super) use analysis::{Analysis, analyze};
 
 pub trait Op {
     fn mnemonic(&self) -> Mnemonic;

@@ -512,7 +512,8 @@ impl<'a> Image<'a> {
                     .ok_or("找不到参数的调用指令")?;
                 x64::literal(&body, index, register)
             }
-            Architecture::Aarch64 => arm64::literal(self, function, site, parameter),
+            Architecture::Aarch64 => arm64::literals(self, function, site, [parameter])?[0]
+                .ok_or_else(|| "参数不是静态地址".into()),
             _ => Err("无法分析该架构的参数".into()),
         }
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::arm64::{Op, instructions};
+use crate::image::arm64::{Op, instructions, literals};
 use niceasm::{
     aarch64,
     aarch64::{Block, Mnemonic},
@@ -50,12 +50,12 @@ pub(super) fn original(image: &Image<'_>, f: &Range<u64>, atexit: u64) -> Result
         .iter()
         .filter(|op| op.call_target().is_some() || op.ip() == b[last].ip())
         .map(|op| {
-            (
+            Ok((
                 op.instruction().branch_target().unwrap(),
-                [0, 1, 2].map(|p| image.literal(f, op.ip(), p).ok()),
-            )
+                literals(image, f, op.ip(), [0, 1, 2])?,
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let mut epilogue = image
         .data(b[end].ip(), (b[last].ip() - b[end].ip()) as usize)?
         .to_vec();
