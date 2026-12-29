@@ -3,7 +3,7 @@ use std::{ffi::CStr, ops::Range};
 use crate::{
     Result,
     feature::Edit,
-    image::{Image, References, Symbols, functions, objc},
+    image::{Image, References, Symbols, functions, objc, unique},
 };
 
 mod action;
@@ -22,13 +22,6 @@ struct Origin {
     metadata: u64,
     get: u64,
     send: u64,
-}
-
-fn unique<T>(mut values: impl Iterator<Item = T>, name: &str) -> Result<T> {
-    values
-        .next()
-        .filter(|_| values.next().is_none())
-        .ok_or_else(|| format!("无法唯一定位{name}").into())
 }
 
 fn origin(image: &Image<'_>, imports: &Symbols) -> Result<Origin> {

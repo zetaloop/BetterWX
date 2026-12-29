@@ -14,7 +14,7 @@ pub(super) fn prepare(
     found: &Functions,
     progress: &Progress,
 ) -> Result<Vec<Edit>> {
-    let named = |k: &str| unique(found[k].values().cloned().collect(), k);
+    let named = |k: &str| unique(found[k].values().cloned(), k);
     let range = |t| -> Result<Range<u64>> {
         image
             .function(t)?
@@ -40,7 +40,7 @@ pub(super) fn prepare(
             tables_found.insert(t);
         }
     }
-    let table = unique(tables_found.into_iter().collect(), "复制菜单回调")?;
+    let table = unique(tables_found, "复制菜单回调")?;
     let actions = menu::menu_api(image, found, &file, table)?;
     let copied = image
         .calls(&copy)?
@@ -69,7 +69,7 @@ pub(super) fn prepare(
             }
         }
     }
-    let (schedule, worker, filename) = unique(candidates.into_iter().collect(), "资源复制任务")?;
+    let (schedule, worker, filename) = unique(candidates, "资源复制任务")?;
     let worker = range(worker)?;
     let api = export::api(image, refs, found, &worker)?;
     let shared = tail::tail(image, refs, &worker, filename)?;

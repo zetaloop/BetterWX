@@ -13,15 +13,12 @@ pub(super) fn menu_api(
     file: &Range<u64>,
     table: u64,
 ) -> Result<(u64, u64, u64)> {
-    let named = |k: &str| unique(found[k].values().cloned().collect(), k);
+    let named = |k: &str| unique(found[k].values().cloned(), k);
     let b = instructions(image, file)?;
     let append = unique(
-        b.iter()
-            .enumerate()
-            .filter_map(|(i, op)| {
-                (op.call_target().is_some() && value(&b, i, 1) == Some(0x3f0)).then_some(i)
-            })
-            .collect(),
+        b.iter().enumerate().filter_map(|(i, op)| {
+            (op.call_target().is_some() && value(&b, i, 1) == Some(0x3f0)).then_some(i)
+        }),
         "文件复制菜单",
     )?;
     let role = b[..append]
@@ -57,8 +54,7 @@ pub(super) fn menu_api(
             .calls(&raw)?
             .into_iter()
             .filter(|(_, t)| found[READ].contains_key(t))
-            .map(|(_, t)| t)
-            .collect(),
+            .map(|(_, t)| t),
         "缓存读取实现",
     )?;
     let rb = instructions(image, &image.function(reader)?.ok_or("缺少缓存读取")?)?;
@@ -73,8 +69,7 @@ pub(super) fn menu_api(
     let cache = unique(
         flags
             .into_iter()
-            .filter_map(|(t, v)| (v.len() == 2).then_some(t))
-            .collect(),
+            .filter_map(|(t, v)| (v.len() == 2).then_some(t)),
         "缓存路径查询",
     )?;
     let metadata = named(INFO)?;
@@ -100,11 +95,7 @@ pub(super) fn menu_api(
             }
         }
     }
-    Ok((
-        blocked,
-        text,
-        unique(paths.into_iter().collect(), "贴图本地缓存路径")?,
-    ))
+    Ok((blocked, text, unique(paths, "贴图本地缓存路径")?))
 }
 
 pub(super) fn menu(
@@ -126,8 +117,7 @@ pub(super) fn menu(
                     .data(*t, 4)
                     .is_ok_and(|data| data == 0xd65f03c0u32.to_le_bytes())
             })
-            .map(|(p, _)| idx(*p))
-            .collect(),
+            .map(|(p, _)| idx(*p)),
         "表情继承菜单",
     )?;
     let context = calls
@@ -182,37 +172,28 @@ pub(super) fn menu(
         calls
             .iter()
             .filter(|(p, _)| value(b, idx(*p), 1) == Some(0x3f9))
-            .map(|(p, _)| idx(*p))
-            .collect(),
+            .map(|(p, _)| idx(*p)),
         "添加到表情菜单",
     )?;
     let action = argument(b, append, 1)?;
     let role_slot = pointer(b, append, 3)?;
     let callback = pointer(b, append, 4)?;
     let role = unique(
-        b[..action]
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::MOV
-                    && w[1].memory() == Some(role_slot)
-                    && value(b, i + 1, 8) == Some(11))
-                .then_some(i)
-            })
-            .collect(),
+        b[..action].windows(2).enumerate().filter_map(|(i, w)| {
+            (w[0].mnemonic() == Mnemonic::MOV
+                && w[1].memory() == Some(role_slot)
+                && value(b, i + 1, 8) == Some(11))
+            .then_some(i)
+        }),
         "菜单角色",
     )?;
     let table_store = unique(
-        b[role..action]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, op)| {
-                (op.mnemonic() == Mnemonic::STP
-                    && op.memory() == Some(callback)
-                    && op.reg(0) == Some(8))
-                .then_some(i + role)
-            })
-            .collect(),
+        b[role..action].iter().enumerate().filter_map(|(i, op)| {
+            (op.mnemonic() == Mnemonic::STP
+                && op.memory() == Some(callback)
+                && op.reg(0) == Some(8))
+            .then_some(i + role)
+        }),
         "菜单点击回调对象",
     )?;
     let text = b[..role]

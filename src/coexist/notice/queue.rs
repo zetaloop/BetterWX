@@ -48,7 +48,7 @@ pub(super) fn prepare(
             candidates.push(f);
         }
     }
-    let f = unique(candidates.into_iter(), "系统通知提交回调")?;
+    let f = unique(candidates, "系统通知提交回调")?;
     let code = if arm {
         arm_queue(image, &f, origin, &ids, lookup)?
     } else {

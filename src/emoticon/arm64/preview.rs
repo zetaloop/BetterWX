@@ -19,8 +19,7 @@ pub(super) fn preview(
     let at = unique(
         b.iter()
             .enumerate()
-            .filter_map(|(i, op)| (op.call_target() == Some(loader)).then_some(i))
-            .collect(),
+            .filter_map(|(i, op)| (op.call_target() == Some(loader)).then_some(i)),
         "图片预览对象构造",
     )?;
     let (bind, binding) = b
@@ -30,27 +29,23 @@ pub(super) fn preview(
         .find_map(|(i, op)| Some((i, op.call_target()?)))
         .ok_or("找不到预览绑定")?;
     let ty = unique(
-        b[..at]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, op)| {
-                let t = op.call_target()?;
-                let r = image.function(t).ok()??;
-                let ib = instructions(image, &r).ok()?;
-                let mut fields = ib
-                    .iter()
-                    .take_while(|op| op.call_target().is_none())
-                    .filter_map(|op| {
-                        let slot = op.memory()?;
-                        (op.mnemonic() == Mnemonic::STR
-                            && op.word() >> 22 == 0x2e4
-                            && op.reg(0) == Some(1)
-                            && slot.base == 0)
-                            .then_some(slot.offset)
-                    });
-                Some((i, t, fields.next()?))
-            })
-            .collect(),
+        b[..at].iter().enumerate().filter_map(|(i, op)| {
+            let t = op.call_target()?;
+            let r = image.function(t).ok()??;
+            let ib = instructions(image, &r).ok()?;
+            let mut fields = ib
+                .iter()
+                .take_while(|op| op.call_target().is_none())
+                .filter_map(|op| {
+                    let slot = op.memory()?;
+                    (op.mnemonic() == Mnemonic::STR
+                        && op.word() >> 22 == 0x2e4
+                        && op.reg(0) == Some(1)
+                        && slot.base == 0)
+                        .then_some(slot.offset)
+                });
+            Some((i, t, fields.next()?))
+        }),
         "预览类型设置",
     )?;
     let (type_idx, type_fn, kind) = ty;
@@ -90,8 +85,8 @@ pub(super) fn preview(
             }
         }
     }
-    let setter = unique(setters.into_iter().collect(), "表情预览绑定")?;
-    let menu = unique(found[MENU].keys().copied().collect(), "贴图菜单")?;
+    let setter = unique(setters, "表情预览绑定")?;
+    let menu = unique(found[MENU].keys().copied(), "贴图菜单")?;
     let (vt, _) = table(image, menu, refs)?;
     let ctor = unique(
         refs.get(vt)
@@ -100,11 +95,10 @@ pub(super) fn preview(
             .filter(|r| found[CONSTRUCT].contains_key(&r.start))
             .map(|r| (r.start, r.clone()))
             .collect::<BTreeMap<_, _>>()
-            .into_values()
-            .collect(),
+            .into_values(),
         "贴图构造",
     )?;
-    let metadata = unique(found[INFO].keys().copied().collect(), "贴图信息")?;
+    let metadata = unique(found[INFO].keys().copied(), "贴图信息")?;
     let mut makers = BTreeSet::new();
     for (_, target) in image.calls(&ctor)? {
         if let Some(r) = image.function(target)?
@@ -114,7 +108,7 @@ pub(super) fn preview(
             makers.insert(target);
         }
     }
-    let info = unique(makers.into_iter().collect(), "消息贴图信息构造")?;
+    let info = unique(makers, "消息贴图信息构造")?;
     let (begin, msg) = b[..type_idx]
         .iter()
         .enumerate()
@@ -189,19 +183,15 @@ pub(super) fn preview(
     out.push(patch(image, b[at + 1].ip()..b[at + 3].ip(), Block::new())?);
     let item = b[bind - 1].register(1).ok_or("缺少预览条目寄存器")?;
     let cleanup = unique(
-        b.windows(2)
-            .enumerate()
-            .skip(bind)
-            .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::LDR
-                    && w[0]
-                        .memory()
-                        .is_some_and(|s| s.base == from.base && s.offset == from.offset + 8)
-                    && w[1].mnemonic() == Mnemonic::CBZ
-                    && w[0].reg(0) == w[1].reg(0))
-                .then_some(i)
-            })
-            .collect(),
+        b.windows(2).enumerate().skip(bind).filter_map(|(i, w)| {
+            (w[0].mnemonic() == Mnemonic::LDR
+                && w[0]
+                    .memory()
+                    .is_some_and(|s| s.base == from.base && s.offset == from.offset + 8)
+                && w[1].mnemonic() == Mnemonic::CBZ
+                && w[0].reg(0) == w[1].reg(0))
+            .then_some(i)
+        }),
         "已移动结果的清理",
     )?;
     let start = b[cleanup].ip();
@@ -240,7 +230,7 @@ pub(super) fn click(
     preview: &Range<u64>,
     delegate: &Range<u64>,
 ) -> Result<(Vec<Edit>, i64)> {
-    let named = |k: &str| unique(found[k].keys().copied().collect(), k);
+    let named = |k: &str| unique(found[k].keys().copied(), k);
     let (vt, _) = table(image, named(MENU)?, refs)?;
     let handler = named(CLICK)?;
     let (_, slot) = table(image, handler, refs)?;
@@ -261,12 +251,9 @@ pub(super) fn click(
     }];
     let db = instructions(image, delegate)?;
     let ref_button = unique(
-        db.windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].word() == 0x7100281f && w[1].word() & 0xff00001f == 0x54000000).then_some(i)
-            })
-            .collect(),
+        db.windows(2).enumerate().filter_map(|(i, w)| {
+            (w[0].word() == 0x7100281f && w[1].word() & 0xff00001f == 0x54000000).then_some(i)
+        }),
         "图片分派条件",
     )?;
     let first = db
@@ -282,8 +269,7 @@ pub(super) fn click(
     let kind = unique(
         code.iter()
             .filter(|op| op.mnemonic() == Mnemonic::LDR && op.reg(0) == Some(0))
-            .filter_map(|op| op.memory().filter(|s| s.base == 0).map(|s| s.offset))
-            .collect(),
+            .filter_map(|op| op.memory().filter(|s| s.base == 0).map(|s| s.offset)),
         "聊天项显示类型",
     )?;
     let accepted = db[ref_button + 1]
@@ -306,24 +292,19 @@ pub(super) fn click(
         slots(image, delegate.start, refs)?
             .into_iter()
             .map(|(_, s, _)| s)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "预览分派虚表位置",
     )?;
     let i = unique(
-        b.windows(4)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].memory().is_some_and(|s| s.offset == dispatch as i64)
-                    && w[0].mnemonic() == Mnemonic::LDR
-                    && w[3].mnemonic() == Mnemonic::BLR
-                    && w[0].register(0) == w[3].register(0)
-                    && w[1].mnemonic() == Mnemonic::MOV
-                    && w[1].reg(0) == Some(1))
-                .then_some(i + 3)
-            })
-            .collect(),
+        b.windows(4).enumerate().filter_map(|(i, w)| {
+            (w[0].memory().is_some_and(|s| s.offset == dispatch as i64)
+                && w[0].mnemonic() == Mnemonic::LDR
+                && w[3].mnemonic() == Mnemonic::BLR
+                && w[0].register(0) == w[3].register(0)
+                && w[1].mnemonic() == Mnemonic::MOV
+                && w[1].reg(0) == Some(1))
+            .then_some(i + 3)
+        }),
         "点击预览分派",
     )?;
     let this = b[i - 2].register(1).ok_or("聊天项接收者")?;
@@ -384,7 +365,7 @@ pub(super) fn click(
             drops.insert(t);
         }
     }
-    let drop = unique(drops.into_iter().collect(), "原生字符串析构")?;
+    let drop = unique(drops, "原生字符串析构")?;
     let ep = b[..i]
         .iter()
         .filter(|op| op.mnemonic() == Mnemonic::TBNZ)

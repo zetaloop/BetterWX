@@ -239,8 +239,7 @@ pub fn message(
             .iter()
             .enumerate()
             .filter(|(_, op)| op.call_target() == Some(found[SESSION].start))
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "撤回会话更新调用",
     )?;
     let server = unread[..session_call]
@@ -374,9 +373,7 @@ fn notice(
         body.iter()
             .filter_map(Op::call_target)
             .filter(|target| serialized.contains_key(target))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "撤回提示序列化函数",
     )?;
     let serialization = body
@@ -434,9 +431,7 @@ fn notice(
                     && window[2].instruction().mnemonic() == Mnemonic::JB
             })
             .filter_map(|window| window[0].memory().map(|m| m.displacement))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "撤回提示文字字段",
     )?;
 
@@ -476,7 +471,7 @@ fn notice(
             destructors.insert(target);
         }
     }
-    let destroy = unique(destructors.into_iter().collect(), "共享对象析构函数")?;
+    let destroy = unique(destructors, "共享对象析构函数")?;
     let mut index = body
         .iter()
         .position(|op| {
@@ -540,8 +535,7 @@ fn notice(
     let state = unique(
         states
             .iter()
-            .filter(|state| state.instruction > start && state.instruction <= range.end)
-            .collect(),
+            .filter(|state| state.instruction > start && state.instruction <= range.end),
         "提示清理后的异常状态",
     )?;
     if state.state < 0 {
@@ -636,7 +630,7 @@ fn replace(image: &Image<'_>, symbols: &Symbols, references: &References) -> Res
             }
         }
     }
-    unique(found.into_iter().collect(), "原生字符串替换函数")
+    unique(found, "原生字符串替换函数")
 }
 
 fn message_check(image: &Image<'_>, instructions: &[Record]) -> Result<u64> {
@@ -655,7 +649,7 @@ fn message_check(image: &Image<'_>, instructions: &[Record]) -> Result<u64> {
             found.insert(address);
         }
     }
-    unique(found.into_iter().collect(), "原生发送者判定")
+    unique(found, "原生发送者判定")
 }
 
 fn group_condition(instructions: &[Record], deletion: usize, messages: &[u64]) -> Result<usize> {
@@ -694,9 +688,7 @@ fn add_arguments(
     local: i64,
 ) -> Result<Edit> {
     let call = unique(
-        calls(instructions)
-            .filter(|op| op.instruction().near_branch_target() == Some(bridge))
-            .collect(),
+        calls(instructions).filter(|op| op.instruction().near_branch_target() == Some(bridge)),
         "提示入库参数包装调用",
     )?;
     let getter = calls(instructions)
@@ -785,8 +777,7 @@ fn empty_result(
                     && op.instruction().mnemonic() == Mnemonic::MOV
                     && op.instruction().register(1) == Some(R::RDX)
             })
-            .filter_map(|op| op.instruction().register(0))
-            .collect(),
+            .filter_map(|op| op.instruction().register(0)),
         "撤回输出寄存器",
     )?;
     let (flag, cleanup) = unique(
@@ -802,8 +793,7 @@ fn empty_result(
                     && window[1].memory().map(|m| m.base) == Some(tip.base)
                     && window[1].memory().map(|m| m.displacement) == Some(tip.offset)
             })
-            .map(|window| (&window[0], window[1].ip()))
-            .collect(),
+            .map(|window| (&window[0], window[1].ip())),
         "撤回提示的结果清理",
     )?;
     let branch = &instructions[success + 1];
@@ -874,9 +864,7 @@ fn summary(
     let instructions = x64::instructions(image, function)?;
     let compare = summary_check(&instructions, message.local)?;
     let notify = unique(
-        calls(&instructions)
-            .filter(|call| call.instruction().near_branch_target() == Some(update))
-            .collect(),
+        calls(&instructions).filter(|call| call.instruction().near_branch_target() == Some(update)),
         "撤回摘要的会话更新调用",
     )?;
     let session = instructions
@@ -901,17 +889,14 @@ fn summary(
         .and_then(|op| op.instruction().register(0))
         .ok_or("找不到会话服务对象")?;
     let continuation = unique(
-        instructions
-            .iter()
-            .filter(|op| {
-                op.ip() > notify.ip()
-                    && op.instruction().code() == Code::MOV_GPR64_RM64
-                    && op.instruction().register(0) == Some(receiver)
-                    && op.instruction().memory_operand_index() == Some(1)
-                    && op.memory().map(|m| m.base) == Some(source)
-                    && op.memory().map(|m| m.displacement) == Some(message.server)
-            })
-            .collect(),
+        instructions.iter().filter(|op| {
+            op.ip() > notify.ip()
+                && op.instruction().code() == Code::MOV_GPR64_RM64
+                && op.instruction().register(0) == Some(receiver)
+                && op.instruction().memory_operand_index() == Some(1)
+                && op.memory().map(|m| m.base) == Some(source)
+                && op.memory().map(|m| m.displacement) == Some(message.server)
+        }),
         "撤回群信息更新入口",
     )?;
     let removed = compare[2].end()..target(&compare[2])?;
@@ -1224,9 +1209,7 @@ fn view<'a>(
                         == window[1].memory().map(|m| m.displacement)
             })
             .filter_map(|window| window[0].memory().map(|m| m.displacement))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "界面消息本地编号",
     )?;
     let first_call = calls(instructions)
@@ -1241,8 +1224,7 @@ fn view<'a>(
                     && op.instruction().mnemonic() == Mnemonic::MOV
                     && op.instruction().register(1) == Some(R::RCX)
             })
-            .filter_map(|op| op.instruction().register(0))
-            .collect(),
+            .filter_map(|op| op.instruction().register(0)),
         "消息视图对象寄存器",
     )?;
     let cast = calls(&instructions[..comparisons[0].argument])
@@ -1266,7 +1248,7 @@ fn view<'a>(
             accessors.insert(function.start);
         }
     }
-    let accessor = unique(accessors.into_iter().collect(), "图片组消息访问函数")?;
+    let accessor = unique(accessors, "图片组消息访问函数")?;
     step.record(format!(
         "视图访问：call 0x{:08X} → call 0x{:08X}",
         cast - image.base(),

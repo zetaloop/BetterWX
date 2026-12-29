@@ -15,7 +15,7 @@ use crate::{
     image::{
         ExceptionSite, Image, References, Symbols,
         arm64::{self, Op},
-        functions,
+        functions, unique,
         x64::{self, Op as _},
     },
     progress::{Progress, Step},
@@ -28,14 +28,6 @@ pub(super) fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
             .map(|s| (s.file, format!("{PREFIX}{}\0", s.file).into_bytes())),
         progress,
     )
-}
-
-fn single<T>(items: impl IntoIterator<Item = T>, name: &str) -> Result<T> {
-    let mut items = items.into_iter();
-    match (items.next(), items.next()) {
-        (Some(value), None) => Ok(value),
-        _ => Err(format!("无法唯一定位{name}").into()),
-    }
 }
 
 struct Api {
@@ -53,7 +45,7 @@ impl Api {
         let (base, data) = image.section("__stubs")?;
         let stubs = base..base + data.len() as u64;
         let stub = |name: &str| {
-            single(
+            unique(
                 imports
                     .get(name)
                     .into_iter()
@@ -112,7 +104,7 @@ impl Api {
                 }
             }
         }
-        let (home, destructor) = single(paths, "声音主目录及路径析构函数")?;
+        let (home, destructor) = unique(paths, "声音主目录及路径析构函数")?;
         Ok(Self {
             home,
             destructor,
@@ -138,7 +130,7 @@ impl Player {
     fn locate(image: &Image<'_>, symbols: &Symbols, refs: &References) -> Result<Self> {
         let close = functions("lock_closing.wav", symbols, refs);
         let open = functions("lock_opening.wav", symbols, refs);
-        let lock = single(
+        let lock = unique(
             close.values().filter(|f| open.contains_key(&f.start)),
             "锁定与解锁声音入口",
         )?;
@@ -203,7 +195,7 @@ impl Player {
                 });
             }
         }
-        single(players, "WAV 数据读取函数")
+        unique(players, "WAV 数据读取函数")
     }
 
     // Both strings have the same destructor; their common landing pad ends in _Unwind_Resume.
@@ -307,7 +299,7 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     use x86::{Bitness::Bits64, Block};
     let b = x64::instructions(image, &player.function)?;
     let calls = |to| b.iter().filter(move |op| op.call_target() == Some(to));
-    let read = single(
+    let read = unique(
         calls(player.reader).filter(|i| player.sites[1].range.contains(&i.ip())),
         "声音文件读取调用",
     )?;
@@ -437,7 +429,7 @@ fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     use arm64::Slot;
     use niceasm::aarch64::{Block, Register};
     let b = arm64::instructions(image, &player.function)?;
-    let ix = single(
+    let ix = unique(
         b.iter()
             .enumerate()
             .filter(|(_, op)| {

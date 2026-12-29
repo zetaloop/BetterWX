@@ -15,21 +15,19 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
         .ok_or("找不到原生格式集合")?;
     let init = &body[start];
     let (copy, copy_target) = unique(
-        calls(&body)
-            .filter(|(i, _)| {
-                if *i <= start {
-                    return false;
-                }
-                let from = calls(&body[..*i]).next_back().map_or(start, |(j, _)| j + 1);
-                body[from..*i].iter().any(|op| {
-                    op.instruction().code() == Code::MOV_RM32_IMM32
-                        && op
-                            .memory()
-                            .is_some_and(|m| m.base == R::RSP && m.displacement == 0)
-                        && op.instruction().immediate(1) == Some(92)
-                })
+        calls(&body).filter(|(i, _)| {
+            if *i <= start {
+                return false;
+            }
+            let from = calls(&body[..*i]).next_back().map_or(start, |(j, _)| j + 1);
+            body[from..*i].iter().any(|op| {
+                op.instruction().code() == Code::MOV_RM32_IMM32
+                    && op
+                        .memory()
+                        .is_some_and(|m| m.base == R::RSP && m.displacement == 0)
+                    && op.instruction().immediate(1) == Some(92)
             })
-            .collect(),
+        }),
         "原生复制调用",
     )?;
     let shared = tail::shared(image, native, refs, &body, start, copy_target)?;
@@ -120,8 +118,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
                 i.instruction().mnemonic() == Mnemonic::LEA
                     && i.memory().map(|m| m.base) == Some(R::RDI)
             })
-            .filter_map(|i| i.memory().map(|m| m.displacement))
-            .collect(),
+            .filter_map(|i| i.memory().map(|m| m.displacement)),
         "任务消息位置",
     )?;
     let source = unique(
@@ -131,8 +128,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
                 i.instruction().mnemonic() == Mnemonic::ADD
                     && i.instruction().register(0) == Some(src)
             })
-            .filter_map(|op| Some(op.instruction().immediate(1)? as i64))
-            .collect(),
+            .filter_map(|op| Some(op.instruction().immediate(1)? as i64)),
         "源路径位置",
     )?;
     let head = body[zero..check]
@@ -172,8 +168,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
             .into_iter()
             .flatten()
             .copied()
-            .filter(|p| (base..base + sec.len() as u64).contains(p))
-            .collect(),
+            .filter(|p| (base..base + sec.len() as u64).contains(p)),
         "异常继续展开",
     )?;
 

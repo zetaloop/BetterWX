@@ -10,20 +10,16 @@ fn find_call(b: &[Record], target: u64) -> Result<usize> {
     unique(
         b.iter()
             .enumerate()
-            .filter_map(|(i, o)| (o.call_target() == Some(target)).then_some(i))
-            .collect(),
+            .filter_map(|(i, o)| (o.call_target() == Some(target)).then_some(i)),
         "贴图转换调用",
     )
 }
 pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
     let b = &instructions(image, f)?;
     let guard = unique(
-        b.windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].word() == 0x71000c3f && w[1].word() & 0xff00001f == 0x54000001).then_some(i)
-            })
-            .collect(),
+        b.windows(2).enumerate().filter_map(|(i, w)| {
+            (w[0].word() == 0x71000c3f && w[1].word() & 0xff00001f == 0x54000001).then_some(i)
+        }),
         "WXGF 编码类型",
     )?;
     let fail = b[guard + 1]
@@ -31,18 +27,15 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
         .branch_target()
         .ok_or("WXGF 拒绝分支")?;
     let init = unique(
-        b.windows(4)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::ADRP
-                    && w[1].mnemonic() == Mnemonic::LDR
-                    && w[2].mnemonic() == Mnemonic::STR
-                    && w[3].mnemonic() == Mnemonic::STR
-                    && w[2].memory().is_some_and(|s| s.base == 31 && s.offset == 0)
-                    && w[1].word() >> 22 == 0xf7)
-                    .then_some(i)
-            })
-            .collect(),
+        b.windows(4).enumerate().filter_map(|(i, w)| {
+            (w[0].mnemonic() == Mnemonic::ADRP
+                && w[1].mnemonic() == Mnemonic::LDR
+                && w[2].mnemonic() == Mnemonic::STR
+                && w[3].mnemonic() == Mnemonic::STR
+                && w[2].memory().is_some_and(|s| s.base == 31 && s.offset == 0)
+                && w[1].word() >> 22 == 0xf7)
+                .then_some(i)
+        }),
         "WXGF 选项初始化",
     )?;
     let retry = b
@@ -55,12 +48,9 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
         })
         .ok_or("找不到重试选项")?;
     let idx = unique(
-        b.iter()
-            .enumerate()
-            .filter_map(|(i, o)| {
-                (o.mnemonic() == Mnemonic::LDADDAL && o.word() >> 30 == 2).then_some(i)
-            })
-            .collect(),
+        b.iter().enumerate().filter_map(|(i, o)| {
+            (o.mnemonic() == Mnemonic::LDADDAL && o.word() >> 30 == 2).then_some(i)
+        }),
         "编码缓冲释放",
     )?;
     let start = idx - 3;
@@ -104,9 +94,7 @@ pub(super) fn encoder(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
                         ])
                     })
             })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<std::collections::BTreeSet<_>>(),
         "编码缓冲析构",
     )?;
     rewrite(image, f, b, |i, code, labels| {
@@ -149,8 +137,7 @@ pub(super) fn convert(image: &Image<'_>, f: &Range<u64>, encoder: u64) -> Result
             .ok_or("缺少目标路径")?]
             .iter()
             .filter(|i| i.mnemonic() == Mnemonic::MOV && i.reg(1) == Some(1))
-            .filter_map(|i| i.reg(0))
-            .collect(),
+            .filter_map(|i| i.reg(0)),
         "编码目标路径",
     )?;
     let mode = argument(b, call, 1)?;

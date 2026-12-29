@@ -6,7 +6,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, Query, References, Symbols, arm64, functions, x64},
+    image::{Image, Query, References, Symbols, arm64, functions, unique, x64},
     progress::Progress,
     xlog,
 };
@@ -37,13 +37,6 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
         &xlog::names(image, [SELECT, COPY, RANGE, MODEL, FILTER]),
         progress,
     )
-}
-
-fn unique<T>(mut items: impl Iterator<Item = T>, name: &str) -> Result<T> {
-    match (items.next(), items.next()) {
-        (Some(item), None) => Ok(item),
-        _ => Err(format!("无法唯一定位{name}").into()),
-    }
 }
 
 impl Analysis for Scan {
@@ -96,7 +89,7 @@ impl Analysis for Scan {
                 })
                 .collect()
         };
-        let check = unique(predicates.into_iter(), "单条勾选条件")?;
+        let check = unique(predicates, "单条勾选条件")?;
         let check = image.function(check)?.ok_or("找不到单条勾选函数")?;
         let copy = unique(methods(copy).values().cloned(), "复制所选消息")?;
         let filters = methods(FILTER);
@@ -120,7 +113,7 @@ impl Analysis for Scan {
                 }
             }
         }
-        let (site, filter) = unique(calls.into_iter(), "多选复制的消息筛选")?;
+        let (site, filter) = unique(calls, "多选复制的消息筛选")?;
         let ranges = methods(RANGE);
         let edits = match image.architecture() {
             Architecture::X86_64 => x86_edits(image, &check, ranges.values(), site, filter)?,
@@ -189,7 +182,7 @@ fn x86_edits<'a>(
             }
         }
     }
-    let limit = unique(limits.into_iter(), "范围选择上限")?;
+    let limit = unique(limits, "范围选择上限")?;
     let arg = if mac { R::EDX } else { R::R8D };
     let scope = image.function(site)?.ok_or("找不到复制调用")?;
     let body = x64::instructions(image, &scope)?;
@@ -329,7 +322,7 @@ fn arm_edits<'a>(
             }
         }
     }
-    let (limit, reg) = unique(limits.into_iter(), "范围选择上限")?;
+    let (limit, reg) = unique(limits, "范围选择上限")?;
     let mode = arm64::instructions(image, &(site - 4..site))?[0];
     if mode.movz() != Some((R::W1, 1)) {
         return Err("无法识别复制筛选模式".into());

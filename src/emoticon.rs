@@ -97,12 +97,13 @@ struct Native {
     image_copy: u64,
 }
 
-fn unique<T>(values: Vec<T>, name: &str) -> Result<T> {
-    let count = values.len();
-    let [value]: [T; 1] = values
-        .try_into()
-        .map_err(|_| format!("无法唯一定位{name}：找到 {count} 处"))?;
-    Ok(value)
+fn unique<T>(values: impl IntoIterator<Item = T>, name: &str) -> Result<T> {
+    let mut values = values.into_iter();
+    let first = values.next();
+    let count = usize::from(first.is_some()) + values.count();
+    first
+        .filter(|_| count == 1)
+        .ok_or_else(|| format!("无法唯一定位{name}：找到 {count} 处").into())
 }
 
 fn callers(references: &References, address: u64) -> Vec<Range<u64>> {
@@ -157,7 +158,7 @@ fn preview_route(
             }
         }
     }
-    let ((_, target), r) = unique(previews.into_iter().collect(), "消息预览构造")?;
+    let ((_, target), r) = unique(previews, "消息预览构造")?;
     Ok((delegate, r, target))
 }
 
@@ -260,8 +261,7 @@ fn table(image: &Image<'_>, method: u64, references: &References) -> Result<(u64
     unique(
         slots(image, method, references)?
             .into_iter()
-            .filter_map(|(table, slot, offset)| (offset == 0).then_some((table, slot)))
-            .collect(),
+            .filter_map(|(table, slot, offset)| (offset == 0).then_some((table, slot))),
         "消息视图虚函数表",
     )
 }

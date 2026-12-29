@@ -92,14 +92,10 @@ pub(super) fn tail(
         .ok_or("缺少复制文件命名")?
         + 1;
     let (call, target) = unique(
-        a.iter()
-            .enumerate()
-            .skip(i)
-            .filter_map(|(k, op)| {
-                let target = op.call_target()?;
-                (value(&a, k, 6) == Some(92) && value(&a, k, 2) == Some(7)).then_some((k, target))
-            })
-            .collect(),
+        a.iter().enumerate().skip(i).filter_map(|(k, op)| {
+            let target = op.call_target()?;
+            (value(&a, k, 6) == Some(92) && value(&a, k, 2) == Some(7)).then_some((k, target))
+        }),
         "普通复制操作",
     )?;
     let imports = image.imports()?;

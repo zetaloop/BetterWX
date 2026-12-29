@@ -23,7 +23,7 @@ pub(super) fn api(
     found: &Functions,
     worker: &Range<u64>,
 ) -> Result<Api> {
-    let named = |k: &str| unique(found[k].values().cloned().collect(), k);
+    let named = |k: &str| unique(found[k].values().cloned(), k);
     let imports = image.imports()?;
     let (stub, bytes) = image.section("__stubs")?;
     let stubs = stub..stub + bytes.len() as u64;
@@ -33,8 +33,7 @@ pub(super) fn api(
             .into_iter()
             .flatten()
             .copied()
-            .filter(|p| stubs.contains(p))
-            .collect(),
+            .filter(|p| stubs.contains(p)),
         "消息类型转换",
     )?;
     let types = |r: &Range<u64>| -> Result<BTreeSet<(u64, u64)>> {
@@ -58,15 +57,13 @@ pub(super) fn api(
         .map(|r| (r.start, r))
         .collect::<BTreeMap<_, _>>();
     let md5 = unique(
-        rs.into_values()
-            .filter_map(|r| {
-                let calls = image.calls(r).ok()?;
-                (calls.first()?.1 == cast
-                    && calls.iter().filter(|(_, t)| *t == cast).count() == typeset.len()
-                    && types(r).ok()? == typeset)
-                    .then_some(r.start)
-            })
-            .collect(),
+        rs.into_values().filter_map(|r| {
+            let calls = image.calls(r).ok()?;
+            (calls.first()?.1 == cast
+                && calls.iter().filter(|(_, t)| *t == cast).count() == typeset.len()
+                && types(r).ok()? == typeset)
+                .then_some(r.start)
+        }),
         "表情消息摘要",
     )?;
     let wrap = named(BUFFER)?;
@@ -76,8 +73,7 @@ pub(super) fn api(
         calls
             .iter()
             .filter(|(_, t)| found[READ].contains_key(t))
-            .copied()
-            .collect(),
+            .copied(),
         "表情管理器读取",
     )?;
     let offset = |pc| (pc - wrap.start) as usize / 4;
@@ -87,8 +83,7 @@ pub(super) fn api(
             .into_iter()
             .take_while(|(pc, _)| *pc < read_call.0)
             .filter(|(pc, _)| pointer(&b, offset(*pc), 8).is_ok_and(|s| s == keyslot))
-            .map(|(_, t)| t)
-            .collect(),
+            .map(|(_, t)| t),
         "缓存密钥",
     )?;
     let read = named(SYNC_READ)?.start;
@@ -110,7 +105,7 @@ pub(super) fn api(
             formats.insert(t);
         }
     }
-    let format = unique(formats.into_iter().collect(), "图片文件头识别")?;
+    let format = unique(formats, "图片文件头识别")?;
     let mut writes = BTreeSet::new();
     for r in found[WRITE].values() {
         let b = instructions(image, r)?;
@@ -133,7 +128,7 @@ pub(super) fn api(
             writes.insert(r.start);
         }
     }
-    let write = unique(writes.into_iter().collect(), "文件缓冲写入")?;
+    let write = unique(writes, "文件缓冲写入")?;
     let b = instructions(image, worker)?;
     let ret = b
         .iter()
@@ -146,8 +141,7 @@ pub(super) fn api(
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|p| stubs.contains(p))
-                .collect(),
+                .filter(|p| stubs.contains(p)),
             name,
         )
     };
@@ -169,8 +163,7 @@ pub(super) fn api(
             .calls(&convert)?
             .into_iter()
             .filter(|(pc, _)| value(&b, ((pc - convert.start) / 4) as usize, 1) == Some(3))
-            .map(|(_, t)| t)
-            .collect(),
+            .map(|(_, t)| t),
         "贴图编码器",
     )?;
     Ok(Api {
@@ -202,8 +195,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
         b[..index(*path)]
             .iter()
             .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
-            .filter_map(|op| op.register(0))
-            .collect(),
+            .filter_map(|op| op.register(0)),
         "复制任务保存对象",
     )?;
     let arg = b[crate::image::arm64::argument(&b, index(*path), 0)?];
@@ -232,8 +224,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
             .iter()
             .filter(|op| op.mnemonic() == Mnemonic::STP && op.reg(1) == Some(reg))
             .filter_map(|op| op.memory().filter(|s| s.base == 31))
-            .map(|s| s.offset)
-            .collect(),
+            .map(|s| s.offset),
         "复制结果临时所有者",
     )?;
     let release = b[result_end - 1]
@@ -260,8 +251,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
                         .iter()
                         .any(|op| op.memory().is_some_and(|s| s.base == 0 && s.offset == 8)))
                 .then_some(*t)
-            })
-            .collect(),
+            }),
         "复制结果原生析构",
     )?;
     let cleanup = b[begin].ip();
@@ -295,19 +285,16 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
 pub(super) fn filename(image: &Image<'_>, f: &Range<u64>) -> Result<Vec<Edit>> {
     let body = instructions(image, f)?;
     let i = unique(
-        body.windows(8)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[2].mnemonic() == Mnemonic::CMP
-                    && w[3].instruction().branch_target().is_some()
-                    && w[4].word() == 0xf1000d1f
-                    && w[5].word() & 0xff00001f == 0x54000000
-                    && w[6].word() == 0xf100ad1f
-                    && w[7].word() & 0xff00001f == 0x54000001
-                    && value(&body, i + 2, 9) == Some((6u64 << 32) | 48))
-                .then_some(i)
-            })
-            .collect(),
+        body.windows(8).enumerate().filter_map(|(i, w)| {
+            (w[2].mnemonic() == Mnemonic::CMP
+                && w[3].instruction().branch_target().is_some()
+                && w[4].word() == 0xf1000d1f
+                && w[5].word() & 0xff00001f == 0x54000000
+                && w[6].word() == 0xf100ad1f
+                && w[7].word() & 0xff00001f == 0x54000001
+                && value(&body, i + 2, 9) == Some((6u64 << 32) | 48))
+            .then_some(i)
+        }),
         "文件名消息分类",
     )?;
     let low = body[i].ip();
@@ -375,8 +362,7 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
         b[..first]
             .iter()
             .filter(|op| op.mnemonic() == Mnemonic::MOV && op.reg(1) == Some(0))
-            .filter_map(|op| op.register(0))
-            .collect(),
+            .filter_map(|op| op.register(0)),
         "剪贴板聊天项",
     )?;
     let (mark, flag) = b
@@ -389,18 +375,14 @@ pub(super) fn clipboard(image: &Image<'_>, f: &Range<u64>, kind: i64) -> Result<
         })
         .ok_or("缺少图片标记存储")?;
     let i = unique(
-        b[..mark]
-            .windows(6)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                (w[0].mnemonic() == Mnemonic::CBZ
-                    && w[3].mnemonic() == Mnemonic::LDADD
-                    && w[4].mnemonic() == Mnemonic::LDR
-                    && w[5].mnemonic() == Mnemonic::CBZ
-                    && w[0].instruction().branch_target() == w[5].instruction().branch_target())
-                .then_some(i)
-            })
-            .collect(),
+        b[..mark].windows(6).enumerate().filter_map(|(i, w)| {
+            (w[0].mnemonic() == Mnemonic::CBZ
+                && w[3].mnemonic() == Mnemonic::LDADD
+                && w[4].mnemonic() == Mnemonic::LDR
+                && w[5].mnemonic() == Mnemonic::CBZ
+                && w[0].instruction().branch_target() == w[5].instruction().branch_target())
+            .then_some(i)
+        }),
         "复制结果引用交接",
     )?;
     let source = b[i - 2].memory().ok_or("复制结果来源")?;
@@ -452,8 +434,7 @@ pub(super) fn worker(
             calls
                 .iter()
                 .filter(|(_, t)| *t == addr)
-                .map(|(pc, _)| index(*pc))
-                .collect(),
+                .map(|(pc, _)| index(*pc)),
             "复制资源调用",
         )
     };
@@ -468,8 +449,7 @@ pub(super) fn worker(
         calls
             .iter()
             .filter(|(pc, _)| *pc > b[name].ip() && value(&b, index(*pc), 6) == Some(92))
-            .map(|(pc, _)| index(*pc))
-            .collect(),
+            .map(|(pc, _)| index(*pc)),
         "复制源文件",
     )?;
     let buf = pointer(&b, native, 5)?;

@@ -6,7 +6,7 @@ use object::Architecture;
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, References, Symbols, functions},
+    image::{Image, References, Symbols, functions, unique},
     progress::Progress,
 };
 
@@ -104,13 +104,6 @@ impl Analysis for Scan {
     }
 }
 
-fn unique<T>(mut matches: impl Iterator<Item = T>) -> Result<T> {
-    match (matches.next(), matches.next()) {
-        (Some(result), None) => Ok(result),
-        _ => Err("无法唯一定位图片预览层的类型判断".into()),
-    }
-}
-
 // The layer accepts both images (0) and stickers (3); a declined item opens in the native viewer.
 fn x64(bytes: &[u8], start: u64) -> Result<(u64, Vec<u8>)> {
     use x86::{Bitness::Bits64, Code, Decoder, Instruction, Mnemonic, Operand, encode};
@@ -138,7 +131,7 @@ fn x64(bytes: &[u8], start: u64) -> Result<(u64, Vec<u8>)> {
             && target > next)
             .then_some((reject.ip(), target))
     });
-    let (address, target) = unique(matches)?;
+    let (address, target) = unique(matches, "图片预览层的类型判断")?;
     let jump = Instruction::new(Code::JMP_RELBRB, &[Operand::Branch(target)])?;
     Ok((address, encode(Bits64, &jump, address)?.bytes().to_vec()))
 }
@@ -182,7 +175,7 @@ fn arm64(bytes: &[u8], start: u64) -> Result<(u64, Vec<u8>)> {
             && branch.condition() == Some(Condition::Ne))
         .then_some((image.ip(), None))
     });
-    let (address, target) = unique(matches)?;
+    let (address, target) = unique(matches, "图片预览层的类型判断")?;
     let word = match target {
         Some(target) => assemble(Mnemonic::B, &[Operand::Address(target)], address)?,
         None => assemble(Mnemonic::NOP, &[], address)?,

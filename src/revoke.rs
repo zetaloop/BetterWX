@@ -8,7 +8,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{Image, Query, References, Symbols, functions, locate},
+    image::{Image, Query, References, Symbols, functions, locate, unique},
     progress::Progress,
     xlog,
 };
@@ -60,13 +60,6 @@ struct Scan {
     targets: BTreeSet<u64>,
     wrappers: BTreeMap<u64, BTreeSet<u64>>,
     plan: Option<x64::pe::Plan>,
-}
-
-fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
-    let [value]: [T; 1] = values
-        .try_into()
-        .map_err(|_| format!("无法唯一定位{description}"))?;
-    Ok(value)
 }
 
 fn cleanups(

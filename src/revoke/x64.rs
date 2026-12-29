@@ -78,7 +78,7 @@ fn wrapper(image: &Image<'_>, body: &[Record], target: u64) -> Result<u64> {
             found.insert(address);
         }
     }
-    unique(found.into_iter().collect(), "原生调用包装函数")
+    unique(found, "原生调用包装函数")
 }
 
 fn patch(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
@@ -131,21 +131,19 @@ fn parser(image: &Image<'_>, body: &[Record], tip: Slot, reg: R) -> Result<u64> 
             found.insert(address);
         }
     }
-    unique(found.into_iter().collect(), "原生消息内容解析函数")
+    unique(found, "原生消息内容解析函数")
 }
 
 fn summary_check(body: &[Record], local: i64) -> Result<&[Record; 3]> {
     unique(
-        body.array_windows()
-            .filter(|[load, cmp, jump]| {
-                load.instruction().code() == Code::MOV_GPR32_RM32
-                    && load.instruction().register(0) == Some(R::EAX)
-                    && cmp.instruction().code() == Code::CMP_GPR32_RM32
-                    && cmp.instruction().register(0) == Some(R::EAX)
-                    && cmp.memory().is_some_and(|m| m.displacement == local)
-                    && jump.instruction().mnemonic() == Mnemonic::JNBE
-            })
-            .collect(),
+        body.array_windows().filter(|[load, cmp, jump]| {
+            load.instruction().code() == Code::MOV_GPR32_RM32
+                && load.instruction().register(0) == Some(R::EAX)
+                && cmp.instruction().code() == Code::CMP_GPR32_RM32
+                && cmp.instruction().register(0) == Some(R::EAX)
+                && cmp.memory().is_some_and(|m| m.displacement == local)
+                && jump.instruction().mnemonic() == Mnemonic::JNBE
+        }),
         "撤回摘要的消息编号比较",
     )
 }

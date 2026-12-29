@@ -54,8 +54,8 @@ pub fn prepare(
             ordinary.push(index);
         }
     }
-    unique(managers.into_iter().collect(), "撤回消息管理器位置")?;
-    let original = unique(originals.into_iter().collect(), "撤回原消息位置")?;
+    unique(managers, "撤回消息管理器位置")?;
+    let original = unique(originals, "撤回原消息位置")?;
     let ordinary = unique(ordinary, "普通消息删除分支")?;
     let (added, tip, result) = root
         .iter()
@@ -94,8 +94,7 @@ pub fn prepare(
             .iter()
             .enumerate()
             .filter(|(_, op)| op.call_target() == Some(found[SESSION].start))
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "撤回会话更新调用",
     )?;
     let server = unread[argument(&unread, session, 2)?]
@@ -128,7 +127,7 @@ pub fn prepare(
             bridges.insert(target);
         }
     }
-    let bridge = unique(bridges.into_iter().collect(), "原生调用包装函数")?;
+    let bridge = unique(bridges, "原生调用包装函数")?;
     if !references
         .get(bridge)
         .ok_or("找不到入库包装函数的引用")?
@@ -141,29 +140,24 @@ pub fn prepare(
         .position(|op| op.call_target().is_some())
         .ok_or("撤回函数缺少调用")?;
     let output = unique(
-        root[..first_call]
-            .iter()
-            .filter_map(|op| {
-                (op.mnemonic() == Mnemonic::MOV
-                    && op.instruction().code() == Code::ORR_64_LOG_SHIFT
-                    && op.reg(1) == Some(8))
-                .then_some(op.register(0)?)
-            })
-            .collect(),
+        root[..first_call].iter().filter_map(|op| {
+            (op.mnemonic() == Mnemonic::MOV
+                && op.instruction().code() == Code::ORR_64_LOG_SHIFT
+                && op.reg(1) == Some(8))
+            .then_some(op.register(0)?)
+        }),
         "撤回输出寄存器",
     )?;
     let (flag, cleanup) = unique(
-        (success..root.len() - 1)
-            .filter_map(|index| {
-                let op = root[index];
-                let slot = op.memory()?;
-                (op.mnemonic() == Mnemonic::STRB
-                    && slot.base == output.number()
-                    && pointer(&root, index + 2, 0).is_ok_and(|slot| slot == tip)
-                    && root[index + 1].reg(0) == Some(0))
-                .then_some((slot.offset, root[index + 1].ip()))
-            })
-            .collect(),
+        (success..root.len() - 1).filter_map(|index| {
+            let op = root[index];
+            let slot = op.memory()?;
+            (op.mnemonic() == Mnemonic::STRB
+                && slot.base == output.number()
+                && pointer(&root, index + 2, 0).is_ok_and(|slot| slot == tip)
+                && root[index + 1].reg(0) == Some(0))
+            .then_some((slot.offset, root[index + 1].ip()))
+        }),
         "撤回提示结果清理",
     )?;
     let start = root[success]
@@ -220,9 +214,7 @@ pub fn prepare(
         root.iter()
             .filter_map(Op::call_target)
             .filter(|target| serializers.contains_key(target))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "撤回提示序列化函数",
     )?;
     let serialized = root
@@ -262,8 +254,7 @@ pub fn prepare(
                 op.mnemonic() == Mnemonic::CBZ
                     && op.instruction().branch_target() == Some(root[nil].ip())
             })
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "图片组信息继承条件",
     )?;
     let group = root[guard - 1];
@@ -290,8 +281,7 @@ pub fn prepare(
         caller
             .iter()
             .enumerate()
-            .filter_map(|(i, o)| (o.call_target() == Some(bridge)).then_some(i))
-            .collect(),
+            .filter_map(|(i, o)| (o.call_target() == Some(bridge)).then_some(i)),
         "撤回入库调用",
     )?;
     for (original, new) in [(1, 2), (2, 1)] {
@@ -331,19 +321,16 @@ pub fn prepare(
     let parser = parser(image, &root[..serialized], tip)?;
     let serialized_body = instructions(image, &serializers[&serializer])?;
     let field = unique(
-        serialized_body
-            .iter()
-            .filter_map(|op| {
-                let slot = op.adjustment()?;
-                (op.mnemonic() == Mnemonic::ADD
-                    && op.register(0) == Some(Register::X1)
-                    && !matches!(slot.base, 29 | 31)
-                    && serialized_body.iter().any(|load| {
-                        load.mnemonic() == Mnemonic::LDRSB && load.memory() == Some(slot.add(23))
-                    }))
-                .then_some(u32::try_from(slot.offset).ok()?)
-            })
-            .collect(),
+        serialized_body.iter().filter_map(|op| {
+            let slot = op.adjustment()?;
+            (op.mnemonic() == Mnemonic::ADD
+                && op.register(0) == Some(Register::X1)
+                && !matches!(slot.base, 29 | 31)
+                && serialized_body.iter().any(|load| {
+                    load.mnemonic() == Mnemonic::LDRSB && load.memory() == Some(slot.add(23))
+                }))
+            .then_some(u32::try_from(slot.offset).ok()?)
+        }),
         "撤回提示文字字段",
     )?;
     let gate = code.here();
@@ -465,7 +452,7 @@ fn sender(image: &Image<'_>, function: &Range<u64>) -> Result<u64> {
             }
         }
     }
-    unique(found.into_iter().collect(), "原生发送者判定")
+    unique(found, "原生发送者判定")
 }
 
 fn parser(image: &Image<'_>, code: &[Record], tip: Slot) -> Result<u64> {
@@ -489,7 +476,7 @@ fn parser(image: &Image<'_>, code: &[Record], tip: Slot) -> Result<u64> {
             found.insert(target);
         }
     }
-    unique(found.into_iter().collect(), "原生消息内容解析函数")
+    unique(found, "原生消息内容解析函数")
 }
 
 fn receiver(body: &[Record], parameter: u8) -> Result<Register> {
@@ -498,15 +485,12 @@ fn receiver(body: &[Record], parameter: u8) -> Result<Register> {
         .position(|op| op.call_target().is_some())
         .ok_or("函数缺少调用")?;
     unique(
-        body[..first]
-            .iter()
-            .filter_map(|op| {
-                (op.mnemonic() == Mnemonic::MOV
-                    && op.instruction().code() == Code::ORR_64_LOG_SHIFT
-                    && op.reg(1) == Some(parameter))
-                .then_some(op.register(0)?)
-            })
-            .collect(),
+        body[..first].iter().filter_map(|op| {
+            (op.mnemonic() == Mnemonic::MOV
+                && op.instruction().code() == Code::ORR_64_LOG_SHIFT
+                && op.reg(1) == Some(parameter))
+            .then_some(op.register(0)?)
+        }),
         "原生对象寄存器",
     )
 }
@@ -520,48 +504,43 @@ fn summary(
 ) -> Result<Vec<Edit>> {
     let body = instructions(image, function)?;
     let compare = unique(
-        body.windows(4)
-            .filter(|part| {
-                part[0].mnemonic() == Mnemonic::LDR
-                    && part[1].mnemonic() == Mnemonic::LDR
-                    && part[0]
-                        .register(0)
-                        .is_some_and(|r| r.class() == RegisterClass::W)
-                    && part[1]
-                        .memory()
-                        .is_some_and(|slot| slot.offset == message.local)
-                    && part[2].mnemonic() == Mnemonic::CMP
-                    && part[2].register(0) == part[0].register(0)
-                    && part[2].register(1) == part[1].register(0)
-                    && part[3].condition() == Some(Condition::Hi)
-            })
-            .collect(),
+        body.windows(4).filter(|part| {
+            part[0].mnemonic() == Mnemonic::LDR
+                && part[1].mnemonic() == Mnemonic::LDR
+                && part[0]
+                    .register(0)
+                    .is_some_and(|r| r.class() == RegisterClass::W)
+                && part[1]
+                    .memory()
+                    .is_some_and(|slot| slot.offset == message.local)
+                && part[2].mnemonic() == Mnemonic::CMP
+                && part[2].register(0) == part[0].register(0)
+                && part[2].register(1) == part[1].register(0)
+                && part[3].condition() == Some(Condition::Hi)
+        }),
         "撤回摘要的消息编号比较",
     )?;
     let notify = unique(
         body.iter()
             .enumerate()
             .filter(|(_, op)| op.call_target() == Some(update))
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "撤回摘要的会话更新调用",
     )?;
     let session = pointer(&body, notify, 1)?;
     let receiver = receiver(&body, 0)?;
     let incoming = compare[1].memory().ok_or("找不到撤回消息对象")?.base;
     let continuation = unique(
-        body.iter()
-            .filter(|op| {
-                op.ip() > body[notify].ip()
-                    && op.mnemonic() == Mnemonic::LDR
-                    && op.register(0) == Some(receiver)
-                    && op.memory()
-                        == Some(Slot {
-                            base: incoming,
-                            offset: message.server,
-                        })
-            })
-            .collect(),
+        body.iter().filter(|op| {
+            op.ip() > body[notify].ip()
+                && op.mnemonic() == Mnemonic::LDR
+                && op.register(0) == Some(receiver)
+                && op.memory()
+                    == Some(Slot {
+                        base: incoming,
+                        offset: message.server,
+                    })
+        }),
         "撤回群信息更新入口",
     )?;
     let end = compare[3]
@@ -693,9 +672,7 @@ fn view(
                     && part[2].register(1) == part[1].register(0)
             })
             .filter_map(|part| part[0].memory().map(|slot| slot.offset))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "界面消息本地编号",
     )?;
     let cast = body[..first.call]
@@ -751,7 +728,7 @@ fn view(
             accessors.insert(candidate.start);
         }
     }
-    let accessor = unique(accessors.into_iter().collect(), "图片组消息访问函数")?;
+    let accessor = unique(accessors, "图片组消息访问函数")?;
     let receiver = receiver(&body, 0)?;
     let sites = image.exception_sites(function.start)?;
     let mut edits = Vec::new();

@@ -139,14 +139,10 @@ impl Constructor {
             .branch_target()
             .ok_or("找不到结果内存分配目标")?;
         let call = unique(
-            body[..before]
-                .iter()
-                .enumerate()
-                .filter_map(|(index, op)| {
-                    (op.call_target() == Some(allocation) && value(body, index, 0) == Some(size))
-                        .then_some(index)
-                })
-                .collect(),
+            body[..before].iter().enumerate().filter_map(|(index, op)| {
+                (op.call_target() == Some(allocation) && value(body, index, 0) == Some(size))
+                    .then_some(index)
+            }),
             "内联下载结果构造",
         )?;
         let start = (0..call)
@@ -177,8 +173,7 @@ impl Constructor {
                             .register(1)
                             .is_some_and(|register| register.number() == slot.base)
                 })
-                .filter_map(|op| op.register(0))
-                .collect(),
+                .filter_map(|op| op.register(0)),
             "下载结果成员地址",
         )?;
         let end = (call + 1..before)
@@ -302,25 +297,22 @@ fn download_all(
     let future = pointer(&body, call, 8)?;
     let destination = body[argument(&body, awaited, 8)?];
     let (check, decision) = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                if index == 0
-                    || op.mnemonic() != Mnemonic::ORR
-                    || !op
-                        .register(0)
-                        .is_some_and(|r| r.class() == RegisterClass::W)
-                    || body[index - 1].mnemonic() != Mnemonic::LDP
-                {
-                    return None;
-                }
-                let decision = (index + 1..body.len())
-                    .find(|&index| body[index].instruction().flow().kind != FlowKind::Next)?;
-                (body[decision].mnemonic() == Mnemonic::CBNZ
-                    && body[decision].register(0) == op.register(0))
-                .then_some((index, decision))
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            if index == 0
+                || op.mnemonic() != Mnemonic::ORR
+                || !op
+                    .register(0)
+                    .is_some_and(|r| r.class() == RegisterClass::W)
+                || body[index - 1].mnemonic() != Mnemonic::LDP
+            {
+                return None;
+            }
+            let decision = (index + 1..body.len())
+                .find(|&index| body[index].instruction().flow().kind != FlowKind::Next)?;
+            (body[decision].mnemonic() == Mnemonic::CBNZ
+                && body[decision].register(0) == op.register(0))
+            .then_some((index, decision))
+        }),
         "完整资源下载的完成条件",
     )?;
     let constructor = Constructor::find(image, &body, call, result)?;
@@ -394,15 +386,12 @@ fn download_all(
 fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let body = instructions(image, function)?;
     let check = unique(
-        body.windows(2)
-            .enumerate()
-            .filter_map(|(index, ops)| {
-                (ops[0].mnemonic() == Mnemonic::CMP
-                    && ops[0].instruction().preferred().operand(1) == Some(Operand::Immediate(400))
-                    && ops[1].condition() == Some(Condition::Ne))
-                .then_some(index)
-            })
-            .collect(),
+        body.windows(2).enumerate().filter_map(|(index, ops)| {
+            (ops[0].mnemonic() == Mnemonic::CMP
+                && ops[0].instruction().preferred().operand(1) == Some(Operand::Immediate(400))
+                && ops[1].condition() == Some(Condition::Ne))
+            .then_some(index)
+        }),
         "后台下载的本地文件检查",
     )?;
     let priority = body[check].register(0).ok_or("找不到后台下载优先级")?;
@@ -411,17 +400,14 @@ fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
         .branch_target()
         .ok_or("找不到本地检查分支")?;
     let assigned = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.ip() > body[check].ip()
-                    && op.ip() < target
-                    && op.mnemonic() == Mnemonic::MOV
-                    && op.register(0) == Some(priority)
-                    && value(&body, index + 1, priority.number()) == Some(400))
-                .then_some(*op)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            (op.ip() > body[check].ip()
+                && op.ip() < target
+                && op.mnemonic() == Mnemonic::MOV
+                && op.register(0) == Some(priority)
+                && value(&body, index + 1, priority.number()) == Some(400))
+            .then_some(*op)
+        }),
         "后台下载优先级赋值",
     )?;
     let start = body[check].ip();
@@ -438,8 +424,7 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let call = unique(
         body.iter()
             .enumerate()
-            .filter_map(|(index, op)| op.call_target().map(|_| index))
-            .collect(),
+            .filter_map(|(index, op)| op.call_target().map(|_| index)),
         "待下载任务的集合插入",
     )?;
     let saved: Vec<_> = body[..call]
@@ -468,15 +453,12 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
         .ok_or("找不到任务集合参数保存")?
         .1;
     let check = unique(
-        body.windows(2)
-            .enumerate()
-            .filter_map(|(index, ops)| {
-                (ops[0].mnemonic() == Mnemonic::CMP
-                    && ops[0].reg(1) == Some(2)
-                    && ops[1].condition() == Some(Condition::Ne))
-                .then_some(index)
-            })
-            .collect(),
+        body.windows(2).enumerate().filter_map(|(index, ops)| {
+            (ops[0].mnemonic() == Mnemonic::CMP
+                && ops[0].reg(1) == Some(2)
+                && ops[1].condition() == Some(Condition::Ne))
+            .then_some(index)
+        }),
         "任务查询的优先级条件",
     )?;
     let field = body[check].register(0).ok_or("找不到任务优先级")?;
@@ -532,35 +514,30 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
 fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let body = instructions(image, function)?;
     let query = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.call_target().is_some() && value(&body, index, 2) == Some(400)).then_some(index)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            (op.call_target().is_some() && value(&body, index, 2) == Some(400)).then_some(index)
+        }),
         "待下载任务查询",
     )?;
     let mut edits = vec![immediate(image, body[argument(&body, query, 2)?], 0)?];
     let size = unique(
-        body.windows(3)
-            .filter_map(|ops| {
-                (ops[0].mnemonic() == Mnemonic::LDR
-                    && ops[0]
-                        .register(0)
-                        .is_some_and(|r| r.class() == RegisterClass::W)
-                    && ops[0]
-                        .memory()
-                        .is_some_and(|slot| !matches!(slot.base, 29 | 31))
-                    && ops[1].mnemonic() == Mnemonic::CMP
-                    && ops[1].reg(0) == ops[0].reg(0)
-                    && ops[2].condition() == Some(Condition::Lt)
-                    && ops[2]
-                        .instruction()
-                        .branch_target()
-                        .is_some_and(|target| target < ops[0].ip()))
-                .then_some(ops[2])
-            })
-            .collect(),
+        body.windows(3).filter_map(|ops| {
+            (ops[0].mnemonic() == Mnemonic::LDR
+                && ops[0]
+                    .register(0)
+                    .is_some_and(|r| r.class() == RegisterClass::W)
+                && ops[0]
+                    .memory()
+                    .is_some_and(|slot| !matches!(slot.base, 29 | 31))
+                && ops[1].mnemonic() == Mnemonic::CMP
+                && ops[1].reg(0) == ops[0].reg(0)
+                && ops[2].condition() == Some(Condition::Lt)
+                && ops[2]
+                    .instruction()
+                    .branch_target()
+                    .is_some_and(|target| target < ops[0].ip()))
+            .then_some(ops[2])
+        }),
         "待下载任务大小条件",
     )?;
     edits.push(patch(image, size.ip()..size.ip() + 4, Block::new())?);
@@ -599,8 +576,7 @@ fn virtual_call(body: &[Record], offset: i64) -> Result<usize> {
                     + (1..4)
                         .find(|&next| ops[next].mnemonic() == Mnemonic::BLR)
                         .expect("call")
-            })
-            .collect(),
+            }),
         "下载任务虚方法调用",
     )
 }
@@ -635,7 +611,7 @@ fn restore(
         }
         defaults.insert(checker);
     }
-    let base = unique(defaults.into_iter().collect(), "下载任务默认检查")?;
+    let base = unique(defaults, "下载任务默认检查")?;
     let resume = instructions(image, &found[RESUME])?;
     let check = virtual_call(&resume, 0x70)?;
     let method = resume[check]
@@ -689,8 +665,7 @@ fn restore(
         let started = unique(
             calls(&body, found[NOTIFY].start)
                 .into_iter()
-                .filter(|&index| value(&body, index, 2) == Some(1))
-                .collect(),
+                .filter(|&index| value(&body, index, 2) == Some(1)),
             "下载开始通知",
         )?;
         let begin = (0..started)
@@ -772,15 +747,11 @@ fn restore(
 pub fn prepare(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<Edit>> {
     let received = instructions(image, &found[IMAGE])?;
     let download = unique(
-        received
-            .iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                let target = op.call_target()?;
-                (value(&received, index, 2) == Some(2) && value(&received, index, 3).is_none())
-                    .then_some(target)
-            })
-            .collect(),
+        received.iter().enumerate().filter_map(|(index, op)| {
+            let target = op.call_target()?;
+            (value(&received, index, 2) == Some(2) && value(&received, index, 3).is_none())
+                .then_some(target)
+        }),
         "收件下载协程",
     )?;
     let mut edits = receive(image, &received, download, found[ALL].start)?;
@@ -801,7 +772,7 @@ pub fn prepare(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<
             helpers.insert(target, body);
         }
     }
-    let video = unique(helpers.into_values().collect(), "视频收件预下载函数")?;
+    let video = unique(helpers.into_values(), "视频收件预下载函数")?;
     edits.extend(receive(image, &video, download, found[ALL].start)?);
     let body = instructions(image, &found[DOWNLOAD])?;
     let result = unique(
@@ -812,9 +783,7 @@ pub fn prepare(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<
                 (value(&body, index, 1) == Some(5500) && value(&body, index, 2) == Some(1))
                     .then_some(target)
             })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "下载结果构造函数",
     )?;
     edits.extend(download_all(
@@ -828,15 +797,12 @@ pub fn prepare(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<
     edits.extend(save(image, &found[SAVE])?);
     let load = instructions(image, &found[LOAD])?;
     let priority = unique(
-        load.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.mnemonic() == Mnemonic::MOV
-                    && op.reg(0) == Some(3)
-                    && value(&load, index + 1, 3) == Some(400))
-                .then_some(*op)
-            })
-            .collect(),
+        load.iter().enumerate().filter_map(|(index, op)| {
+            (op.mnemonic() == Mnemonic::MOV
+                && op.reg(0) == Some(3)
+                && value(&load, index + 1, 3) == Some(400))
+            .then_some(*op)
+        }),
         "下载恢复优先级",
     )?;
     edits.push(immediate(image, priority, 300)?);

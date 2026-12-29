@@ -15,7 +15,7 @@ use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{
-        Image, References, Symbols, functions,
+        Image, References, Symbols, functions, unique,
         x64::{self, Op},
     },
     progress::Progress,
@@ -172,13 +172,6 @@ impl Constants {
     }
 }
 
-fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
-    let [value]: [T; 1] = values
-        .try_into()
-        .map_err(|_| format!("无法唯一定位{description}"))?;
-    Ok(value)
-}
-
 fn wide(value: &str) -> Vec<u8> {
     value
         .encode_utf16()
@@ -272,12 +265,10 @@ fn native(
     })?;
     let string_body = body(image, string)?;
     let loader = unique(
-        x64::calls(&string_body)
-            .filter_map(|(index, target)| {
-                let address = x64::literal(&string_body, index, R::RCX).ok()?;
-                symbols[STRING].contains(&address).then_some(target)
-            })
-            .collect(),
+        x64::calls(&string_body).filter_map(|(index, target)| {
+            let address = x64::literal(&string_body, index, R::RCX).ok()?;
+            symbols[STRING].contains(&address).then_some(target)
+        }),
         "HSTRING API 加载函数",
     )?;
     let delete_string = strings(image, symbols, refs, STRING_DELETE, |instructions| {
@@ -312,7 +303,7 @@ fn native(
             allocators.insert(target);
         }
     }
-    let allocate = unique(allocators.into_iter().collect(), "原生对象分配函数")?;
+    let allocate = unique(allocators, "原生对象分配函数")?;
 
     let deleted = x64::instructions(image, &found[DELETED])?;
     let mut bindings = Vec::new();
@@ -334,18 +325,15 @@ fn native(
     let post = unique(posts, "GUI 任务队列")?;
     let publish = body(image, publish)?;
     let subject = unique(
-        publish
-            .array_windows()
-            .filter_map(|[first, second]| {
-                let m = second.memory()?;
-                ([first, second].into_iter().all(|op| {
-                    op.instruction().code() == Code::MOV_GPR64_RM64
-                        && op.instruction().register(0) == Some(R::RAX)
-                }) && m.base == R::RAX
-                    && m.displacement > 16)
-                    .then_some(m.displacement)
-            })
-            .collect(),
+        publish.array_windows().filter_map(|[first, second]| {
+            let m = second.memory()?;
+            ([first, second].into_iter().all(|op| {
+                op.instruction().code() == Code::MOV_GPR64_RM64
+                    && op.instruction().register(0) == Some(R::RAX)
+            }) && m.base == R::RAX
+                && m.displacement > 16)
+                .then_some(m.displacement)
+        }),
         "会话清空事件",
     )?;
     let subscriptions = x64::instructions(image, &found[MESSAGES])?;
@@ -433,8 +421,7 @@ fn native(
                     && test.instruction().register(0) == Some(R::EAX)
                     && set.instruction().mnemonic() == Mnemonic::SETZ)
                     .then_some(op.call_target()?)
-            })
-            .collect(),
+            }),
         "会话名称比较函数",
     )?;
     let summary_calls = calls(&x64::instructions(image, &found[SUMMARY])?);
@@ -470,7 +457,7 @@ fn native(
     delegate.dedup();
     let delegate = unique(delegate, "WinRT 事件委托")?;
     let destructor = body(image, pointed(image, delegate + 32)?)?;
-    let free = unique(calls(&destructor).into_iter().collect(), "原生对象释放函数")?;
+    let free = unique(calls(&destructor), "原生对象释放函数")?;
     let module = unique(
         body(image, pointed(image, delegate + 16)?)?
             .iter()
@@ -478,8 +465,7 @@ fn native(
                 let i = op.instruction();
                 (i.code() == Code::MOV_GPR64_RM64 && i.register(0) == Some(R::RCX))
                     .then_some(i.ip_relative_memory_address()?)
-            })
-            .collect(),
+            }),
         "WinRT 模块引用",
     )?;
     let task = x64::instructions(image, &found[TASK])?;
@@ -516,18 +502,15 @@ fn native(
             locations.insert((target, source));
         }
     }
-    let (location, source) = unique(locations.into_iter().collect(), "任务来源信息")?;
+    let (location, source) = unique(locations, "任务来源信息")?;
     let timer = x64::instructions(image, &found[TIMER])?;
     let state = unique(
-        timer
-            .iter()
-            .filter_map(|op| {
-                let i = op.instruction();
-                let mem = op.memory()?;
-                (i.code() == Code::CMP_RM64_IMMB && mem.base == R::RCX && i.immediate(1) == Some(0))
-                    .then_some(mem.displacement)
-            })
-            .collect(),
+        timer.iter().filter_map(|op| {
+            let i = op.instruction();
+            let mem = op.memory()?;
+            (i.code() == Code::CMP_RM64_IMMB && mem.base == R::RCX && i.immediate(1) == Some(0))
+                .then_some(mem.displacement)
+        }),
         "通知组件状态字段",
     )?;
     let mut sessions = BTreeSet::new();
@@ -554,8 +537,8 @@ fn native(
             sessions.insert(left.displacement);
         }
     }
-    let sessions = unique(sessions.into_iter().collect(), "未读会话列表")?;
-    let exposed = unique(exposed.into_iter().collect(), "会话提醒状态")?;
+    let sessions = unique(sessions, "未读会话列表")?;
+    let exposed = unique(exposed, "会话提醒状态")?;
     let mut titles = BTreeSet::new();
     for method in methods(image, &window, 3)?.into_values() {
         for setter in calls(&body(image, method)?) {
@@ -575,34 +558,29 @@ fn native(
             }
         }
     }
-    let title = unique(titles.into_iter().collect(), "通知会话名称")?;
+    let title = unique(titles, "通知会话名称")?;
     let paths = x64::instructions(image, &found[PATHS])?;
     let path = unique(
-        x64::calls(&paths)
-            .filter_map(|(index, target)| {
-                paths[..index]
-                    .iter()
-                    .rev()
-                    .take_while(|op| op.call_target().is_none())
-                    .any(|op| {
-                        let i = op.instruction();
-                        i.code() == Code::MOV_GPR32_IMM32
-                            && i.register(0) == Some(R::ECX)
-                            && i.immediate(1) == Some(6)
-                    })
-                    .then_some(target)
-            })
-            .collect(),
+        x64::calls(&paths).filter_map(|(index, target)| {
+            paths[..index]
+                .iter()
+                .rev()
+                .take_while(|op| op.call_target().is_none())
+                .any(|op| {
+                    let i = op.instruction();
+                    i.code() == Code::MOV_GPR32_IMM32
+                        && i.register(0) == Some(R::ECX)
+                        && i.immediate(1) == Some(6)
+                })
+                .then_some(target)
+        }),
         "程序路径查询",
     )?;
     let deallocate = unique(
-        body(image, destroy_string)?
-            .iter()
-            .filter_map(|op| {
-                let i = op.instruction();
-                (i.mnemonic() == Mnemonic::JMP).then_some(i.near_branch_target()?)
-            })
-            .collect(),
+        body(image, destroy_string)?.iter().filter_map(|op| {
+            let i = op.instruction();
+            (i.mnemonic() == Mnemonic::JMP).then_some(i.near_branch_target()?)
+        }),
         "字符串内存释放函数",
     )?;
     let mut destroy_path = Vec::new();
@@ -706,7 +684,7 @@ fn native(
             sessions,
             title,
             avatar: found[AVATAR].start,
-            account: unique(symbols[ACCOUNT].clone(), "登录键")? + ACCOUNT.len() as u64 - 1,
+            account: *unique(&symbols[ACCOUNT], "登录键")? + ACCOUNT.len() as u64 - 1,
             registry: Registry {
                 path,
                 destroy_path,
@@ -991,8 +969,7 @@ fn hover_string<'a>(
         symbols[HOVER_CLASS]
             .iter()
             .copied()
-            .filter(|a| (base..base + data.len() as u64).contains(a))
-            .collect(),
+            .filter(|a| (base..base + data.len() as u64).contains(a)),
         "悬浮窗口类名",
     )?;
     let mut header = class;
@@ -2050,8 +2027,7 @@ fn saved_argument(body: &[Record], argument: R) -> Result<R> {
                     && i.register(1) == Some(argument)
                     && dest != argument)
                     .then_some(dest)
-            })
-            .collect(),
+            }),
         "通知函数保存的参数",
     )
 }
@@ -2077,8 +2053,7 @@ fn window_block(body: &[Record], offset: i64) -> Result<Range<u64>> {
                     .iter()
                     .any(|other| other.start < range.start && other.end >= range.end)
             })
-            .cloned()
-            .collect(),
+            .cloned(),
         "原悬浮窗口操作",
     )
 }
@@ -2145,8 +2120,7 @@ fn prepare(
     let init = x64::instructions(image, &found[INIT])?;
     let load = unique(
         init.iter()
-            .filter(|op| op.call_target() == Some(found[LOAD].start))
-            .collect(),
+            .filter(|op| op.call_target() == Some(found[LOAD].start)),
         "通知初始化调用",
     )?;
     edits.push(redirect(image, load, found[CREATE].start)?);
@@ -2226,10 +2200,7 @@ impl Analysis for Scan {
             found.insert(
                 name,
                 unique(
-                    functions(name, &self.symbols, references)
-                        .values()
-                        .cloned()
-                        .collect(),
+                    functions(name, &self.symbols, references).values().cloned(),
                     name,
                 )?,
             );

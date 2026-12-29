@@ -311,6 +311,14 @@ pub fn functions<'a>(
     )
 }
 
+pub fn unique<T>(values: impl IntoIterator<Item = T>, name: &str) -> Result<T> {
+    let mut values = values.into_iter();
+    values
+        .next()
+        .filter(|_| values.next().is_none())
+        .ok_or_else(|| format!("无法唯一定位{name}").into())
+}
+
 pub fn locate<'a>(
     found: &mut BTreeMap<&'a str, Range<u64>>,
     name: &'a str,

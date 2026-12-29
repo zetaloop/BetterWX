@@ -106,8 +106,7 @@ pub fn prepare(
             .iter()
             .enumerate()
             .filter(|(_, op)| op.call_target() == Some(found[SESSION].start))
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "撤回会话更新调用",
     )?;
     let server = Slot::from(argument(&unread, session, R::RCX)?)?.offset;
@@ -155,30 +154,25 @@ pub fn prepare(
     )?;
     let first_call = calls(&root).next().ok_or("撤回函数缺少调用")?.ip();
     let output = unique(
-        root.iter()
-            .filter(|op| {
-                op.ip() < first_call
-                    && op.instruction().code() == Code::MOV_RM64_GPR64
-                    && op.instruction().register(1) == Some(R::RDI)
-                    && (op.instruction().memory_operand_index() == Some(0)
-                        || op.instruction().register(0).is_some_and(preserved))
-            })
-            .collect(),
+        root.iter().filter(|op| {
+            op.ip() < first_call
+                && op.instruction().code() == Code::MOV_RM64_GPR64
+                && op.instruction().register(1) == Some(R::RDI)
+                && (op.instruction().memory_operand_index() == Some(0)
+                    || op.instruction().register(0).is_some_and(preserved))
+        }),
         "撤回输出位置",
     )?;
     let (flag, cleanup) = unique(
-        root[added..]
-            .array_windows()
-            .filter_map(|[set, object]| {
-                (matches!(
-                    set.instruction().code(),
-                    Code::MOV_RM8_IMMB | Code::MOV_RM8_GPR8
-                ) && object.instruction().mnemonic() == Mnemonic::LEA
-                    && object.instruction().register(0) == Some(R::RDI)
-                    && Slot::from(object).is_ok_and(|s| s == tip))
-                .then_some((Slot::from(set).ok()?, object.ip()))
-            })
-            .collect(),
+        root[added..].array_windows().filter_map(|[set, object]| {
+            (matches!(
+                set.instruction().code(),
+                Code::MOV_RM8_IMMB | Code::MOV_RM8_GPR8
+            ) && object.instruction().mnemonic() == Mnemonic::LEA
+                && object.instruction().register(0) == Some(R::RDI)
+                && Slot::from(object).is_ok_and(|s| s == tip))
+            .then_some((Slot::from(set).ok()?, object.ip()))
+        }),
         "撤回提示结果清理",
     )?;
     let failure = &root[success + 1];
@@ -239,9 +233,7 @@ pub fn prepare(
         root.iter()
             .filter_map(Op::call_target)
             .filter(|target| serializers.contains_key(target))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "撤回提示序列化函数",
     )?;
     let serialized = root
@@ -260,8 +252,7 @@ pub fn prepare(
                         .near_branch_target()
                         .is_some_and(|t| t > root[serialized].ip() && t < root[ordinary].ip())
             })
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "图片组信息汇合位置",
     )?;
     let continuation = target(&root[nil])?;
@@ -272,8 +263,7 @@ pub fn prepare(
                 op.instruction().mnemonic() == Mnemonic::JZ
                     && op.instruction().near_branch_target() == Some(root[nil - 2].ip())
             })
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "图片组信息继承条件",
     )?;
 
@@ -319,23 +309,21 @@ pub fn prepare(
     let parser = parser(image, &root[..serialized], tip, R::RDI)?;
     let body = x64::instructions(image, &serializers[&serializer])?;
     let field = unique(
-        body.iter()
-            .filter_map(|op| {
-                let i = op.instruction();
-                let mem = op.memory()?;
-                (i.mnemonic() == Mnemonic::LEA
-                    && i.register(0) == Some(R::RSI)
-                    && !matches!(mem.base, R::RBP | R::RSP | R::RIP)
-                    && body.iter().any(|load| {
-                        load.instruction().code() == Code::MOV_GPR64_RM64
-                            && load.instruction().register(0) == Some(R::RSI)
-                            && load.memory().is_some_and(|m| {
-                                m.base == mem.base && m.displacement == mem.displacement + 15
-                            })
-                    }))
-                .then_some(mem.displacement - 1)
-            })
-            .collect(),
+        body.iter().filter_map(|op| {
+            let i = op.instruction();
+            let mem = op.memory()?;
+            (i.mnemonic() == Mnemonic::LEA
+                && i.register(0) == Some(R::RSI)
+                && !matches!(mem.base, R::RBP | R::RSP | R::RIP)
+                && body.iter().any(|load| {
+                    load.instruction().code() == Code::MOV_GPR64_RM64
+                        && load.instruction().register(0) == Some(R::RSI)
+                        && load.memory().is_some_and(|m| {
+                            m.base == mem.base && m.displacement == mem.displacement + 15
+                        })
+                }))
+            .then_some(mem.displacement - 1)
+        }),
         "撤回提示文字字段",
     )?;
     branches.push((group.ip()..group.end(), code.here()));
@@ -445,7 +433,7 @@ fn sender(image: &Image<'_>, body: &[Record]) -> Result<u64> {
             }
         }
     }
-    unique(found.into_iter().collect(), "原生发送者判定")
+    unique(found, "原生发送者判定")
 }
 
 fn summary(
@@ -461,8 +449,7 @@ fn summary(
         body.iter()
             .enumerate()
             .filter(|(_, call)| call.call_target() == Some(update))
-            .map(|(index, _)| index)
-            .collect(),
+            .map(|(index, _)| index),
         "撤回摘要的会话更新调用",
     )?;
     let session = argument(&body, notify, R::RSI)?;
@@ -478,20 +465,17 @@ fn summary(
                     && op.instruction().mnemonic() == Mnemonic::MOV
                     && op.instruction().register(1) == Some(R::RDI)
             })
-            .filter_map(|op| op.instruction().register(0))
-            .collect(),
+            .filter_map(|op| op.instruction().register(0)),
         "会话服务对象寄存器",
     )?;
     let continuation = unique(
-        body.iter()
-            .filter(|op| {
-                op.ip() > body[notify].ip()
-                    && op.instruction().code() == Code::MOV_GPR64_RM64
-                    && op.instruction().register(0).is_some_and(preserved)
-                    && op.memory().map(|m| m.base) == compare[1].memory().map(|m| m.base)
-                    && op.memory().map(|m| m.displacement) == Some(message.server)
-            })
-            .collect(),
+        body.iter().filter(|op| {
+            op.ip() > body[notify].ip()
+                && op.instruction().code() == Code::MOV_GPR64_RM64
+                && op.instruction().register(0).is_some_and(preserved)
+                && op.memory().map(|m| m.base) == compare[1].memory().map(|m| m.base)
+                && op.memory().map(|m| m.displacement) == Some(message.server)
+        }),
         "撤回群信息更新入口",
     )?;
     let end = target(&compare[2])?;
@@ -631,7 +615,7 @@ fn view(
             locals.insert(Slot::from(load)?.offset);
         }
     }
-    let local = unique(locals.into_iter().collect(), "界面消息本地编号")?;
+    let local = unique(locals, "界面消息本地编号")?;
     let cast = body[..first.argument]
         .iter()
         .rposition(|op| op.call_target().is_some())
@@ -686,7 +670,7 @@ fn view(
             accessors.insert(candidate.start);
         }
     }
-    let accessor = unique(accessors.into_iter().collect(), "图片组消息访问函数")?;
+    let accessor = unique(accessors, "图片组消息访问函数")?;
     let first_call = calls(&body).next().ok_or("消息视图函数缺少调用")?.ip();
     let receiver = unique(
         body.iter()
@@ -696,8 +680,7 @@ fn view(
                     && op.instruction().mnemonic() == Mnemonic::MOV
                     && op.instruction().register(1) == Some(R::RDI)
             })
-            .filter_map(|(index, op)| Some((index, op.instruction().register(0)?)))
-            .collect(),
+            .filter_map(|(index, op)| Some((index, op.instruction().register(0)?))),
         "消息视图对象寄存器",
     )?;
     let receiver = unique(

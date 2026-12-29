@@ -5,7 +5,7 @@ use object::{Architecture, BinaryFormat};
 use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
-    image::{ExceptionSite, Image, References, Symbols, functions},
+    image::{ExceptionSite, Image, References, Symbols, functions, unique},
     progress::Progress,
     xlog,
 };
@@ -48,13 +48,6 @@ fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
     let mut symbols = xlog::methods(image, &xlog::names(image, METHODS), progress)?;
     symbols.extend(xlog::literals(image, &[MIME], progress)?);
     Ok(symbols)
-}
-
-fn unique<T>(mut items: impl Iterator<Item = T>, name: &str) -> Result<T> {
-    match (items.next(), items.next()) {
-        (Some(item), None) => Ok(item),
-        _ => Err(format!("无法唯一定位{name}").into()),
-    }
 }
 
 fn reference(image: &Image<'_>, symbols: &Symbols, refs: &References) -> Result<Reference> {
@@ -129,7 +122,7 @@ fn reference(image: &Image<'_>, symbols: &Symbols, refs: &References) -> Result<
             }
         }
     }
-    unique(found.into_iter(), "引用人和引用摘要")
+    unique(found, "引用人和引用摘要")
 }
 
 // StringPrintf and StringAppendF are the variadic callers of the same formatter.
@@ -184,7 +177,7 @@ impl Analysis for Scan {
                 found.push((f, header));
             }
         }
-        let (f, header) = unique(found.into_iter(), "逐条复制的时间和正文")?;
+        let (f, header) = unique(found, "逐条复制的时间和正文")?;
         let task = unique(refs.get(f.start).into_iter().flatten(), "逐条复制任务")?;
         let site = unique(
             image

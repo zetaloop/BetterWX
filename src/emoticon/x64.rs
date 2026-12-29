@@ -75,9 +75,7 @@ fn function(image: &Image<'_>, address: u64) -> Result<Range<u64>> {
 
 fn call(body: &[Record], target: u64) -> Result<usize> {
     unique(
-        calls(body)
-            .filter_map(|(index, address)| (address == target).then_some(index))
-            .collect(),
+        calls(body).filter_map(|(index, address)| (address == target).then_some(index)),
         "原生函数调用",
     )
 }
@@ -97,8 +95,7 @@ fn saved(body: &[Record], register: R) -> Result<R> {
                 (op.instruction().mnemonic() == Mnemonic::MOV
                     && op.instruction().register(1) == Some(register))
                 .then_some(op.instruction().register(0)?)
-            })
-            .collect(),
+            }),
         "对象参数保存",
     )
 }
@@ -137,7 +134,7 @@ pub fn find(
     references: &References,
     progress: &Progress,
 ) -> Result<Native> {
-    let named = |name: &str| unique(found[name].values().cloned().collect(), name);
+    let named = |name: &str| unique(found[name].values().cloned(), name);
     let parameters = if image.format() == object::BinaryFormat::MachO {
         [R::RDI, R::RSI, R::RDX]
     } else {
@@ -154,8 +151,7 @@ pub fn find(
     let construct = unique(
         callers(references, vtable)
             .into_iter()
-            .filter(|function| found[CONSTRUCT].contains_key(&function.start))
-            .collect(),
+            .filter(|function| found[CONSTRUCT].contains_key(&function.start)),
         "表情视图构造",
     )?;
     let click = named(CLICK)?;
@@ -197,8 +193,7 @@ pub fn find(
                     }
                     _ => None,
                 }
-            })
-            .collect(),
+            }),
         "消息对象位置",
     )?;
     let menu_body = x64::instructions(image, &menu)?;
@@ -209,17 +204,14 @@ pub fn find(
         (32, Mnemonic::CMP)
     };
     let info_field = unique(
-        menu_body
-            .windows(2)
-            .filter_map(|window| {
-                (window[0].instruction().code() == Code::MOV_GPR64_RM64
-                    && window[0].memory().map(|m| m.base) == Some(this)
-                    && window[1].instruction().mnemonic() == check
-                    && window[1].memory().map(|m| m.base) == window[0].instruction().register(0)
-                    && window[1].memory().map(|m| m.displacement) == Some(size))
-                .then_some(window[0].memory()?.displacement)
-            })
-            .collect(),
+        menu_body.windows(2).filter_map(|window| {
+            (window[0].instruction().code() == Code::MOV_GPR64_RM64
+                && window[0].memory().map(|m| m.base) == Some(this)
+                && window[1].instruction().mnemonic() == check
+                && window[1].memory().map(|m| m.base) == window[0].instruction().register(0)
+                && window[1].memory().map(|m| m.displacement) == Some(size))
+            .then_some(window[0].memory()?.displacement)
+        }),
         "表情信息位置",
     )?;
     let constructor = x64::instructions(image, &construct)?;
@@ -248,8 +240,7 @@ pub fn find(
                         .is_some_and(|calls| {
                             calls.iter().any(|(_, call)| found[INFO].contains_key(call))
                         })
-            })
-            .collect(),
+            }),
         "消息表情信息构造",
     )?;
     let mut workers = BTreeMap::new();
@@ -260,40 +251,34 @@ pub fn find(
             workers.insert(function.start, function);
         }
     }
-    let worker = unique(workers.into_values().collect(), "资源复制工作函数")?;
+    let worker = unique(workers.into_values(), "资源复制工作函数")?;
     let worker_body = x64::instructions(image, &worker)?;
     let temporary = &found[TEMP];
     let filename = unique(
-        calls(&worker_body)
-            .filter_map(|(_, target)| temporary.get(&target).cloned())
-            .collect(),
+        calls(&worker_body).filter_map(|(_, target)| temporary.get(&target).cloned()),
         "复制文件命名函数",
     )?;
     let format_call = call(&worker_body, extension)?;
     let text = stack_argument(&worker_body, format_call, parameters[1])?;
     let utf8 = unique(
-        calls(&worker_body[..format_call])
-            .filter_map(|(index, target)| {
-                stack_argument(&worker_body, index, returned)
-                    .is_ok_and(|slot| slot == text)
-                    .then_some(target)
-            })
-            .collect(),
+        calls(&worker_body[..format_call]).filter_map(|(index, target)| {
+            stack_argument(&worker_body, index, returned)
+                .is_ok_and(|slot| slot == text)
+                .then_some(target)
+        }),
         "资源路径文字转换",
     )?;
     let convert = named(CONVERT)?;
     let convert_body = x64::instructions(image, &convert)?;
     let encoder = unique(
-        calls(&convert_body)
-            .filter_map(|(index, target)| {
-                argument(&convert_body, index, parameters[2])
-                    .is_ok_and(|argument| {
-                        argument.instruction().code() == Code::MOV_GPR32_IMM32
-                            && argument.instruction().immediate(1) == Some(3)
-                    })
-                    .then_some(target)
-            })
-            .collect(),
+        calls(&convert_body).filter_map(|(index, target)| {
+            argument(&convert_body, index, parameters[2])
+                .is_ok_and(|argument| {
+                    argument.instruction().code() == Code::MOV_GPR32_IMM32
+                        && argument.instruction().immediate(1) == Some(3)
+                })
+                .then_some(target)
+        }),
         "WXGF 编码接口",
     )?;
     let encoder = function(image, encoder)?;
@@ -328,12 +313,10 @@ pub fn find(
                 destructors.insert(target);
             }
         }
-        unique(destructors.into_iter().collect(), "图像数据清理函数")?
+        unique(destructors, "图像数据清理函数")?
     } else {
         unique(
-            calls(&cleanup(image, &encoder, 0)?)
-                .map(|(_, target)| target)
-                .collect(),
+            calls(&cleanup(image, &encoder, 0)?).map(|(_, target)| target),
             "图像数据清理函数",
         )?
     };
@@ -354,8 +337,7 @@ pub fn find(
                             worker_body[format_call].ip() < t && t < worker_body[filename_call].ip()
                         }))
                 .then_some(index)
-            })
-            .collect(),
+            }),
         "图片扩展名分支",
     )?;
     let image_check = calls(&worker_body[..check])
@@ -381,32 +363,26 @@ pub fn find(
     }
     let copy_table = unique(copy_tables, "原生复制菜单回调")?;
     let table_index = unique(
-        file_body
-            .iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.instruction().ip_relative_memory_address() == Some(copy_table)).then_some(index)
-            })
-            .collect(),
+        file_body.iter().enumerate().filter_map(|(index, op)| {
+            (op.instruction().ip_relative_memory_address() == Some(copy_table)).then_some(index)
+        }),
         "复制菜单回调构造",
     )?;
     let (copy_text, copy_blocked) = if image.format() == object::BinaryFormat::MachO {
         let text = unique(
-            calls(&file_body[..table_index])
-                .filter_map(|(index, _)| {
-                    let next = file_body[index + 1..table_index].iter().find(|op| {
-                        op.instruction().mnemonic() != Mnemonic::NOP
-                            && !(op.instruction().mnemonic() == Mnemonic::MOV
-                                && op.instruction().register(0).is_some()
-                                && op.instruction().register(0) != Some(R::RAX)
-                                && op.instruction().register(1) == Some(R::RAX))
-                    })?;
-                    (next.instruction().mnemonic() == Mnemonic::TEST
-                        && next.instruction().register(0) == Some(R::RAX)
-                        && next.instruction().register(1) == Some(R::RAX))
-                    .then_some(index)
-                })
-                .collect(),
+            calls(&file_body[..table_index]).filter_map(|(index, _)| {
+                let next = file_body[index + 1..table_index].iter().find(|op| {
+                    op.instruction().mnemonic() != Mnemonic::NOP
+                        && !(op.instruction().mnemonic() == Mnemonic::MOV
+                            && op.instruction().register(0).is_some()
+                            && op.instruction().register(0) != Some(R::RAX)
+                            && op.instruction().register(1) == Some(R::RAX))
+                })?;
+                (next.instruction().mnemonic() == Mnemonic::TEST
+                    && next.instruction().register(0) == Some(R::RAX)
+                    && next.instruction().register(1) == Some(R::RAX))
+                .then_some(index)
+            }),
             "复制菜单文字",
         )?;
         let blocked = calls(&file_body[..text])
@@ -429,20 +405,16 @@ pub fn find(
     let wrapper = x64::instructions(image, &named(BUFFER)?)?;
     let readers = &found[READ];
     let (read_call, read) = unique(
-        calls(&wrapper)
-            .filter(|(_, target)| readers.contains_key(target))
-            .collect(),
+        calls(&wrapper).filter(|(_, target)| readers.contains_key(target)),
         "表情数据读取",
     )?;
     let key_slot = stack_argument(&wrapper, read_call, parameters[2])?;
     let key = unique(
-        calls(&wrapper[..read_call])
-            .filter_map(|(index, target)| {
-                stack_argument(&wrapper, index, receiver)
-                    .is_ok_and(|slot| slot == key_slot)
-                    .then_some(target)
-            })
-            .collect(),
+        calls(&wrapper[..read_call]).filter_map(|(index, target)| {
+            stack_argument(&wrapper, index, receiver)
+                .is_ok_and(|slot| slot == key_slot)
+                .then_some(target)
+        }),
         "表情密钥获取",
     )?;
     let read_body = x64::instructions(image, &readers[&read])?;
@@ -464,8 +436,7 @@ pub fn find(
     let cache = unique(
         caches
             .into_iter()
-            .filter_map(|(target, values)| (values.len() == 2).then_some(target))
-            .collect(),
+            .filter_map(|(target, values)| (values.len() == 2).then_some(target)),
         "表情缓存路径",
     )?;
     let metadata = named(INFO)?;
@@ -502,7 +473,7 @@ pub fn find(
             }
         }
     }
-    let path = unique(paths.into_iter().collect(), "可用表情缓存路径")?;
+    let path = unique(paths, "可用表情缓存路径")?;
     let path_body = x64::instructions(image, &function(image, path)?)?;
     let exists = unique(
         calls(&path_body)
@@ -517,25 +488,21 @@ pub fn find(
                     })
                     .map(|_| target)
             })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "资源路径检查",
     )?;
     let (string_destroy, shared_destroy, path_destroy, set_destroy) =
         if image.format() == object::BinaryFormat::MachO {
             let destination = stack_argument(&worker_body, filename_call, receiver)?;
             let copied = unique(
-                calls(&worker_body)
-                    .filter_map(|(index, _)| {
-                        (argument(&worker_body, index, parameters[2]).is_ok_and(|op| {
-                            op.instruction().code() == Code::MOV_GPR32_IMM32
-                                && op.instruction().immediate(1) == Some(7)
-                        }) && stack_argument(&worker_body, index, parameters[1])
-                            .is_ok_and(|slot| slot == destination))
-                        .then_some(index)
-                    })
-                    .collect(),
+                calls(&worker_body).filter_map(|(index, _)| {
+                    (argument(&worker_body, index, parameters[2]).is_ok_and(|op| {
+                        op.instruction().code() == Code::MOV_GPR32_IMM32
+                            && op.instruction().immediate(1) == Some(7)
+                    }) && stack_argument(&worker_body, index, parameters[1])
+                        .is_ok_and(|slot| slot == destination))
+                    .then_some(index)
+                }),
                 "原生资源复制调用",
             )?;
             let formats = stack_argument(&worker_body, copied, R::R9)?;
@@ -585,24 +552,19 @@ pub fn find(
             let path = unique(
                 destructors
                     .iter()
-                    .filter_map(|&(slot, target)| (slot == destination).then_some(target))
-                    .collect(),
+                    .filter_map(|&(slot, target)| (slot == destination).then_some(target)),
                 "路径清理函数",
             )?;
             let set = unique(
                 destructors
                     .iter()
-                    .filter_map(|&(slot, target)| (slot == formats).then_some(target))
-                    .collect(),
+                    .filter_map(|&(slot, target)| (slot == formats).then_some(target)),
                 "图片格式集合清理函数",
             )?;
             let shared = unique(
-                destructors
-                    .into_iter()
-                    .filter_map(|(slot, target)| {
-                        (slot != destination && slot != formats).then_some(target)
-                    })
-                    .collect(),
+                destructors.into_iter().filter_map(|(slot, target)| {
+                    (slot != destination && slot != formats).then_some(target)
+                }),
                 "资源结果清理函数",
             )?;
             (path, shared, path, set)
@@ -618,19 +580,17 @@ pub fn find(
                 .find(|state| state.instruction > worker_body[filename_call].ip())
                 .ok_or("找不到复制目标构造后的异常状态")?;
             let copied = unique(
-                calls(&worker_body)
-                    .filter_map(|(index, _)| {
-                        worker_body[index + 1..]
-                            .iter()
-                            .find(|op| op.instruction().mnemonic() != Mnemonic::NOP)
-                            .filter(|op| {
-                                op.instruction().mnemonic() == Mnemonic::MOV
-                                    && op.instruction().register(0) == Some(R::EBX)
-                                    && op.instruction().register(1) == Some(R::EAX)
-                            })
-                            .map(|_| worker_body[index].ip())
-                    })
-                    .collect(),
+                calls(&worker_body).filter_map(|(index, _)| {
+                    worker_body[index + 1..]
+                        .iter()
+                        .find(|op| op.instruction().mnemonic() != Mnemonic::NOP)
+                        .filter(|op| {
+                            op.instruction().mnemonic() == Mnemonic::MOV
+                                && op.instruction().register(0) == Some(R::EBX)
+                                && op.instruction().register(1) == Some(R::EAX)
+                        })
+                        .map(|_| worker_body[index].ip())
+                }),
                 "原生资源复制调用",
             )?;
             let formats = states
@@ -644,15 +604,11 @@ pub fn find(
                 return Err("无法识别复制资源清理函数".into());
             };
             let path_destroy = unique(
-                calls(&cleanup(image, &worker, destination.state)?)
-                    .map(|(_, target)| target)
-                    .collect(),
+                calls(&cleanup(image, &worker, destination.state)?).map(|(_, target)| target),
                 "路径清理函数",
             )?;
             let set_destroy = unique(
-                calls(&cleanup(image, &worker, formats.state)?)
-                    .map(|(_, target)| target)
-                    .collect(),
+                calls(&cleanup(image, &worker, formats.state)?).map(|(_, target)| target),
                 "图片格式集合清理函数",
             )?;
             (string_destroy, shared_destroy, path_destroy, set_destroy)
@@ -682,7 +638,7 @@ pub fn find(
             formats.insert(target);
         }
     }
-    let format = unique(formats.into_iter().collect(), "图片文件头识别")?;
+    let format = unique(formats, "图片文件头识别")?;
     let mut writes = Vec::new();
     let length = if image.format() == object::BinaryFormat::MachO {
         8
@@ -742,7 +698,7 @@ pub fn find(
             .then_some((target, source))
         })
         .collect::<BTreeSet<_>>();
-    let (cast, base_type) = unique(casts.into_iter().collect(), "表情消息类型转换")?;
+    let (cast, base_type) = unique(casts, "表情消息类型转换")?;
     let types = calls(&info_body)
         .filter(|(_, target)| *target == cast)
         .filter_map(|(index, _)| {
@@ -945,16 +901,13 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
         }
     }
     let owner = unique(
-        body[..image_check]
-            .iter()
-            .filter_map(|op| {
-                (op.instruction().mnemonic() == Mnemonic::MOV
-                    && op.instruction().memory_operand_index() == Some(0)
-                    && op.memory().map(|m| m.base) == Some(R::RBP)
-                    && op.instruction().register(1) == Some(R::RDI))
-                .then_some(op.memory()?.displacement)
-            })
-            .collect(),
+        body[..image_check].iter().filter_map(|op| {
+            (op.instruction().mnemonic() == Mnemonic::MOV
+                && op.instruction().memory_operand_index() == Some(0)
+                && op.memory().map(|m| m.base) == Some(R::RBP)
+                && op.instruction().register(1) == Some(R::RDI))
+            .then_some(op.memory()?.displacement)
+        }),
         "资源结果对象存储",
     )?;
     let zero = unique(
@@ -967,8 +920,7 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
                     && op.memory().map(|m| m.base) == Some(R::RCX)
                     && op.instruction().register(1) == Some(R::XMM0))
                 .then_some(index)
-            })
-            .collect(),
+            }),
         "资源结果所有权转移",
     )?;
     if body[image_check - 1].instruction().mnemonic() != Mnemonic::MOV
@@ -987,24 +939,21 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
         "资源路径文字清理",
     )?;
     let reset = unique(
-        body.windows(3)
-            .enumerate()
-            .filter_map(|(index, window)| {
-                (window[0].instruction().code() == Code::MOV_RM64_IMM32
-                    && window[0].memory().map(|m| m.base) == Some(R::RBP)
-                    && window[0].memory().map(|m| m.displacement) == Some(formats + 16)
-                    && window[0].instruction().immediate(1) == Some(0)
-                    && window[1].instruction().code() == Code::MOV_RM64_IMM32
-                    && window[1].memory().map(|m| m.base) == Some(R::RBP)
-                    && window[1].memory().map(|m| m.displacement) == Some(formats + 24)
-                    && window[1].instruction().immediate(1) == Some(15)
-                    && window[2].instruction().code() == Code::MOV_RM8_IMMB
-                    && window[2].memory().map(|m| m.base) == Some(R::RBP)
-                    && window[2].memory().map(|m| m.displacement) == Some(formats)
-                    && window[2].instruction().immediate(1) == Some(0))
-                .then_some(index)
-            })
-            .collect(),
+        body.windows(3).enumerate().filter_map(|(index, window)| {
+            (window[0].instruction().code() == Code::MOV_RM64_IMM32
+                && window[0].memory().map(|m| m.base) == Some(R::RBP)
+                && window[0].memory().map(|m| m.displacement) == Some(formats + 16)
+                && window[0].instruction().immediate(1) == Some(0)
+                && window[1].instruction().code() == Code::MOV_RM64_IMM32
+                && window[1].memory().map(|m| m.base) == Some(R::RBP)
+                && window[1].memory().map(|m| m.displacement) == Some(formats + 24)
+                && window[1].instruction().immediate(1) == Some(15)
+                && window[2].instruction().code() == Code::MOV_RM8_IMMB
+                && window[2].memory().map(|m| m.base) == Some(R::RBP)
+                && window[2].memory().map(|m| m.displacement) == Some(formats)
+                && window[2].instruction().immediate(1) == Some(0))
+            .then_some(index)
+        }),
         "已转移的图片格式临时值",
     )?;
     let states = image.exception_states(native.worker.start)?;
@@ -1015,16 +964,13 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
         .instruction;
     let construction = position(&body, construction)?;
     let copied = unique(
-        body.windows(2)
-            .enumerate()
-            .filter_map(|(index, window)| {
-                (window[0].instruction().mnemonic() == Mnemonic::TEST
-                    && window[0].instruction().register(0) == Some(R::BL)
-                    && window[0].instruction().register(1) == Some(R::BL)
-                    && window[1].instruction().mnemonic() == Mnemonic::JZ)
-                    .then_some(index)
-            })
-            .collect(),
+        body.windows(2).enumerate().filter_map(|(index, window)| {
+            (window[0].instruction().mnemonic() == Mnemonic::TEST
+                && window[0].instruction().register(0) == Some(R::BL)
+                && window[0].instruction().register(1) == Some(R::BL)
+                && window[1].instruction().mnemonic() == Mnemonic::JZ)
+                .then_some(index)
+        }),
         "资源复制完成检查",
     )?;
     let status = body[..copied]
@@ -1363,8 +1309,7 @@ fn encoder(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                     && t.immediate(1) == Some(3)
                     && branch.instruction().mnemonic() == Mnemonic::JNZ)
                     .then_some(i)
-            })
-            .collect(),
+            }),
         "WXGF 输出格式条件",
     )?;
     let options = body
@@ -1685,28 +1630,23 @@ fn filename(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                     && inst.immediate(1) == Some(3)
                     && branch.instruction().mnemonic() == Mnemonic::JZ)
                     .then_some(i)
-            })
-            .collect(),
+            }),
         "图片文件命名分支",
     )?;
     if image.format() == object::BinaryFormat::MachO {
         let this = saved(&body, R::RSI)?;
         let load = unique(
-            body[..branch]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, op)| {
-                    let inst = op.instruction();
-                    if inst.code() != Code::CMP_RM64_IMMB || inst.immediate(1) != Some(49) {
-                        return None;
-                    }
-                    let load = argument(&body, i, inst.register(0)?).ok()?;
-                    (load.instruction().code() == Code::MOV_GPR32_RM32
-                        && load.memory()?.base == this
-                        && load.memory()?.displacement == 8)
-                        .then_some(load)
-                })
-                .collect(),
+            body[..branch].iter().enumerate().filter_map(|(i, op)| {
+                let inst = op.instruction();
+                if inst.code() != Code::CMP_RM64_IMMB || inst.immediate(1) != Some(49) {
+                    return None;
+                }
+                let load = argument(&body, i, inst.register(0)?).ok()?;
+                (load.instruction().code() == Code::MOV_GPR32_RM32
+                    && load.memory()?.base == this
+                    && load.memory()?.displacement == 8)
+                    .then_some(load)
+            }),
             "文件名的消息类型",
         )?;
         let reg = load
@@ -1744,8 +1684,7 @@ fn filename(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                         load.memory()?.base,
                         jump.instruction().near_branch_target()?,
                     ))
-            })
-            .collect(),
+            }),
         "消息类型合成",
     )?;
     let start = position(&body, start)?;
@@ -1773,23 +1712,19 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let macos = image.format() == object::BinaryFormat::MachO;
     let receiver = if macos { R::RDI } else { R::RCX };
     let source = unique(
-        body[..check]
-            .iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                let i = op.instruction();
-                let address = i.mnemonic() == Mnemonic::LEA
-                    && op.memory().is_some_and(|m| {
-                        m.base == receiver
-                            && m.index == R::INVALID
-                            && m.displacement == native.message_field
-                    });
-                let offset = i.mnemonic() == Mnemonic::ADD
-                    && i.register(0) == Some(receiver)
-                    && i.immediate(1) == Some(native.message_field as u64);
-                (address || offset).then_some(index)
-            })
-            .collect(),
+        body[..check].iter().enumerate().filter_map(|(index, op)| {
+            let i = op.instruction();
+            let address = i.mnemonic() == Mnemonic::LEA
+                && op.memory().is_some_and(|m| {
+                    m.base == receiver
+                        && m.index == R::INVALID
+                        && m.displacement == native.message_field
+                });
+            let offset = i.mnemonic() == Mnemonic::ADD
+                && i.register(0) == Some(receiver)
+                && i.immediate(1) == Some(native.message_field as u64);
+            (address || offset).then_some(index)
+        }),
         "剪贴板的消息参数",
     )?;
     let result = body[check + 1].instruction();
@@ -1822,7 +1757,7 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                 .then_some(call.memory()?.displacement)
             })
             .collect::<BTreeSet<_>>();
-        let slot = unique(slots.into_iter().collect(), "图片预览的聊天项类型调用")?;
+        let slot = unique(slots, "图片预览的聊天项类型调用")?;
         let method = pointed(
             image,
             native
@@ -1843,8 +1778,7 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                         && mem.base == receiver
                         && mem.index == R::INVALID)
                         .then_some(mem.displacement)
-                })
-                .collect(),
+                }),
             "聊天项类型字段",
         )?)
     } else {
@@ -2006,12 +1940,9 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let this = if macos { saved(&body, R::RDI)? } else { R::RSI };
     let table = unique(tables(image, referenced(&body))?, "表情菜单回调")?;
     let table_index = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.instruction().ip_relative_memory_address() == Some(table)).then_some(index)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            (op.instruction().ip_relative_memory_address() == Some(table)).then_some(index)
+        }),
         "表情菜单回调构造",
     )?;
     let callback = &body[table_index + 1];
@@ -2024,15 +1955,12 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let storage = stack(callback).ok_or("找不到表情菜单回调存储")?;
     let action_register = if macos { R::ESI } else { R::EDX };
     let action = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.instruction().code() == Code::MOV_GPR32_IMM32
-                    && op.instruction().register(0) == Some(action_register)
-                    && op.instruction().immediate(1) == Some(0x3f9))
-                .then_some(index)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            (op.instruction().code() == Code::MOV_GPR32_IMM32
+                && op.instruction().register(0) == Some(action_register)
+                && op.instruction().immediate(1) == Some(0x3f9))
+            .then_some(index)
+        }),
         "添加表情菜单项",
     )?;
     let append = calls(&body[action..])
@@ -2042,16 +1970,13 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let role_register = if macos { R::RCX } else { R::R9 };
     let role_slot = stack_argument(&body, append, role_register)?;
     let role = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                (op.instruction().code() == Code::MOV_RM32_IMM32
-                    && op.memory().map(|m| m.base) == Some(R::RBP)
-                    && op.memory().map(|m| m.displacement) == Some(role_slot)
-                    && op.instruction().immediate(1) == Some(11))
-                .then_some(index)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(index, op)| {
+            (op.instruction().code() == Code::MOV_RM32_IMM32
+                && op.memory().map(|m| m.base) == Some(R::RBP)
+                && op.memory().map(|m| m.displacement) == Some(role_slot)
+                && op.instruction().immediate(1) == Some(11))
+            .then_some(index)
+        }),
         "表情菜单类型",
     )?;
     let (text, text_getter) = if macos {
@@ -2101,18 +2026,16 @@ fn menu(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
     let (initialize, context, context_start) = if macos {
         let input = saved(&body, R::RSI)?;
         let context = unique(
-            calls(&body[..table_index])
-                .filter_map(|(index, _)| {
-                    argument(&body, index, R::RDI)
-                        .ok()
-                        .filter(|op| {
-                            op.instruction().code() == Code::MOV_GPR64_RM64
-                                && op.memory().map(|m| m.base) == Some(input)
-                                && op.memory().map(|m| m.displacement) == Some(0)
-                        })
-                        .map(|_| index)
-                })
-                .collect(),
+            calls(&body[..table_index]).filter_map(|(index, _)| {
+                argument(&body, index, R::RDI)
+                    .ok()
+                    .filter(|op| {
+                        op.instruction().code() == Code::MOV_GPR64_RM64
+                            && op.memory().map(|m| m.base) == Some(input)
+                            && op.memory().map(|m| m.displacement) == Some(0)
+                    })
+                    .map(|_| index)
+            }),
             "菜单上下文",
         )?;
         let context_start = position(&body, argument(&body, context, R::RDI)?.ip())?;
@@ -2323,21 +2246,16 @@ fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<
         slots(image, native.delegate.start, references)?
             .into_iter()
             .map(|(_, slot, _)| slot)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+            .collect::<BTreeSet<_>>(),
         "媒体预览分派虚函数位置",
     )?;
     let body = instructions(image, &native.click)?;
     let invoked = unique(
-        body.iter()
-            .enumerate()
-            .filter_map(|(i, op)| {
-                (op.instruction().code() == Code::CALL_NEAR_RM64
-                    && op.memory()?.displacement as u64 == delegate)
-                    .then_some(i)
-            })
-            .collect(),
+        body.iter().enumerate().filter_map(|(i, op)| {
+            (op.instruction().code() == Code::CALL_NEAR_RM64
+                && op.memory()?.displacement as u64 == delegate)
+                .then_some(i)
+        }),
         "图片预览分派调用",
     )?;
     let macos = image.format() == object::BinaryFormat::MachO;
@@ -2372,16 +2290,14 @@ fn click(image: &Image<'_>, native: &Native, references: &References) -> Result<
     }
     let dispatch = |kind, jump, name| {
         unique(
-            body.array_windows()
-                .filter_map(|[op, branch]| {
-                    let i = op.instruction();
-                    (i.code() == Code::CMP_RM32_IMMB
-                        && i.register(0) == Some(R::EAX)
-                        && i.immediate(1) == Some(kind)
-                        && branch.instruction().mnemonic() == jump)
-                        .then_some(branch.instruction().near_branch_target()?)
-                })
-                .collect(),
+            body.array_windows().filter_map(|[op, branch]| {
+                let i = op.instruction();
+                (i.code() == Code::CMP_RM32_IMMB
+                    && i.register(0) == Some(R::EAX)
+                    && i.immediate(1) == Some(kind)
+                    && branch.instruction().mnemonic() == jump)
+                    .then_some(branch.instruction().near_branch_target()?)
+            }),
             name,
         )
     };
@@ -2535,7 +2451,7 @@ fn preview(image: &Image<'_>, native: &Native, references: &References) -> Resul
             }
         }
     }
-    let setter = unique(setters.into_iter().collect(), "预览表情信息设置")?;
+    let setter = unique(setters, "预览表情信息设置")?;
     let constructor = call(&body, native.loader)?;
     let (binding, binding_target) = calls(&body[constructor + 1..])
         .next()

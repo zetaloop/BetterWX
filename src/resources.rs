@@ -15,7 +15,7 @@ use crate::{
     Result,
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{
-        Image, References, Symbols, functions, locate, strings,
+        Image, References, Symbols, functions, locate, strings, unique,
         x64::{self, Op, argument, dword, instructions},
     },
     progress::Progress,
@@ -97,13 +97,6 @@ fn scan(symbols: Symbols) -> Box<dyn Analysis> {
         symbols,
         found: BTreeMap::new(),
     })
-}
-
-fn unique<T>(values: Vec<T>, description: &str) -> Result<T> {
-    let [value]: [T; 1] = values
-        .try_into()
-        .map_err(|_| format!("无法唯一定位{description}"))?;
-    Ok(value)
 }
 
 fn calls(body: &[Record], target: u64) -> Vec<usize> {
@@ -406,8 +399,7 @@ fn download_all(
                     && b.base == a.base
                     && b.displacement == 0)
                     .then_some((index, b.base))
-            })
-            .collect(),
+            }),
         "完整资源下载的完成条件",
     )?;
     let branch = (check + 2..body.len())
@@ -473,32 +465,28 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     };
     let body = instructions(image, function)?;
     let (query, target) = unique(
-        body.array_windows()
-            .filter_map(|[op, call]| {
-                let i = op.instruction();
-                (i.code() == Code::MOV_GPR32_IMM32
-                    && i.register(0) == Some(parameter)
-                    && i.immediate(1) == Some(400))
-                .then_some((op, call.call_target()?))
-            })
-            .collect(),
+        body.array_windows().filter_map(|[op, call]| {
+            let i = op.instruction();
+            (i.code() == Code::MOV_GPR32_IMM32
+                && i.register(0) == Some(parameter)
+                && i.immediate(1) == Some(400))
+            .then_some((op, call.call_target()?))
+        }),
         "待下载任务查询",
     )?;
     let mut edits = vec![set(image, query, 0)?];
     let size = unique(
-        body.array_windows()
-            .filter_map(|[op, branch]| {
-                let i = op.instruction();
-                (i.code() == Code::CMP_RM32_IMMB
-                    && op
-                        .memory()
-                        .is_some_and(|m| !matches!(m.base, R::RBP | R::RSP))
-                    && i.immediate(1) == Some(0)
-                    && branch.instruction().mnemonic() == Mnemonic::JLE
-                    && branch.instruction().near_branch_target()? < op.ip())
-                .then_some(branch)
-            })
-            .collect(),
+        body.array_windows().filter_map(|[op, branch]| {
+            let i = op.instruction();
+            (i.code() == Code::CMP_RM32_IMMB
+                && op
+                    .memory()
+                    .is_some_and(|m| !matches!(m.base, R::RBP | R::RSP))
+                && i.immediate(1) == Some(0)
+                && branch.instruction().mnemonic() == Mnemonic::JLE
+                && branch.instruction().near_branch_target()? < op.ip())
+            .then_some(branch)
+        }),
         "待下载任务大小条件",
     )?;
     edits.push(patch(image, size.ip()..size.end(), &[])?);
@@ -521,8 +509,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
                     && cmp.memory()?.displacement == displacement
                     && branch.instruction().mnemonic() == Mnemonic::JNZ)
                     .then_some((i, cmp.instruction().register(1)?))
-            })
-            .collect(),
+            }),
         "任务查询的优先级条件",
     )?;
     let mut code = Block::new(Bits64);
@@ -550,33 +537,29 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
 fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     let body = instructions(image, function)?;
     let (check, branch, reg, target) = unique(
-        body.array_windows()
-            .filter_map(|[op, branch]| {
-                let i = op.instruction();
-                (i.code() == Code::CMP_RM32_IMM32
-                    && i.immediate(1) == Some(400)
-                    && branch.instruction().mnemonic() == Mnemonic::JNZ)
-                    .then_some((
-                        op,
-                        branch,
-                        i.register(0)?,
-                        branch.instruction().near_branch_target()?,
-                    ))
-            })
-            .collect(),
+        body.array_windows().filter_map(|[op, branch]| {
+            let i = op.instruction();
+            (i.code() == Code::CMP_RM32_IMM32
+                && i.immediate(1) == Some(400)
+                && branch.instruction().mnemonic() == Mnemonic::JNZ)
+                .then_some((
+                    op,
+                    branch,
+                    i.register(0)?,
+                    branch.instruction().near_branch_target()?,
+                ))
+        }),
         "后台下载的本地文件检查",
     )?;
     let priority = unique(
-        body.iter()
-            .filter(|op| {
-                let i = op.instruction();
-                i.code() == Code::MOV_GPR32_IMM32
-                    && i.register(0) == Some(reg)
-                    && i.immediate(1) == Some(400)
-                    && op.ip() > branch.ip()
-                    && op.ip() < target
-            })
-            .collect(),
+        body.iter().filter(|op| {
+            let i = op.instruction();
+            i.code() == Code::MOV_GPR32_IMM32
+                && i.register(0) == Some(reg)
+                && i.immediate(1) == Some(400)
+                && op.ip() > branch.ip()
+                && op.ip() < target
+        }),
         "后台下载优先级赋值",
     )?;
     Ok(vec![
@@ -600,16 +583,13 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
     };
     let method = |body: &[Record], offset| {
         unique(
-            body.iter()
-                .enumerate()
-                .filter_map(|(i, op)| {
-                    (op.instruction().code() == Code::CALL_NEAR_RM64
-                        && op
-                            .memory()
-                            .is_some_and(|m| m.base == R::RAX && m.displacement == offset))
-                    .then_some(i)
-                })
-                .collect(),
+            body.iter().enumerate().filter_map(|(i, op)| {
+                (op.instruction().code() == Code::CALL_NEAR_RM64
+                    && op
+                        .memory()
+                        .is_some_and(|m| m.base == R::RAX && m.displacement == offset))
+                .then_some(i)
+            }),
             "下载任务虚方法调用",
         )
     };
@@ -675,7 +655,7 @@ fn restore(image: &Image<'_>, found: &BTreeMap<&str, Range<u64>>) -> Result<Vec<
                         .then_some(target)
                 })
                 .collect::<BTreeSet<_>>();
-            unique(values.into_iter().collect(), "下载结果构造函数")?
+            unique(values, "下载结果构造函数")?
         }
         _ => unreachable!(),
     };
@@ -808,14 +788,12 @@ impl Analysis for Scan {
             _ => return Err("无法识别资源下载的调用约定".into()),
         };
         let download = unique(
-            x64::calls(&received)
-                .filter_map(|(index, target)| {
-                    let kind = argument(&received, index, resource).ok()?;
-                    (kind.instruction().code() == Code::MOV_GPR32_IMM32
-                        && kind.instruction().immediate(1) == Some(2))
-                    .then_some(target)
-                })
-                .collect(),
+            x64::calls(&received).filter_map(|(index, target)| {
+                let kind = argument(&received, index, resource).ok()?;
+                (kind.instruction().code() == Code::MOV_GPR32_IMM32
+                    && kind.instruction().immediate(1) == Some(2))
+                .then_some(target)
+            }),
             "收件下载协程",
         )?;
         let mut edits = receive(image, &received, download, found[ALL].start)?;
@@ -831,7 +809,7 @@ impl Analysis for Scan {
                 }
             }
         }
-        let video = unique(helpers.into_values().collect(), "视频收件预下载函数")?;
+        let video = unique(helpers.into_values(), "视频收件预下载函数")?;
         edits.extend(receive(image, &video, download, found[ALL].start)?);
         edits.extend(download_all(
             image,
@@ -843,24 +821,22 @@ impl Analysis for Scan {
         edits.extend(save(image, &found[SAVE])?);
         let load = instructions(image, &found[LOAD])?;
         let priority = unique(
-            load.iter()
-                .filter(|op| {
-                    let i = op.instruction();
-                    i.immediate(1) == Some(400)
-                        && match image.format() {
-                            object::BinaryFormat::Pe => {
-                                i.code() == Code::MOV_RM32_IMM32
-                                    && op
-                                        .memory()
-                                        .is_some_and(|m| m.base == R::RSP && m.displacement == 32)
-                            }
-                            object::BinaryFormat::MachO => {
-                                i.code() == Code::MOV_GPR32_IMM32 && i.register(0) == Some(R::R8D)
-                            }
-                            _ => false,
+            load.iter().filter(|op| {
+                let i = op.instruction();
+                i.immediate(1) == Some(400)
+                    && match image.format() {
+                        object::BinaryFormat::Pe => {
+                            i.code() == Code::MOV_RM32_IMM32
+                                && op
+                                    .memory()
+                                    .is_some_and(|m| m.base == R::RSP && m.displacement == 32)
                         }
-                })
-                .collect(),
+                        object::BinaryFormat::MachO => {
+                            i.code() == Code::MOV_GPR32_IMM32 && i.register(0) == Some(R::R8D)
+                        }
+                        _ => false,
+                    }
+            }),
             "下载恢复优先级",
         )?;
         edits.push(set(image, priority, 300)?);
