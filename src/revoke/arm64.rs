@@ -17,7 +17,7 @@ use crate::{
     feature::Edit,
     image::{
         Image, References, Symbols,
-        arm64::{self, Op, Slot, argument, instructions, patch, pointer, value},
+        arm64::{Op, Slot, argument, instructions, patch, pointer, value},
         functions,
     },
     progress::{Progress, Step},
@@ -376,7 +376,7 @@ pub fn prepare(
     edits.push(origin(guard - 1, at(gate)?)?);
     edits.push(origin(jump, at(parsed)?)?);
     let used = bytes.len();
-    let mut edit = arm64::padded(image, start..prefix, bytes)?;
+    let mut edit = image.padded(start..prefix, bytes)?;
     edit.bytes.extend_from_slice(PREFIX.as_bytes());
     edit.bytes.resize((end - start) as usize, 0);
     edit.range.end = edit.range.start + edit.bytes.len();
@@ -569,7 +569,7 @@ fn summary(
     if !site.range.contains(&call) || !site.range.contains(&(call + 3)) {
         return Err("摘要刷新调用超出异常清理范围".into());
     }
-    let mut edits = vec![arm64::padded(image, start..end, bytes)?];
+    let mut edits = vec![image.padded(start..end, bytes)?];
     let mut code = Block::new();
     aarch64!(code; b @{end};);
     edits.push(patch(image, compare[0].ip()..compare[3].ip() + 4, code)?);
@@ -880,7 +880,7 @@ fn view(
         let (bytes, layout) = code.encode(begin)?;
         let compare = layout.label_ip(compare).ok_or("找不到视图比较位置")?;
         let resume = layout.label_ip(resume).ok_or("找不到视图读取返回位置")?;
-        edits.push(arm64::padded(image, begin..getter, bytes)?);
+        edits.push(image.padded(begin..getter, bytes)?);
         let mut code = Block::new();
         aarch64!(code; b @{compare};);
         edits.push(patch(

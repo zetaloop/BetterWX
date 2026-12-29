@@ -158,6 +158,17 @@ pub fn reencode(
     })
 }
 
+pub fn patch(image: &Image<'_>, range: Range<u64>, code: Block) -> Result<Edit> {
+    let (bytes, _) = code.encode(range.start)?;
+    image.padded(range, bytes)
+}
+
+pub fn call_patch(image: &Image<'_>, op: &Record, target: u64) -> Result<Edit> {
+    let mut code = Block::new(Bits64);
+    code.call(target);
+    patch(image, op.ip()..op.end(), code)
+}
+
 #[derive(Default)]
 pub struct Analysis {
     body: Vec<(u64, usize, Instruction)>,

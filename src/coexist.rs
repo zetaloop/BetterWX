@@ -635,24 +635,12 @@ fn forward(
     x86!(any_title; xor r9d, r9d;);
     let mut validate = Block::new(Bits64);
     validate.jmp(check);
-    let mut edits = Vec::new();
-    for (start, end, mut bytes) in [
-        (begin, check, filter),
-        (branch.ip(), next, other.encode(branch.ip())?.0),
-        (title.ip(), title.end(), any_title.encode(title.ip())?.0),
-        (resume.ip(), resume.end(), validate.encode(resume.ip())?.0),
-    ] {
-        let length = end
-            .checked_sub(start)
-            .filter(|&len| len >= bytes.len() as u64)
-            .ok_or("原消息窗口查找代码的空间不足")? as usize;
-        bytes.resize(length, 0x90);
-        let offset = image.offset(start)?;
-        edits.push(Edit {
-            range: offset..offset + length,
-            bytes,
-        });
-    }
+    let mut edits = vec![
+        image.padded(begin..check, filter)?,
+        x64::patch(image, branch.ip()..next, other)?,
+        x64::patch(image, title.ip()..title.end(), any_title)?,
+        x64::patch(image, resume.ip()..resume.end(), validate)?,
+    ];
     for state in image.exception_states(function.start)? {
         if (begin..check).contains(&state.instruction) && state.state != -1 {
             edits.push(Edit {

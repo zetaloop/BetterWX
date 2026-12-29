@@ -1015,21 +1015,51 @@ impl<'a> Image<'a> {
         self.replace_function(function, bytes, &unwind.to_le_bytes())
     }
 
+    fn code_space(&self, range: &Range<u64>, needed: usize) -> Result<usize> {
+        let size = usize::try_from(range.end.checked_sub(range.start).ok_or("指令范围无效")?)?;
+        if needed > size {
+            return Err(format!(
+                "RVA {:#x} 的指令空间不足：需要 {needed} 字节，可用 {size} 字节",
+                range.start - self.base()
+            )
+            .into());
+        }
+        Ok(size)
+    }
+
+    pub fn padded(&self, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
+        let size = self.code_space(&range, bytes.len())?;
+        self.data(range.start, size)?;
+        if bytes.len() < size {
+            match self.architecture() {
+                Architecture::X86_64 => bytes.resize(size, 0x90),
+                Architecture::Aarch64 => {
+                    use niceasm::aarch64::{Mnemonic, assemble};
+                    let nop = assemble(Mnemonic::NOP, &[], 0)?.to_le_bytes();
+                    if !(size - bytes.len()).is_multiple_of(nop.len()) {
+                        return Err("指令填充范围未对齐".into());
+                    }
+                    while bytes.len() < size {
+                        bytes.extend_from_slice(&nop);
+                    }
+                }
+                _ => return Err("无法填充该架构的指令".into()),
+            }
+        }
+        let offset = self.offset(range.start)?;
+        Ok(Edit {
+            range: offset..offset + size,
+            bytes,
+        })
+    }
+
     pub fn replace_function(
         &self,
         function: &Range<u64>,
         bytes: Vec<u8>,
         unwind: &[u8],
     ) -> Result<Vec<Edit>> {
-        let size = usize::try_from(function.end - function.start)?;
-        if bytes.len() > size {
-            return Err(format!(
-                "RVA {:#x} 的指令空间不足：需要 {} 字节，可用 {size} 字节",
-                function.start - self.base(),
-                bytes.len(),
-            )
-            .into());
-        }
+        self.code_space(function, bytes.len())?;
         let offset = self.offset(function.start)?;
         let mut edits = vec![Edit {
             range: offset..offset + bytes.len(),
@@ -1313,15 +1343,7 @@ impl<'a> Image<'a> {
         bytes: Vec<u8>,
         address: impl Fn(u64) -> Option<u64>,
     ) -> Result<Vec<Edit>> {
-        let length = usize::try_from(function.end - function.start)?;
-        if bytes.len() > length {
-            return Err(format!(
-                "RVA {:#x} 的指令空间不足：需要 {} 字节，可用 {length} 字节",
-                function.start - self.base(),
-                bytes.len(),
-            )
-            .into());
-        }
+        self.code_space(function, bytes.len())?;
         let prologue = self.prologue(function)?;
         if bytes.get(..prologue) != Some(self.data(function.start, prologue)?) {
             return Err("重排后的函数序言与展开信息不符".into());

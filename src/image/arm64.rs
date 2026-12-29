@@ -353,30 +353,7 @@ pub fn reencode(
 
 pub fn patch(image: &Image<'_>, range: Range<u64>, code: Block<'_>) -> Result<Edit> {
     let (bytes, _) = code.encode(range.start)?;
-    padded(image, range, bytes)
-}
-
-pub fn padded(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
-    let size = usize::try_from(range.end - range.start)?;
-    if bytes.len() > size {
-        return Err(format!(
-            "RVA {:#x} 的指令空间不足：需要 {} 字节，可用 {size} 字节",
-            range.start - image.base(),
-            bytes.len()
-        )
-        .into());
-    }
-    if bytes.len() < size {
-        let nop = aarch64::assemble(Mnemonic::NOP, &[], 0)?.to_le_bytes();
-        while bytes.len() < size {
-            bytes.extend_from_slice(&nop);
-        }
-    }
-    let offset = image.offset(range.start)?;
-    Ok(Edit {
-        range: offset..offset + size,
-        bytes,
-    })
+    image.padded(range, bytes)
 }
 
 pub fn call_patch(image: &Image<'_>, address: u64, target: u64) -> Result<Edit> {

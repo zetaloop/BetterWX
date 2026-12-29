@@ -158,7 +158,7 @@ pub(super) fn source(image: &Image<'_>, task: &Range<u64>, site: u64) -> Result<
     enter.branch(M::B, layout.label_ip(begin).ok_or("找不到消息查找入口")?);
     Ok(vec![
         arm64::patch(image, record.ip()..output.ip(), enter)?,
-        arm64::padded(image, start..load.ip(), bytes)?,
+        image.padded(start..load.ip(), bytes)?,
     ])
 }
 

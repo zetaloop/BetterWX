@@ -215,7 +215,7 @@ pub(super) fn preview(
         b @{setter};
     );
     let (bytes, layout) = c.encode(start)?;
-    out.push(crate::image::arm64::padded(image, start..end, bytes)?);
+    out.push(image.padded(start..end, bytes)?);
     for (pc, label) in [(b[at].ip(), build), (b[bind].ip(), bind_entry)] {
         let to = layout.label_ip(label).ok_or("缺少预览分派入口")?;
         out.push(crate::image::arm64::call_patch(image, pc, to)?);

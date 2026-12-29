@@ -278,7 +278,7 @@ pub(super) fn schedule(image: &Image<'_>, range: &Range<u64>) -> Result<Vec<Edit
     }
     Ok(vec![
         patch(image, gate.ip()..success, pred)?,
-        arm64::padded(image, cleanup..failure, bytes)?,
+        image.padded(cleanup..failure, bytes)?,
     ])
 }
 

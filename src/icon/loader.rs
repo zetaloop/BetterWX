@@ -74,14 +74,7 @@ pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edi
         _ => return Err("无法分析该架构的菜单栏图标".into()),
     };
     let end = path.start + path.bytes.len() as u64;
-    if end > path.limit {
-        return Err(format!(
-            "图标路径需要 {} 字节，可用 {} 字节",
-            path.bytes.len(),
-            path.limit - path.start
-        )
-        .into());
-    }
+    let code = image.padded(path.start..path.limit, path.bytes)?;
     let sites = image.exception_sites(f.start)?;
     let [initial, owner, rest @ ..] = sites.as_slice() else {
         return Err("找不到图标路径的异常清理范围".into());
@@ -93,18 +86,8 @@ pub(super) fn prepare(image: &Image<'_>, step: &Step) -> Result<(Vec<Edit>, [Edi
     {
         return Err("无法识别图标路径的异常清理".into());
     }
-    let mut code = path.bytes;
-    match image.architecture() {
-        Architecture::X86_64 => code.resize((path.limit - path.start) as usize, 0x90),
-        Architecture::Aarch64 => {
-            while code.len() < (path.limit - path.start) as usize {
-                code.extend(0xd503201fu32.to_le_bytes());
-            }
-        }
-        _ => unreachable!(),
-    }
     let edits = vec![
-        edit(image, path.start, code)?,
+        code,
         initial.edit(f.start, f.start..path.owned, 0)?,
         owner.edit(f.start, path.owned..end, owner.landing)?,
     ];

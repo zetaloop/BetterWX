@@ -12,15 +12,13 @@ use super::super::{
     ADD, GROUP, Message, POSITION, PREFIX, REFRESH, REVOKE, SESSION, SORT, SUMMARY, TIME, UNREAD,
     VIEW, unique,
 };
-use super::{
-    Comparison, Slot, branch, call_patch, calls, parser, patch, summary_check, target, wrapper,
-};
+use super::{Comparison, Slot, branch, calls, parser, summary_check, target, wrapper};
 use crate::{
     Result,
     feature::Edit,
     image::{
         Image, Query, References, Symbols, functions,
-        x64::{self, Op, argument},
+        x64::{self, Op, argument, call_patch, patch},
     },
     progress::{Progress, Step},
 };
@@ -89,8 +87,7 @@ pub fn finish(
     edits.extend(plan.deletions);
     let mut code = Block::new(Bits64);
     x86!(code; call @{cleanup.start}; test al, al; jz @{plan.missing};);
-    let bytes = code.encode(plan.condition.start)?.0;
-    edits.push(patch(image, plan.condition, bytes)?);
+    edits.push(patch(image, plan.condition, code)?);
     edits.extend(plan.storage);
     step.finish(format!(
         "图片组继承条件：call 0x{:08X}；test al,al；je 跳过继承\n\
@@ -570,7 +567,7 @@ fn notice(
     );
     let (bytes, layout) = code.encode(range.start)?;
     let size = bytes.len();
-    let edit = patch(image, range.clone(), bytes)?;
+    let edit = image.padded(range.clone(), bytes)?;
     let address = u32::try_from(
         layout
             .label_ip(resumed)
@@ -758,7 +755,7 @@ fn add_arguments(
     bytes.resize(available, 0x90);
     let mut invoke = Block::new(Bits64);
     invoke.call(target).encode_into(call.ip(), &mut bytes)?;
-    patch(image, getter.end()..call.end(), bytes)
+    image.padded(getter.end()..call.end(), bytes)
 }
 
 fn empty_result(
@@ -818,7 +815,7 @@ fn empty_result(
     if destroy.call_target().is_none() {
         return Err("无法识别消息析构调用".into());
     }
-    patch(image, start..end, bytes)
+    image.padded(start..end, bytes)
 }
 
 fn unread_count(image: &Image<'_>, instructions: &[Record], call: usize) -> Result<Edit> {
@@ -838,11 +835,7 @@ fn unread_count(image: &Image<'_>, instructions: &[Record], call: usize) -> Resu
         Some(op) if op.instruction().mnemonic() == Mnemonic::NOP => op.end(),
         _ => instructions[call].end(),
     };
-    patch(
-        image,
-        instructions[start].ip()..end,
-        assembler.encode(instructions[start].ip())?.0,
-    )
+    patch(image, instructions[start].ip()..end, assembler)
 }
 
 struct Summary {
@@ -951,7 +944,7 @@ impl Summary {
         if end > removed.end {
             return Err("摘要刷新的指令空间不足".into());
         }
-        edits.push(patch(image, address..end, bytes)?);
+        edits.push(image.padded(address..end, bytes)?);
         edits.push(branch(image, continuation, address)?);
         Ok((edits, cleanup))
     }
@@ -1268,7 +1261,7 @@ fn view<'a>(
         edits.push(patch(
             image,
             start..instructions[comparison.order].end(),
-            code.encode(start)?.0,
+            code,
         )?);
     }
     Ok(edits)
@@ -1333,9 +1326,5 @@ fn view_item(
         test {result}, {result};
         jz @{absent};
     );
-    patch(
-        image,
-        instructions[start].ip()..end,
-        code.encode(instructions[start].ip())?.0,
-    )
+    patch(image, instructions[start].ip()..end, code)
 }

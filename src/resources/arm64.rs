@@ -360,7 +360,7 @@ fn download_all(
             landing(&exceptions, constructor.allocation)?,
         )],
     )?;
-    edits.push(arm64::padded(image, constructor.range.clone(), bytes)?);
+    edits.push(image.padded(constructor.range.clone(), bytes)?);
     edits.push(patch(
         image,
         body[check].ip()..body[check].ip() + 4,
@@ -504,7 +504,7 @@ fn queue(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
         }
     }
     let (bytes, sites) = arm64::reencode(image, function, code, &labels)?;
-    let mut edits = vec![arm64::padded(image, function.clone(), bytes)?];
+    let mut edits = vec![image.padded(function.clone(), bytes)?];
     for site in sites {
         edits.push(site.edit(function.start, site.range.clone(), site.landing)?);
     }
@@ -738,7 +738,7 @@ fn restore(
                 (local_result..local_result + 4, allocation_landing),
             ],
         )?);
-        edits.push(arm64::padded(image, range, bytes)?);
+        edits.push(image.padded(range, bytes)?);
         edits.push(branch(image, body[begin].ip(), address(early)?)?);
     }
     Ok(edits)

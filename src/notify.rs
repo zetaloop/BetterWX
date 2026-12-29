@@ -16,7 +16,7 @@ use crate::{
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{
         Image, References, Symbols, functions, unique,
-        x64::{self, Op},
+        x64::{self, Op, call_patch, patch},
     },
     progress::Progress,
     xlog,
@@ -789,26 +789,6 @@ fn finish_bytes(
         });
     }
     Ok(edits)
-}
-
-fn patch(image: &Image<'_>, range: Range<u64>, code: Block) -> Result<Edit> {
-    let (mut bytes, _) = code.encode(range.start)?;
-    let size = usize::try_from(range.end - range.start)?;
-    if bytes.len() > size {
-        return Err(format!("RVA {:#x} 的指令空间不足", range.start - image.base()).into());
-    }
-    bytes.resize(size, 0x90);
-    let offset = image.offset(range.start)?;
-    Ok(Edit {
-        range: offset..offset + size,
-        bytes,
-    })
-}
-
-fn redirect(image: &Image<'_>, op: &Record, target: u64) -> Result<Edit> {
-    let mut code = Block::new(Bits64);
-    code.call(target);
-    patch(image, op.ip()..op.end(), code)
 }
 
 fn com(code: &mut Block, method: i32) {
@@ -2123,8 +2103,8 @@ fn prepare(
             .filter(|op| op.call_target() == Some(found[LOAD].start)),
         "通知初始化调用",
     )?;
-    edits.push(redirect(image, load, found[CREATE].start)?);
-    edits.push(redirect(image, &alert_call, found[SHOW].start)?);
+    edits.push(call_patch(image, load, found[CREATE].start)?);
+    edits.push(call_patch(image, &alert_call, found[SHOW].start)?);
     let destructor = x64::instructions(image, &found[DESTROY])?;
     let receiver = saved_argument(&destructor, R::RCX)?;
     let mut code = Block::new(Bits64);

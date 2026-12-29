@@ -35,21 +35,6 @@ fn item(image: &Image<'_>, a: u64, b: Vec<u8>) -> Result<Edit> {
     })
 }
 
-fn region(image: &Image<'_>, r: Range<u64>, mut b: Vec<u8>) -> Result<Edit> {
-    let n = usize::try_from(r.end - r.start)?;
-    if b.len() > n {
-        return Err(format!("启动通知代码需要 {} 字节，可用 {n}", b.len()).into());
-    }
-    if image.architecture() == object::Architecture::Aarch64 {
-        while b.len() < n {
-            b.extend(0xd503201fu32.to_le_bytes());
-        }
-    } else {
-        b.resize(n, 0x90);
-    }
-    item(image, r.start, b)
-}
-
 // Only the observer's one retained distributed center stays live across this range.
 fn cleanup(image: &Image<'_>, f: &Range<u64>, area: Range<u64>, site: u64) -> Result<Edit> {
     let rows = image.exception_sites(f.start)?;

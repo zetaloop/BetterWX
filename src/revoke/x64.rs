@@ -81,30 +81,10 @@ fn wrapper(image: &Image<'_>, body: &[Record], target: u64) -> Result<u64> {
     unique(found, "原生调用包装函数")
 }
 
-fn patch(image: &Image<'_>, range: Range<u64>, mut bytes: Vec<u8>) -> Result<Edit> {
-    let size = usize::try_from(range.end - range.start)?;
-    if bytes.len() > size {
-        return Err(format!("RVA {:#x} 的指令空间不足", range.start - image.base()).into());
-    }
-    bytes.resize(size, 0x90);
-    let offset = image.offset(range.start)?;
-    Ok(Edit {
-        range: offset..offset + size,
-        bytes,
-    })
-}
-
-fn call_patch(image: &Image<'_>, op: &Record, target: u64) -> Result<Edit> {
-    let mut code = Block::new(Bits64);
-    code.call(target);
-    patch(image, op.ip()..op.end(), code.encode(op.ip())?.0)
-}
-
 fn branch(image: &Image<'_>, range: Range<u64>, to: u64) -> Result<Edit> {
     let mut code = Block::new(Bits64);
     code.jmp(to);
-    let bytes = code.encode(range.start)?.0;
-    patch(image, range, bytes)
+    x64::patch(image, range, code)
 }
 
 fn parser(image: &Image<'_>, body: &[Record], tip: Slot, reg: R) -> Result<u64> {

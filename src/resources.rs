@@ -16,7 +16,7 @@ use crate::{
     feature::{Analysis, Edit, Feature, Mode, Target},
     image::{
         Image, References, Symbols, functions, locate, strings, unique,
-        x64::{self, Op, argument, dword, instructions},
+        x64::{self, Op, argument, dword, instructions, patch},
     },
     progress::Progress,
     xlog,
@@ -155,33 +155,15 @@ fn getters(image: &Image<'_>, body: &[Record]) -> Result<Vec<usize>> {
     Ok(found)
 }
 
-fn patch(image: &Image<'_>, range: Range<u64>, bytes: &[u8]) -> Result<Edit> {
-    let size = usize::try_from(range.end - range.start)?;
-    if bytes.len() > size {
-        return Err("原指令空间不足".into());
-    }
-    image.data(range.start, size)?;
-    let offset = image.offset(range.start)?;
-    let mut bytes = bytes.to_vec();
-    bytes.resize(size, 0x90);
-    Ok(Edit {
-        range: offset..offset + size,
-        bytes,
-    })
-}
-
 fn replace(image: &Image<'_>, op: &Record, inst: Instruction) -> Result<Edit> {
-    patch(
-        image,
-        op.ip()..op.end(),
-        x86::encode(Bits64, &inst, op.ip())?.bytes(),
-    )
+    let encoded = x86::encode(Bits64, &inst, op.ip())?;
+    image.padded(op.ip()..op.end(), encoded.bytes().to_vec())
 }
 
 fn set(image: &Image<'_>, op: &Record, value: u32) -> Result<Edit> {
     let mut updated = op.clone();
     updated.edit(|i| i.set_operand(1, value.into()))?;
-    patch(image, op.ip()..op.end(), updated.bytes())
+    image.padded(op.ip()..op.end(), updated.bytes().to_vec())
 }
 
 fn receive(image: &Image<'_>, body: &[Record], download: u64, all: u64) -> Result<Vec<Edit>> {
@@ -249,11 +231,7 @@ fn receive(image: &Image<'_>, body: &[Record], download: u64, all: u64) -> Resul
             if kind.instruction().code() != Code::MOV_GPR32_IMM32 {
                 return Err("无法识别收件下载的资源类型参数".into());
             }
-            edits.push(patch(
-                image,
-                begin..body[end].end(),
-                &code.encode(begin)?.0,
-            )?);
+            edits.push(patch(image, begin..body[end].end(), code)?);
             edits.push(set(image, kind, 0)?);
         }
         object::BinaryFormat::MachO => {
@@ -280,21 +258,13 @@ fn receive(image: &Image<'_>, body: &[Record], download: u64, all: u64) -> Resul
                 setup.push(op);
             }
             x86!(setup; xor ecx, ecx; mov r8d, 300;);
-            edits.push(patch(
-                image,
-                args..body[first].ip(),
-                &setup.encode(args)?.0,
-            )?);
+            edits.push(patch(image, args..body[first].ip(), setup)?);
             let output = argument(body, next, R::RDI)?;
             if output.instruction().mnemonic() != Mnemonic::LEA || output.ip() <= body[end].ip() {
                 return Err("找不到下载管理器的返回对象".into());
             }
             code.jmp(output.ip());
-            edits.push(patch(
-                image,
-                begin..body[start + 1].end(),
-                &code.encode(begin)?.0,
-            )?);
+            edits.push(patch(image, begin..body[start + 1].end(), code)?);
             if let [_, second] = downloads[..] {
                 let manager = body[next]
                     .call_target()
@@ -489,7 +459,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
         }),
         "待下载任务大小条件",
     )?;
-    edits.push(patch(image, size.ip()..size.end(), &[])?);
+    edits.push(image.padded(size.ip()..size.end(), Vec::new())?);
     let field = unique(getters(image, &body)?, "消息预下载优先级读取")?;
     let check = body[field + 1..]
         .iter()
@@ -498,7 +468,7 @@ fn save(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
     if check.instruction().mnemonic() != Mnemonic::JLE {
         return Err("无法识别消息预下载优先级条件".into());
     }
-    edits.push(patch(image, check.ip()..check.end(), &[])?);
+    edits.push(image.padded(check.ip()..check.end(), Vec::new())?);
     let function = image.function(target)?.ok_or("找不到任务查询函数")?;
     let body = instructions(image, &function)?;
     let (condition, priority) = unique(
@@ -569,7 +539,7 @@ fn local(image: &Image<'_>, function: &Range<u64>) -> Result<Vec<Edit>> {
             branch,
             Instruction::new(Code::JB_RELBRD, &[Operand::Branch(target)])?,
         )?,
-        patch(image, priority.ip()..priority.end(), &[])?,
+        image.padded(priority.ip()..priority.end(), Vec::new())?,
     ])
 }
 

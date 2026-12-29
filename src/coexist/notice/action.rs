@@ -16,12 +16,12 @@ pub(super) fn prepare(
         true,
     )?;
     let selector = objc::selectors(image, image.chained_pointers()?, "notification")?;
-    let (area, old_call, call_end, mut code) =
-        if image.architecture() == object::Architecture::Aarch64 {
-            aarch64(image, function, origin.send, owned, &selector, target)?
-        } else {
-            x64(image, function, owned, &selector, target)?
-        };
+    let (area, old_call, call_end, code) = if image.architecture() == object::Architecture::Aarch64
+    {
+        aarch64(image, function, origin.send, owned, &selector, target)?
+    } else {
+        x64(image, function, owned, &selector, target)?
+    };
     let rows = image.exception_sites(function.start)?;
     let state = |pc| {
         rows.iter()
@@ -33,22 +33,7 @@ pub(super) fn prepare(
     {
         return Err("通知来源判断的异常清理不匹配".into());
     }
-    let length = (area.end - area.start) as usize;
-    if code.len() > length {
-        return Err("通知来源判断超出原调用位置".into());
-    }
-    if image.architecture() == object::Architecture::Aarch64 {
-        while code.len() < length {
-            code.extend(0xd503201fu32.to_le_bytes());
-        }
-    } else {
-        code.resize(length, 0x90);
-    }
-    let start = image.offset(area.start)?;
-    Ok(Edit {
-        range: start..start + length,
-        bytes: code,
-    })
+    image.padded(area, code)
 }
 
 type Code = (Range<u64>, u64, u64, Vec<u8>);

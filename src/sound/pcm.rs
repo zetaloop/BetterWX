@@ -416,13 +416,10 @@ fn x64(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
         lea rdi, [rbp + {path}];
         call @{api.destructor};
     );
-    let (mut code, layout) = c.encode(start)?;
+    let (code, layout) = c.encode(start)?;
     let address = |label| layout.label_ip(label).ok_or("找不到声音路径的调用范围");
     let [pre, owned] = player.ownership(start, address(owned)?, address(end)?)?;
-    if code.len() < (limit - start) as usize {
-        code.resize((limit - start) as usize, 0x90);
-    }
-    Ok(vec![edit(image, start..limit, code)?, cleanup, pre, owned])
+    Ok(vec![image.padded(start..limit, code)?, cleanup, pre, owned])
 }
 
 fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<Vec<Edit>> {
@@ -569,8 +566,8 @@ fn arm(image: &Image<'_>, player: &Player, api: &Api, names: &[u64]) -> Result<V
     let address = |label| layout.label_ip(label).ok_or("找不到声音读取位置");
     let [pre, owner] = player.ownership(start, address(owned)?, address(end)?)?;
     Ok(vec![
-        arm64::padded(image, start..success, bytes)?,
-        arm64::padded(image, raw..failure, tail)?,
+        image.padded(start..success, bytes)?,
+        image.padded(raw..failure, tail)?,
         cleanup,
         pre,
         owner,

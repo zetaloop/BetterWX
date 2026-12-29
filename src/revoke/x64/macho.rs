@@ -11,7 +11,7 @@ use niceasm::{
 use super::super::{
     ADD, Message, PREFIX, REFRESH, REVOKE, SESSION, SORT, SUMMARY, TIME, UNREAD, VIEW, unique,
 };
-use super::{Comparison, Slot, branch, calls, parser, patch, summary_check, target, wrapper};
+use super::{Comparison, Slot, branch, calls, parser, summary_check, target, wrapper};
 use crate::{
     Result,
     feature::Edit,
@@ -278,11 +278,7 @@ pub fn prepare(
     let flag = argument(&unread, session, R::R9D)?;
     let mut unread_flag = Block::new(Bits64);
     x86!(unread_flag; push 1; pop r9;);
-    edits.push(patch(
-        image,
-        flag.ip()..flag.end(),
-        unread_flag.encode(flag.ip())?.0,
-    )?);
+    edits.push(x64::patch(image, flag.ip()..flag.end(), unread_flag)?);
     edits.extend(summary(
         image,
         &found[SUMMARY],
@@ -511,7 +507,7 @@ fn summary(
     }
     let edits = vec![
         branch(image, compare[0].ip()..compare[2].end(), end)?,
-        patch(image, start..end, bytes)?,
+        image.padded(start..end, bytes)?,
         branch(image, continuation.ip()..continuation.end(), start)?,
     ];
     Ok(edits)
@@ -721,7 +717,7 @@ fn view(
             .call(accessor)
             .jmp(resume)
             .encode_into(island, &mut bytes)?;
-        edits.push(patch(image, start..end, bytes)?);
+        edits.push(image.padded(start..end, bytes)?);
     }
     step.record(format!(
         "视图访问：call 0x{:08X} → call 0x{:08X}",
@@ -799,7 +795,7 @@ fn view_item(
     let start = body[start].ip();
     let (bytes, layout) = code.encode(start)?;
     Ok((
-        patch(image, start..increment.end(), bytes)?,
+        image.padded(start..increment.end(), bytes)?,
         layout.label_ip(resume).ok_or("找不到消息视图入口")?,
     ))
 }

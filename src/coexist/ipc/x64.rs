@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::x64::{Op, argument, dword, instructions};
+use crate::image::x64::{Op, argument, call_patch, dword, instructions, patch};
 use niceasm::{
     x86,
     x86::{Bitness::Bits64, Block, Code, Instruction, Mnemonic, Record, Register as R},
@@ -107,12 +107,7 @@ pub(super) fn prepare(
     let [name] = hits[..] else {
         return Err("无法唯一定位启动通知的名称读取".into());
     };
-    let redirect = |op: &Record| {
-        let mut c = Block::new(Bits64);
-        c.call(a);
-        region(image, op.ip()..op.end(), c.encode(op.ip())?.0)
-    };
-    edits.push(redirect(name)?);
+    edits.push(call_patch(image, name, a)?);
     let b = instructions(image, post)?;
     let p = b
         .iter()
@@ -144,12 +139,8 @@ pub(super) fn prepare(
         Code::MOV_GPR32_RM32,
         &[R::ESI.into(), dword(save)?.into()],
     )?);
-    edits.push(region(
-        image,
-        b[p].ip()..b[format].ip(),
-        c.encode(b[p].ip())?.0,
-    )?);
-    edits.push(redirect(&b[format])?);
+    edits.push(patch(image, b[p].ip()..b[format].ip(), c)?);
+    edits.push(call_patch(image, &b[format], a)?);
     let conv = b
         .iter()
         .enumerate()
@@ -186,7 +177,7 @@ pub(super) fn prepare(
     let low = dword(pidreg)?;
     x86!(c; xor {low}, {low};);
     let start = b[begin - 1].ip();
-    edits.push(region(image, start..b[conv + 3].ip(), c.encode(start)?.0)?);
+    edits.push(patch(image, start..b[conv + 3].ip(), c)?);
     let b = instructions(image, init)?;
     let n = b
         .iter()
@@ -257,7 +248,7 @@ pub(super) fn prepare(
         xor r9d, r9d;
         call qword [rip + @{api.send}];
     );
-    edits.push(region(image, range.clone(), c.encode(range.start)?.0)?);
+    edits.push(patch(image, range.clone(), c)?);
     edits.push(cleanup(image, init, range, b[pos].ip())?);
     Ok(edits)
 }

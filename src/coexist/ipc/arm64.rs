@@ -150,11 +150,7 @@ pub(super) fn prepare(
     let save_w = Register::new(RegisterClass::W, save).ok_or("找不到接收进程编号保存")?;
     let mut c = Block::new();
     aarch64!(c; mov w1, {save_w}; mov x0, xzr;);
-    edits.push(region(
-        image,
-        b[p].ip()..b[format].ip(),
-        c.encode(b[p].ip())?.0,
-    )?);
+    edits.push(arm64::patch(image, b[p].ip()..b[format].ip(), c)?);
     edits.push(arm64::call_patch(image, b[format].ip(), a)?);
     let n = (format + 1..b.len())
         .find(|&i| slot(image, &b, i, api.send).is_some_and(|s| api.utf8.contains(&s)))
@@ -189,11 +185,7 @@ pub(super) fn prepare(
     }
     let mut c = Block::new();
     aarch64!(c; mov x0, {hold}; mov {hold}, xzr;);
-    edits.push(region(
-        image,
-        b[start].ip()..b[owned].ip(),
-        c.encode(b[start].ip())?.0,
-    )?);
+    edits.push(arm64::patch(image, b[start].ip()..b[owned].ip(), c)?);
 
     let b = instructions(image, init)?;
     let n = b
@@ -291,7 +283,7 @@ pub(super) fn prepare(
         bl @{add_call};
         mov x0, {reg};
     );
-    edits.push(region(image, range.clone(), c.encode(range.start)?.0)?);
+    edits.push(arm64::patch(image, range.clone(), c)?);
     edits.push(cleanup(image, init, range, b[add].ip())?);
     Ok(edits)
 }

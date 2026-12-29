@@ -10,23 +10,9 @@ use crate::{
     feature::Edit,
     image::{
         Image,
-        x64::{Op, argument, instructions},
+        x64::{Op, argument, instructions, patch},
     },
 };
-
-fn patch(image: &Image<'_>, range: Range<u64>, code: Block) -> Result<Edit> {
-    let mut bytes = code.encode(range.start)?.0;
-    let n = usize::try_from(range.end - range.start)?;
-    if bytes.len() > n {
-        return Err("实例锁改写超出原指令范围".into());
-    }
-    bytes.resize(n, 0x90);
-    let start = image.offset(range.start)?;
-    Ok(Edit {
-        range: start..start + n,
-        bytes,
-    })
-}
 
 pub(super) fn acquire(
     image: &Image<'_>,
