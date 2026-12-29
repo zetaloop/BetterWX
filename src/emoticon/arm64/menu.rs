@@ -3,7 +3,7 @@ use super::*;
 use crate::image::arm64::{Op, argument, instructions, pointer, value};
 use niceasm::{
     aarch64,
-    aarch64::{Mnemonic, Register},
+    aarch64::{Mnemonic, Operand, Register},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,30 +21,18 @@ pub(super) fn menu_api(
         }),
         "文件复制菜单",
     )?;
-    let role = b[..append]
-        .iter()
-        .rposition(|op| {
-            op.mnemonic() == Mnemonic::STR
-                && op.reg(0) == Some(8)
-                && op.memory().is_some_and(|s| s.base == 31)
-        })
-        .unwrap_or(append);
-    let mut labels = Vec::new();
-    for (i, w) in b[..role].windows(2).enumerate() {
-        if let Some(target) = w[0].call_target()
-            && w[1].mnemonic() == Mnemonic::CBZ
-            && w[1].word() >> 31 == 1
-            && w[1].reg(0) == Some(0)
-        {
-            labels.push((i, target));
-        }
-    }
-    let (text_i, text) = unique(labels, "复制菜单标题")?;
-    let blocked = b[..text_i]
-        .iter()
-        .rev()
-        .find_map(Op::call_target)
-        .ok_or("缺少复制条件")?;
+    let (blocked, text) = unique(
+        b[..append]
+            .array_windows()
+            .filter_map(|[check, skip, title]| {
+                (skip.mnemonic() == Mnemonic::TBNZ
+                    && skip.register(0) == Some(Register::W0)
+                    && skip.instruction().operand(1) == Some(Operand::Immediate(0))
+                    && skip.instruction().branch_target()? > b[append].ip())
+                .then_some((check.call_target()?, title.call_target()?))
+            }),
+        "复制菜单标题",
+    )?;
     if !image.addresses(file)?.contains(&table) {
         return Err("缺少文件菜单复制回调".into());
     }

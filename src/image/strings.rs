@@ -109,8 +109,12 @@ pub fn libcxx_destructor(image: &Image<'_>, body: &[Record]) -> Result<(u64, u64
     Ok((drop, free))
 }
 
-fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
-    let (drop, free) = libcxx_destructor(image, body)?;
+pub fn libcxx(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    body: &[Record],
+    free: u64,
+) -> Result<Vec<Cleanup>> {
     let mut cleanup = Vec::new();
     for (i, part) in body.windows(6).enumerate() {
         let Some(slot) = part[0].memory().map(|m| m.displacement) else {
@@ -127,7 +131,7 @@ fn libcxx(image: &Image<'_>, body: &[Record]) -> Result<(Vec<Cleanup>, u64)> {
             });
         }
     }
-    Ok((cleanup, drop))
+    reusable(image, function, body, cleanup)
 }
 
 // Passing the object to the destructor changes RDI even when the string is short.
@@ -183,12 +187,22 @@ pub fn releases(
     function: &Range<u64>,
     body: &[Record],
 ) -> Result<(Vec<Cleanup>, u64)> {
-    let pe = image.format() == object::BinaryFormat::Pe;
-    let (mut cleanup, target) = if pe {
-        msvc(image, function, body, function.end)?
+    if image.format() == object::BinaryFormat::Pe {
+        let (cleanup, target) = msvc(image, function, body, function.end)?;
+        Ok((reusable(image, function, body, cleanup)?, target))
     } else {
-        libcxx(image, body)?
-    };
+        let (drop, free) = libcxx_destructor(image, body)?;
+        Ok((libcxx(image, function, body, free)?, drop))
+    }
+}
+
+fn reusable(
+    image: &Image<'_>,
+    function: &Range<u64>,
+    body: &[Record],
+    mut cleanup: Vec<Cleanup>,
+) -> Result<Vec<Cleanup>> {
+    let pe = image.format() == object::BinaryFormat::Pe;
     let landing: BTreeSet<_> = if pe {
         BTreeSet::new()
     } else {
@@ -227,7 +241,7 @@ pub fn releases(
         }
         true
     });
-    Ok((cleanup, target))
+    Ok(cleanup)
 }
 
 pub fn msvc(

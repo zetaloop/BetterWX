@@ -18,7 +18,7 @@ use crate::{
     Result,
     feature::Edit,
     image::{
-        Image, References,
+        Image, References, strings,
         x64::{self, Op, argument, calls, instructions, literal},
     },
     progress::Progress,
@@ -369,27 +369,18 @@ pub fn find(
         "复制菜单回调构造",
     )?;
     let (copy_text, copy_blocked) = if image.format() == object::BinaryFormat::MachO {
-        let text = unique(
-            calls(&file_body[..table_index]).filter_map(|(index, _)| {
-                let next = file_body[index + 1..table_index].iter().find(|op| {
-                    op.instruction().mnemonic() != Mnemonic::NOP
-                        && !(op.instruction().mnemonic() == Mnemonic::MOV
-                            && op.instruction().register(0).is_some()
-                            && op.instruction().register(0) != Some(R::RAX)
-                            && op.instruction().register(1) == Some(R::RAX))
-                })?;
-                (next.instruction().mnemonic() == Mnemonic::TEST
-                    && next.instruction().register(0) == Some(R::RAX)
-                    && next.instruction().register(1) == Some(R::RAX))
-                .then_some(index)
-            }),
+        unique(
+            file_body[..table_index]
+                .array_windows()
+                .filter_map(|[check, test, skip, title]| {
+                    (test.instruction().mnemonic() == Mnemonic::TEST
+                        && test.instruction().operands().eq([R::AL.into(); 2])
+                        && skip.instruction().mnemonic() == Mnemonic::JNZ
+                        && skip.instruction().near_branch_target()? > file_body[table_index].ip())
+                    .then_some((title.call_target()?, check.call_target()?))
+                }),
             "复制菜单文字",
-        )?;
-        let blocked = calls(&file_body[..text])
-            .next_back()
-            .ok_or("找不到复制菜单条件")?
-            .1;
-        (branch_target(&file_body[text])?, blocked)
+        )?
     } else {
         (
             calls(&file_body[table_index..])
@@ -1246,16 +1237,14 @@ fn compact_data(
             return Ok(None);
         }
         let target = branch_target(branch)?;
-        let mut end = position(body, target)?;
-        if end <= index {
-            let Some(jump) = body[index + 3..].iter().position(|op| {
-                op.instruction().mnemonic() == Mnemonic::JMP
+        let Some(end) = body[index + 3..].iter().position(|op| {
+            op.ip() == target
+                || op.instruction().mnemonic() == Mnemonic::JMP
                     && op.instruction().near_branch_target() == Some(target)
-            }) else {
-                return Ok(None);
-            };
-            end = index + 4 + jump;
-        }
+        }) else {
+            return Ok(None);
+        };
+        let end = index + 3 + end;
         let cleanup = &body[index..end];
         if cleanup
             .iter()
@@ -1279,9 +1268,6 @@ fn compact_data(
                 Code::MOV_GPR32_RM32,
                 &[R::EAX.into(), reg.into()],
             )?);
-        }
-        if body[end - 1].instruction().mnemonic() == Mnemonic::JMP {
-            x64::emit(code, labels, &body[end - 1]);
         }
         Ok(Some(end))
     })
@@ -1398,19 +1384,33 @@ fn convert(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
         }
         R::RDI
     };
-    let format = if macos { R::EDX } else { R::R8D };
+    let (format, low) = if macos {
+        (R::EDX, R::DL)
+    } else {
+        (R::R8D, R::R8B)
+    };
     let parameter = argument(&body, call(&body, native.encoder.start)?, format)?;
     if parameter.instruction().code() != Code::MOV_GPR32_IMM32
         || parameter.instruction().immediate(1) != Some(3)
     {
         return Err("无法识别图像转换格式参数".into());
     }
+    let strings = if macos {
+        let free = unique(external(image, native.string_destroy)?, "字符串内存释放")?;
+        strings::libcxx(image, &native.convert, &body, free)?
+    } else {
+        Vec::new()
+    };
     compact_data(
         image,
         &native.convert,
         &body,
         native.data_destroy,
         |i, code, _| {
+            if let Some(cleanup) = strings.iter().find(|c| c.range.start == i) {
+                x86!(code; lea rdi, [rbp + {cleanup.object}]; call @{native.string_destroy};);
+                return Ok(Some(cleanup.range.end));
+            }
             if body[i].ip() != parameter.ip() {
                 return Ok(None);
             }
@@ -1441,7 +1441,7 @@ fn convert(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                 or eax, 0x2020_2000;
                 cmp eax, 0x6669_672e;
                 jnz @{ready};
-                mov {format}, 1;
+                mov {low}, 1;
                 @{ready}:;
             );
             Ok(Some(i + 1))
