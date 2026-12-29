@@ -114,11 +114,11 @@ pub enum Change<'a> {
 }
 
 pub struct Plan<'a> {
+    pub change: Change<'a>,
     pub targets: Vec<PathBuf>,
     contents: BTreeMap<PathBuf, Content>,
     initialize: Vec<(&'a Prepared, bool)>,
     cleanup: Vec<&'static Feature>,
-    inherited: Option<&'a inherit::Source>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,16 +230,6 @@ impl Prepared {
         } else {
             label.to_owned()
         }
-    }
-
-    pub fn next(&self, store: &Store) -> Result<Option<usize>> {
-        let state = self.state(store);
-        Ok(match state {
-            State::Enabled(mode) if self.outdated(store, state)? => Some(mode),
-            State::Enabled(mode) if mode + 1 == self.edits.as_ref().expect("modes").len() => None,
-            State::Enabled(mode) => Some(mode + 1),
-            _ => Some(0),
-        })
     }
 }
 
@@ -615,17 +605,12 @@ fn initialize(store: &Store, patch: &Prepared, reuse: bool, progress: &Progress)
 }
 
 impl<'a> Change<'a> {
-    pub fn feature(patch: &Prepared, mode: Option<usize>) -> Self {
-        Self::Features(BTreeMap::from([(patch.feature.id, mode)]))
-    }
-
     pub fn prepare(
         self,
         store: &Store,
         prepared: &'a [Prepared],
         progress: &Progress,
     ) -> Result<Plan<'a>> {
-        let mut inherited = None;
         let mut selections = BTreeMap::new();
         let mut contents = BTreeMap::new();
         let mut cleanup = Vec::new();
@@ -656,7 +641,6 @@ impl<'a> Change<'a> {
                 }
             }
             Self::Update(source) => {
-                inherited = *source;
                 selections.extend(store.files.keys().map(|path| (path, BTreeMap::new())));
                 for patch in prepared {
                     let id = patch.feature.id;
@@ -735,11 +719,11 @@ impl<'a> Change<'a> {
             targets.extend(crate::notify::bootstrap::cleanup_path(&store.target)?);
         }
         Ok(Plan {
+            change: self,
             targets: targets.into_iter().collect(),
             contents,
             initialize,
             cleanup,
-            inherited,
         })
     }
 }
@@ -753,7 +737,7 @@ impl Plan<'_> {
     ) -> Result<bool> {
         sources(store, self.contents.keys())?;
         let mut changed = !self.contents.is_empty();
-        if let Some(source) = self.inherited {
+        if let Change::Update(Some(source)) = self.change {
             source.copy(store, &self.contents, progress)?;
         }
         for (patch, reuse) in self.initialize {

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{IsTerminal, Stdout, Write, stdout},
     path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError},
@@ -21,7 +21,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     Result, feature,
-    feature::{Change, Plan},
+    feature::{Change, Plan, State},
     inherit, install,
     progress::{FRAME, Progress, Step},
     store::{self, Store},
@@ -34,6 +34,33 @@ struct Item {
     label: Line,
     value: String,
     detail: String,
+    toggle: Option<Toggle>,
+}
+
+struct Toggle {
+    id: &'static str,
+    modes: usize,
+    state: State,
+    outdated: bool,
+}
+
+impl Toggle {
+    fn press(&self, changes: &mut BTreeMap<&'static str, Option<usize>>) {
+        let queued = changes.get(self.id);
+        let state = queued.map_or(self.state, |mode| {
+            mode.map_or(State::Disabled, State::Enabled)
+        });
+        let next = match state {
+            State::Enabled(index) if queued.is_none() && self.outdated => Some(index),
+            State::Enabled(index) => (index + 1 < self.modes).then_some(index + 1),
+            _ => Some(0),
+        };
+        if !self.outdated && self.state == next.map_or(State::Disabled, State::Enabled) {
+            changes.remove(self.id);
+        } else {
+            changes.insert(self.id, next);
+        }
+    }
 }
 
 impl Item {
@@ -43,31 +70,76 @@ impl Item {
             label: label.style().apply((*label.content()).to_owned()),
             value: String::new(),
             detail: String::new(),
+            toggle: None,
         }
     }
 
-    fn feature(patch: &feature::Prepared, store: &Store, label: &str) -> Result<Self> {
+    fn feature(
+        patch: &feature::Prepared,
+        store: &Store,
+        label: &str,
+        pending: Option<&Plan<'_>>,
+    ) -> Result<Self> {
         let error = patch.error(store);
         let state = patch.state(store);
         let outdated = error.is_none() && patch.outdated(store, state)?;
+        let toggle = Toggle {
+            id: patch.feature.id,
+            modes: patch.edits.as_ref().map_or(0, Vec::len),
+            state,
+            outdated,
+        };
         let label = label.to_owned();
         Ok(Self {
             marker: if state.enabled() { "■" } else { "□" },
             label: if error.is_some() {
                 label.red()
-            } else if outdated {
+            } else if outdated || pending.is_some() {
                 label.dark_green()
             } else {
                 style(label)
             },
             value: if error.is_some() {
                 "不可用".to_owned()
+            } else if let Some(plan) = pending {
+                occupied_feature(patch, state, plan)
             } else {
                 patch.status(state, outdated)
             },
+            toggle: (error.is_none() && pending.is_none()).then_some(toggle),
             detail: error.unwrap_or_else(|| patch.feature.description.to_owned()),
         })
     }
+}
+
+fn navigate(key: KeyCode, len: usize, selected: &mut usize) -> Option<bool> {
+    match key {
+        KeyCode::Up => *selected = (*selected + len - 1) % len,
+        KeyCode::Down => *selected = (*selected + 1) % len,
+        KeyCode::Home | KeyCode::PageUp => *selected = 0,
+        KeyCode::End | KeyCode::PageDown => *selected = len - 1,
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => return Some(true),
+        KeyCode::Esc | KeyCode::Left => return Some(false),
+        _ => {}
+    }
+    None
+}
+
+fn toggles(items: &[Item], selected: &mut usize, keys: &mut VecDeque<KeyCode>) -> Change<'static> {
+    let mut changes = BTreeMap::new();
+    let mut cursor = *selected;
+    let mut remaining = keys.iter();
+    let mut consumed = 0;
+    while let Some(toggle) = &items[cursor].toggle {
+        toggle.press(&mut changes);
+        *selected = cursor;
+        consumed = keys.len() - remaining.len();
+        if remaining.find_map(|&key| navigate(key, items.len(), &mut cursor)) != Some(true) {
+            break;
+        }
+    }
+    keys.drain(..consumed);
+    Change::Features(changes)
 }
 
 struct Screen {
@@ -266,16 +338,15 @@ impl Screen {
             let Some(key) = self.key()? else {
                 continue;
             };
-            match key {
-                KeyCode::Up => *selected = (*selected + items.len() - 1) % items.len(),
-                KeyCode::Down => *selected = (*selected + 1) % items.len(),
-                KeyCode::Home | KeyCode::PageUp => *selected = 0,
-                KeyCode::End | KeyCode::PageDown => *selected = items.len() - 1,
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => {
-                    return Ok(true);
+            if let Some(accept) = navigate(key, items.len(), selected) {
+                if accept && items[*selected].toggle.is_some() {
+                    while event::poll(Duration::ZERO)? {
+                        if let Some(key) = self.read_key()? {
+                            self.keys.push_back(key);
+                        }
+                    }
                 }
-                KeyCode::Esc | KeyCode::Left => return Ok(false),
-                _ => {}
+                return Ok(accept);
             }
         }
     }
@@ -652,17 +723,21 @@ fn occupied(action: &str) -> String {
     format!("再按一下可以结束进程以继续{action}")
 }
 
-fn occupied_feature(patch: &feature::Prepared, store: &Store) -> Result<String> {
-    if patch.outdated(store, patch.state(store))? {
-        return Ok(occupied("更新"));
-    }
-    Ok(match patch.next(store)? {
+fn occupied_feature(patch: &feature::Prepared, state: State, plan: &Plan<'_>) -> String {
+    let Change::Features(changes) = &plan.change else {
+        unreachable!()
+    };
+    let Some(&mode) = changes.get(patch.feature.id).filter(|_| changes.len() == 1) else {
+        return occupied("写入");
+    };
+    match mode {
         None => occupied("关闭"),
-        Some(mode) if patch.edits.as_ref().is_ok_and(|modes| modes.len() > 1) => occupied(
-            &format!("切换为{}", patch.label(feature::State::Enabled(mode))),
-        ),
+        Some(i) if state == State::Enabled(i) => occupied("更新"),
+        Some(i) if patch.feature.modes.len() > 1 => {
+            occupied(&format!("切换为{}", patch.label(State::Enabled(i))))
+        }
         Some(_) => occupied("开启"),
-    })
+    }
 }
 
 fn apply(
@@ -713,11 +788,7 @@ fn coexist(
     loop {
         let state = patch.state(store);
         let enabled = state.enabled();
-        let mut support = Item::feature(patch, store, "共存支持")?;
-        if pending.is_some() {
-            support.label = support.label.dark_green();
-            support.value = occupied_feature(patch, store)?;
-        }
+        let support = Item::feature(patch, store, "共存支持", pending.as_ref())?;
         let mut items = vec![support];
         if enabled {
             for letter in (b'A'..=b'Z').map(char::from) {
@@ -742,6 +813,7 @@ fn coexist(
                         || store::display(&crate::coexist::launch_path(&path)),
                         |error| error.to_string(),
                     ),
+                    toggle: None,
                 });
             }
         }
@@ -762,7 +834,7 @@ fn coexist(
                 notice = error;
                 continue;
             }
-            let change = Change::feature(patch, patch.next(store)?);
+            let change = toggles(&items, &mut selected, &mut screen.keys);
             (pending, notice) = screen.change(store, prepared, change, pending.take())?;
             if screen.exiting {
                 return Ok(());
@@ -876,13 +948,9 @@ fn sounds(
     let mut pending = None;
     let mut notice = String::new();
     loop {
-        let mut support = Item::feature(patch, store, "外置提示音支持")?;
+        let mut support = Item::feature(patch, store, "外置提示音支持", pending.as_ref())?;
         if patch.error(store).is_none() {
             support.detail = "启用后可以编辑外置提示音".to_owned();
-        }
-        if pending.is_some() {
-            support.label = support.label.dark_green();
-            support.value = occupied_feature(patch, store)?;
         }
         let mut items = vec![support];
         if patch.state(store).enabled() {
@@ -919,7 +987,7 @@ fn sounds(
             notice = error;
             continue;
         }
-        let change = Change::feature(patch, patch.next(store)?);
+        let change = toggles(&items, &mut selected, &mut screen.keys);
         (pending, notice) = screen.change(store, prepared, change, pending.take())?;
         if screen.exiting {
             return Ok(());
@@ -953,12 +1021,15 @@ fn icon(
                 } else {
                     patch.feature.name
                 };
-                let mut item = Item::feature(patch, store, label)?;
-                if pending.as_ref().is_some_and(|(item, _)| *item == index) {
-                    item.label = item.label.dark_green();
-                    item.value = occupied_feature(patch, store)?;
-                }
-                Ok(item)
+                Item::feature(
+                    patch,
+                    store,
+                    label,
+                    pending
+                        .as_ref()
+                        .filter(|(item, _)| *item == index)
+                        .map(|(_, plan)| plan),
+                )
             })
             .collect::<Result<_>>()?;
         if patch.state(store).enabled() {
@@ -986,11 +1057,11 @@ fn icon(
                 notice = error;
                 continue;
             }
-            let change = Change::feature(patch, patch.next(store)?);
             let plan = pending
                 .take()
                 .filter(|(index, _)| *index == selected)
                 .map(|(_, plan)| plan);
+            let change = toggles(&items, &mut selected, &mut screen.keys);
             let (retry, message) = screen.change(store, prepared, change, plan)?;
             pending = retry.map(|plan| (selected, plan));
             notice = message;
@@ -1085,12 +1156,15 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                     item.detail = patch.feature.description.to_owned();
                     return Ok(item);
                 }
-                let mut item = Item::feature(patch, &store, patch.feature.name)?;
-                if pending.as_ref().is_some_and(|(item, _)| *item == index) {
-                    item.label = item.label.dark_green();
-                    item.value = occupied_feature(patch, &store)?;
-                }
-                Ok(item)
+                Item::feature(
+                    patch,
+                    &store,
+                    patch.feature.name,
+                    pending
+                        .as_ref()
+                        .filter(|(item, _)| *item == index)
+                        .map(|(_, plan)| plan),
+                )
             })
             .collect::<Result<_>>()?;
         if outdated {
@@ -1131,14 +1205,11 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
         )? {
             return Ok(());
         };
-        let index = if outdated && selected == 0 {
-            menu.len() + 1
-        } else {
-            selected - offset
-        };
+        let index = |row: usize| row.checked_sub(offset).unwrap_or(menu.len() + 1);
+        let current = index(selected);
         let change = if outdated && selected == 0 {
             Change::Update(inherited)
-        } else if let Some(patch) = menu.get(index) {
+        } else if let Some(patch) = menu.get(current) {
             if [
                 crate::coexist::FEATURE.id,
                 crate::sound::FEATURE.id,
@@ -1167,18 +1238,18 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                 notice = error;
                 continue;
             }
-            Change::feature(patch, patch.next(&store)?)
-        } else if index == menu.len() {
+            toggles(&items, &mut selected, &mut screen.keys)
+        } else if current == menu.len() {
             Change::Restore
         } else {
             return Ok(());
         };
         let plan = pending
             .take()
-            .filter(|(item, _)| *item == index)
+            .filter(|(item, _)| *item == current)
             .map(|(_, plan)| plan);
         let (retry, message) = screen.change(&mut store, &prepared, change, plan)?;
-        pending = retry.map(|plan| (index, plan));
+        pending = retry.map(|plan| (index(selected), plan));
         notice = message;
         if screen.exiting {
             return Ok(());
@@ -1209,6 +1280,7 @@ pub fn run() -> Result<()> {
                     label: style(version(file)?),
                     value: String::new(),
                     detail: store::display(file),
+                    toggle: None,
                 })
             })
             .collect::<Result<_>>()?;
