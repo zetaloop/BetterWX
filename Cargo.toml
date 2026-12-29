@@ -17,7 +17,7 @@ warnings = "deny"
 aho-corasick = "1.1.5"
 crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
 memchr = "2.8.3"
-niceasm = { version = "0.2.1", default-features = false, features = ["x86", "aarch64", "alloc"] }
+niceasm = { version = "0.2.2", default-features = false, features = ["x86", "aarch64", "alloc"] }
 object = { version = "0.40.0", default-features = false, features = ["read_core", "pe", "std", "macho"] }
 rustc-hash = "2.1.3"
 tempfile = "3.27.0"
