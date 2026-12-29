@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use niceasm::x86::{Code, FlowKind, Mnemonic, Record, Register};
 
@@ -60,16 +57,6 @@ fn branch(image: &Image<'_>, instruction: &Record) -> Result<Edit> {
 }
 
 impl Analysis for Scan {
-    fn visit(
-        &mut self,
-        _image: &Image<'_>,
-        _function: &Range<u64>,
-        _references: &References,
-        _progress: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
     fn finish(
         self: Box<Self>,
         image: &Image<'_>,

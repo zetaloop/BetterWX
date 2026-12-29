@@ -153,16 +153,6 @@ fn append(image: &Image<'_>, refs: &References, format: u64) -> Result<u64> {
 }
 
 impl Analysis for Scan {
-    fn visit(
-        &mut self,
-        _: &Image<'_>,
-        _: &Range<u64>,
-        _: &References,
-        _: &Progress,
-    ) -> Result<Vec<Edit>> {
-        Ok(Vec::new())
-    }
-
     fn finish(
         self: Box<Self>,
         image: &Image<'_>,

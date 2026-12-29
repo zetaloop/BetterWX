@@ -44,11 +44,13 @@ pub trait Analysis {
 
     fn visit(
         &mut self,
-        image: &Image<'_>,
-        function: &Range<u64>,
-        references: &References,
-        progress: &Progress,
-    ) -> Result<Vec<Edit>>;
+        _image: &Image<'_>,
+        _function: &Range<u64>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Edit>> {
+        Ok(Vec::new())
+    }
 
     fn finish(
         self: Box<Self>,
@@ -347,6 +349,8 @@ pub fn prepare(
         };
         for image in &images {
             let mut found = Vec::new();
+            let mut labels = Symbols::new();
+            let mut listeners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             for (index, target) in targets.iter().copied() {
                 if prepared[index].edits.is_err() {
                     continue;
@@ -354,8 +358,11 @@ pub fn prepare(
                 progress.check()?;
                 match (target.find)(image, progress) {
                     Ok(symbols) => {
-                        let analysis = (target.scan)(symbols.clone());
-                        found.push((index, symbols, analysis, Vec::new()));
+                        for (name, addresses) in &symbols {
+                            labels.entry(name.clone()).or_default().extend(addresses);
+                            listeners.entry(name.clone()).or_default().push(found.len());
+                        }
+                        found.push((index, (target.scan)(symbols), Vec::new()));
                     }
                     Err(error) => {
                         let error = error.to_string();
@@ -367,14 +374,6 @@ pub fn prepare(
             if found.is_empty() {
                 continue;
             }
-            let mut labels = Symbols::new();
-            let mut listeners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for (index, (_, symbols, _, _)) in found.iter().enumerate() {
-                for (name, addresses) in symbols {
-                    labels.entry(name.clone()).or_default().extend(addresses);
-                    listeners.entry(name.clone()).or_default().push(index);
-                }
-            }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let mut references =
                 match image.references(&name, labels, progress, |references, function, changed| {
@@ -385,7 +384,7 @@ pub fn prepare(
                         .collect();
                     for listener in listeners {
                         progress.check()?;
-                        let (index, _, analysis, common) = &mut found[listener];
+                        let (index, analysis, common) = &mut found[listener];
                         if prepared[*index].edits.is_err() {
                             continue;
                         }
@@ -404,7 +403,7 @@ pub fn prepare(
                     Ok(references) => references,
                     Err(error) => {
                         progress.fail(&error.to_string());
-                        for (index, _, _, _) in found {
+                        for (index, _, _) in found {
                             prepared[index].edits = Err(error.to_string());
                         }
                         continue;
@@ -412,7 +411,7 @@ pub fn prepare(
                 };
             let mut queries: Vec<Query<'static>> = Vec::new();
             let mut owners = Vec::new();
-            for (index, _, analysis, _) in &found {
+            for (index, analysis, _) in &found {
                 if prepared[*index].edits.is_ok() {
                     let requests = analysis.queries(image, &references);
                     if !requests.is_empty() {
@@ -438,7 +437,7 @@ pub fn prepare(
                     prepared[index].edits = Err(error.clone());
                 }
             }
-            for (index, _, analysis, common) in found {
+            for (index, analysis, common) in found {
                 progress.check()?;
                 if prepared[index].edits.is_err() {
                     continue;
