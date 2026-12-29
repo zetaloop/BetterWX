@@ -155,15 +155,15 @@ impl Prepared {
         let Ok(modes) = &self.edits else {
             return State::Disabled;
         };
-        let states: BTreeSet<_> = modes
+        let mut states = modes
             .iter()
             .flat_map(|mode| mode.edits.keys())
-            .map(|target| store.files[target].enabled.get(self.feature.id).copied())
-            .collect();
-        match states.into_iter().collect::<Vec<_>>().as_slice() {
-            [] | [None] => State::Disabled,
-            [Some(mode)] => State::Enabled(*mode),
-            _ => State::Partial,
+            .map(|target| store.files[target].enabled.get(self.feature.id).copied());
+        let first = states.next().flatten();
+        if states.any(|state| state != first) {
+            State::Partial
+        } else {
+            first.map_or(State::Disabled, State::Enabled)
         }
     }
 
@@ -175,11 +175,11 @@ impl Prepared {
         }
     }
 
-    pub fn outdated(&self, store: &Store) -> Result<bool> {
+    fn differs(&self, store: &Store) -> bool {
         let Ok(modes) = &self.edits else {
-            return Ok(false);
+            return false;
         };
-        if store.files.iter().any(|(target, file)| {
+        store.files.iter().any(|(target, file)| {
             let Some(mode) = file.enabled.get(self.feature.id) else {
                 return false;
             };
@@ -190,16 +190,17 @@ impl Prepared {
                         .any(|edit| current.matches(edit.range.start, &edit.bytes) != Some(true))
                 })
             })
-        }) {
-            return Ok(true);
-        }
-        Ok(self.state(store).enabled() && !self.pending(store, false)?.is_empty())
+        })
     }
 
-    pub fn pending(&self, store: &Store, enabled: bool) -> Result<Vec<PathBuf>> {
+    pub fn outdated(&self, store: &Store, state: State) -> Result<bool> {
+        Ok(self.differs(store) || state.enabled() && !self.pending(store, false)?.is_empty())
+    }
+
+    fn pending(&self, store: &Store, switching: bool) -> Result<Vec<PathBuf>> {
         let target = &store.target;
         #[cfg(not(windows))]
-        let _ = enabled;
+        let _ = switching;
         let files = match self.feature.id {
             id if id == icon::FEATURE.id => vec![icon::location(store)?],
             id if id == sound::FEATURE.id => sound::SOUNDS
@@ -208,14 +209,9 @@ impl Prepared {
                 .collect::<Result<_>>()?,
             #[cfg(windows)]
             id if id == crate::notify::FEATURE.id => {
-                if enabled && crate::notify::bootstrap::path(target)?.is_file() {
-                    return Ok(Vec::new());
-                }
-                return Ok(if crate::notify::bootstrap::outdated(target)? {
-                    vec![crate::notify::bootstrap::path(target)?]
-                } else {
-                    Vec::new()
-                });
+                return Ok(crate::notify::bootstrap::pending(target, switching)?
+                    .into_iter()
+                    .collect());
             }
             _ => Vec::new(),
         };
@@ -228,25 +224,19 @@ impl Prepared {
         Ok(pending)
     }
 
-    pub fn status(&self, store: &Store) -> Result<String> {
-        if let Some(error) = self.error(store) {
-            return Ok(format!("不可用：{error}"));
-        }
-        let label = self.label(self.state(store));
-        Ok(if self.outdated(store)? {
+    pub fn status(&self, state: State, outdated: bool) -> String {
+        let label = self.label(state);
+        if outdated {
             format!("{label}，待更新")
         } else {
             label.to_owned()
-        })
+        }
     }
 
     pub fn next(&self, store: &Store) -> Result<Option<usize>> {
-        if let State::Enabled(mode) = self.state(store)
-            && self.outdated(store)?
-        {
-            return Ok(Some(mode));
-        }
-        Ok(match self.state(store) {
+        let state = self.state(store);
+        Ok(match state {
+            State::Enabled(mode) if self.outdated(store, state)? => Some(mode),
             State::Enabled(mode) if mode + 1 == self.edits.as_ref().expect("modes").len() => None,
             State::Enabled(mode) => Some(mode + 1),
             _ => Some(0),
@@ -611,15 +601,15 @@ fn sources<'a>(store: &Store, targets: impl Iterator<Item = &'a PathBuf>) -> Res
     Ok(())
 }
 
-fn initialize(store: &Store, patch: &Prepared, enabled: bool, progress: &Progress) -> Result<bool> {
+fn initialize(store: &Store, patch: &Prepared, reuse: bool, progress: &Progress) -> Result<bool> {
     #[cfg(not(windows))]
-    let _ = enabled;
+    let _ = reuse;
     match patch.feature.id {
         id if id == sound::FEATURE.id => sound::initialize(store, patch, progress),
         id if id == icon::FEATURE.id => icon::initialize(store, patch, progress),
         #[cfg(windows)]
         id if id == crate::notify::FEATURE.id => {
-            crate::notify::bootstrap::initialize(&store.target, enabled, progress)
+            crate::notify::bootstrap::initialize(&store.target, reuse, progress)
         }
         _ => Ok(false),
     }
@@ -717,27 +707,32 @@ impl<'a> Change<'a> {
         let mut initialize = Vec::new();
         if !matches!(self, Self::Restore) {
             for patch in prepared {
-                let requested = matches!(self, Self::Feature(selected, Some(_)) if selected.feature.id == patch.feature.id);
-                let active = requested
-                    || store.files.iter().any(|(target, file)| {
+                let requested = match self {
+                    Self::Feature(selected, mode) if selected.feature.id == patch.feature.id => {
+                        mode
+                    }
+                    _ => None,
+                };
+                if requested.is_none()
+                    && !store.files.iter().any(|(target, file)| {
                         contents
                             .get(target)
                             .map(|content| &content.enabled)
                             .or_else(|| matches!(self, Self::Update(_)).then_some(&file.enabled))
                             .is_some_and(|enabled| enabled.contains_key(patch.feature.id))
-                    });
-                if active && (requested || patch.outdated(store)? || !patch.state(store).enabled())
+                    })
                 {
-                    let switching = matches!(
-                        self,
-                        Self::Feature(selected, Some(mode))
-                            if selected.feature.id == patch.feature.id
-                                && matches!(patch.state(store), State::Enabled(previous) if previous != mode)
-                    );
-                    let enabled =
-                        patch.state(store).enabled() && (switching || !patch.outdated(store)?);
-                    targets.extend(patch.pending(store, enabled)?);
-                    initialize.push((patch, enabled));
+                    continue;
+                }
+                let state = patch.state(store);
+                let switching =
+                    matches!((state, requested), (State::Enabled(old), Some(new)) if old != new);
+                let pending = patch.pending(store, switching)?;
+                let reuse =
+                    state.enabled() && (switching || pending.is_empty() && !patch.differs(store));
+                if requested.is_some() || !reuse {
+                    targets.extend(pending);
+                    initialize.push((patch, reuse));
                 }
             }
         }
@@ -775,8 +770,8 @@ impl Plan<'_> {
         if let Some(source) = self.inherited {
             source.copy(store, &self.contents, progress)?;
         }
-        for (patch, enabled) in self.initialize {
-            changed |= initialize(store, patch, enabled, progress)?;
+        for (patch, reuse) in self.initialize {
+            changed |= initialize(store, patch, reuse, progress)?;
         }
         describe(store, &self.contents, prepared, progress)?;
         store.save(self.contents, progress)?;

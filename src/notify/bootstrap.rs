@@ -28,7 +28,7 @@ const INSTALL: &str = "系统通知需要 Windows App Runtime 2（x64），请�
 
 include!(concat!(env!("OUT_DIR"), "/bootstrap.rs"));
 
-pub fn path(target: &Path) -> Result<PathBuf> {
+fn path(target: &Path) -> Result<PathBuf> {
     Ok(target
         .parent()
         .and_then(Path::parent)
@@ -36,9 +36,12 @@ pub fn path(target: &Path) -> Result<PathBuf> {
         .join(BOOTSTRAP))
 }
 
-pub fn outdated(target: &Path) -> Result<bool> {
+pub fn pending(target: &Path, switching: bool) -> Result<Option<PathBuf>> {
     let path = path(target)?;
-    Ok(!path.try_exists()? || install::file_version(&path)? < VERSION)
+    if switching && path.is_file() {
+        return Ok(None);
+    }
+    Ok((!path.try_exists()? || install::file_version(&path)? < VERSION).then_some(path))
 }
 
 pub fn cleanup_path(target: &Path) -> Result<Option<PathBuf>> {
@@ -113,7 +116,7 @@ fn register(progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<bool> {
+pub fn initialize(target: &Path, reuse: bool, progress: &Progress) -> Result<bool> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -123,7 +126,7 @@ pub fn initialize(target: &Path, enabled: bool, progress: &Progress) -> Result<b
 
     progress.check()?;
     let path = path(target)?;
-    if enabled && path.is_file() {
+    if reuse && path.is_file() {
         return Ok(false);
     }
     let launcher = File::open(path.with_file_name("Weixin.exe"))?;

@@ -48,16 +48,14 @@ impl Item {
 
     fn feature(patch: &feature::Prepared, store: &Store, label: &str) -> Result<Self> {
         let error = patch.error(store);
+        let state = patch.state(store);
+        let outdated = error.is_none() && patch.outdated(store, state)?;
         let label = label.to_owned();
         Ok(Self {
-            marker: if patch.state(store).enabled() {
-                "■"
-            } else {
-                "□"
-            },
+            marker: if state.enabled() { "■" } else { "□" },
             label: if error.is_some() {
                 label.red()
-            } else if patch.outdated(store)? {
+            } else if outdated {
                 label.dark_green()
             } else {
                 style(label)
@@ -65,7 +63,7 @@ impl Item {
             value: if error.is_some() {
                 "不可用".to_owned()
             } else {
-                patch.status(store)?
+                patch.status(state, outdated)
             },
             detail: error.unwrap_or_else(|| patch.feature.description.to_owned()),
         })
@@ -655,7 +653,7 @@ fn occupied(action: &str) -> String {
 }
 
 fn occupied_feature(patch: &feature::Prepared, store: &Store) -> Result<String> {
-    if patch.outdated(store)? {
+    if patch.outdated(store, patch.state(store))? {
         return Ok(occupied("更新"));
     }
     Ok(match patch.next(store)? {

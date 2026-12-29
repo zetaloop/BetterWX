@@ -258,7 +258,13 @@ fn run() -> Result<()> {
                 println!("{issue}");
             }
             for patch in &prepared {
-                println!("{}：{}", patch.feature.name, patch.status(&store)?);
+                let status = if let Some(error) = patch.error(&store) {
+                    format!("不可用：{error}")
+                } else {
+                    let state = patch.state(&store);
+                    patch.status(state, patch.outdated(&store, state)?)
+                };
+                println!("{}：{status}", patch.feature.name);
             }
             let updates = feature::updates(&store, &prepared, inherited.as_ref())?;
             if !updates.is_empty() {
