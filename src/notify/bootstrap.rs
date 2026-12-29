@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use tempfile::Builder;
@@ -49,9 +50,19 @@ pub fn cleanup_path(target: &Path) -> Result<Option<PathBuf>> {
     Ok((path.try_exists()? && install::file_version(&path)? <= VERSION).then_some(path))
 }
 
-fn check(path: &Path) -> Result<()> {
-    let path = HSTRING::from(path.as_os_str());
+fn check() -> Result<()> {
+    // Reloading Bootstrap can find the previous runtime after its package dependency is gone.
+    static CHECKED: Mutex<bool> = Mutex::new(false);
+    let mut checked = CHECKED.lock().expect("bootstrap lock poisoned");
+    if *checked {
+        return Ok(());
+    }
+
     // Only load our embedded copy into the patcher. The installation may contain another DLL.
+    let mut embedded = Builder::new().suffix(".dll").tempfile()?;
+    embedded.write_all(DLL)?;
+    let embedded = embedded.into_temp_path();
+    let path = HSTRING::from(embedded.as_os_str());
     unsafe {
         let module = Owned::new(LoadLibraryExW(
             PCWSTR(path.as_ptr()),
@@ -70,6 +81,7 @@ fn check(path: &Path) -> Result<()> {
             .map_err(|e| format!("{e}\n{INSTALL}"))?;
         shutdown();
     }
+    *checked = true;
     Ok(())
 }
 
@@ -130,12 +142,9 @@ pub fn initialize(target: &Path, reuse: bool, progress: &Progress) -> Result<boo
         return Ok(false);
     }
     let launcher = File::open(path.with_file_name("Weixin.exe"))?;
-    let mut embedded = Builder::new().suffix(".dll").tempfile()?;
-    embedded.write_all(DLL)?;
-    let embedded = embedded.into_temp_path();
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let _apartment = Apartment;
-    check(&embedded)?;
+    check()?;
     register(progress)?;
     // All versions share the launcher. Lock a byte outside its contents during replacement.
     if unsafe {
