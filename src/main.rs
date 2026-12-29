@@ -37,7 +37,7 @@ mod viewer;
 mod writable;
 mod xlog;
 
-use std::{env, error::Error, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeMap, env, error::Error, path::PathBuf, process::ExitCode};
 
 use progress::Progress;
 use store::Store;
@@ -51,8 +51,9 @@ BetterWX
   betterwx
   betterwx status [文件]
   betterwx update [文件]
-  betterwx enable <功能> [--mode <模式>] [文件]
-  betterwx disable <功能> [文件]
+  betterwx enable <功能[=模式]>... [文件]
+  betterwx enable <功能> --mode <模式> [文件]
+  betterwx disable <功能>... [文件]
   betterwx coexist <create|remove> <字母> [文件]
   betterwx sound import <提示音> <音频文件> [文件]
   betterwx sound restore <提示音> [文件]
@@ -122,7 +123,7 @@ fn run() -> Result<()> {
         println!("BetterWX {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let mut arguments = parameters.into_iter();
+    let mut arguments = parameters.iter();
     let Some(command) = arguments.next() else {
         if force || mode.is_some() {
             return Err("需要指定命令".into());
@@ -140,12 +141,42 @@ fn run() -> Result<()> {
         Icon,
     }
     let mut resource = None;
-    let feature = match command {
+    let mut features = Vec::new();
+    match command {
         "enable" | "disable" => {
-            let argument = arguments.next().ok_or("需要指定功能名称")?;
-            Some(feature::find(
-                argument.to_str().ok_or("功能名称必须为文字")?,
-            )?)
+            while let Some(argument) = arguments.as_slice().first() {
+                let last = !features.is_empty() && arguments.len() == 1;
+                let Some(text) = argument.to_str() else {
+                    if last {
+                        break;
+                    }
+                    return Err("功能名称必须为文字".into());
+                };
+                let (id, selected) = text
+                    .split_once('=')
+                    .map_or((text, None), |(id, mode)| (id, Some(mode)));
+                let feature = match feature::find(id) {
+                    Err(_) if last => break,
+                    result => result?,
+                };
+                if command == "disable" && selected.is_some() {
+                    return Err("关闭功能时不能指定模式".into());
+                }
+                features.push((feature, selected));
+                arguments.next();
+            }
+            if features.is_empty() {
+                return Err("需要指定功能名称".into());
+            }
+            if let Some(mode) = &mode {
+                let [(_, selected)] = features.as_mut_slice() else {
+                    return Err("同时开启多个功能时，用「功能=模式」分别指定模式".into());
+                };
+                if selected.is_some() {
+                    return Err("重复指定模式".into());
+                }
+                *selected = Some(mode.to_str().ok_or("模式名称必须为文字")?);
+            }
         }
         "coexist" => {
             let operation = arguments.next().ok_or("需要指定 create 或 remove")?;
@@ -156,7 +187,7 @@ fn run() -> Result<()> {
             };
             let name = arguments.next().ok_or("需要指定入口字母")?;
             entry = Some(coexist::letter(name.to_str().ok_or("入口名称必须为文字")?)?);
-            Some(feature::find(coexist::FEATURE.id)?)
+            features.push((feature::find(coexist::FEATURE.id)?, None));
         }
         "sound" | "icon" => {
             let operation = arguments.next().ok_or("需要指定 import 或 restore")?;
@@ -176,9 +207,8 @@ fn run() -> Result<()> {
                 operation => return Err(format!("未知{label}操作：{operation}").into()),
             };
             resource = Some((kind, file));
-            None
         }
-        "status" | "update" | "restore" => None,
+        "status" | "update" | "restore" => {}
         _ => return Err(format!("未知命令：{command}").into()),
     };
     let path = arguments.next().map(PathBuf::from);
@@ -275,59 +305,62 @@ fn run() -> Result<()> {
             }
         }
         "enable" | "disable" | "coexist" => {
-            let feature = feature.ok_or("缺少功能名称")?;
-            let patch = prepared
-                .iter()
-                .find(|patch| patch.feature.id == feature.id)
-                .ok_or("找不到功能分析结果")?;
-            if let Some(error) = patch.error(&store) {
-                return Err(error.into());
-            }
-            if let Some(letter) = entry {
+            let create = if let Some(letter) = entry {
                 let path = coexist::entry(&store.target, letter)?;
                 let exists = coexist::exists(&path)?;
-                feature::Change::Feature(patch, Some(0))
-                    .prepare(&store, &prepared, &progress)?
-                    .apply(&mut store, &prepared, &progress)?;
+                Some((path, exists))
+            } else {
+                None
+            };
+            let mut changes = BTreeMap::new();
+            let mut patches = Vec::new();
+            for (feature, selection) in features {
+                if selection.is_none() && changes.contains_key(feature.id) {
+                    continue;
+                }
+                let patch = prepared
+                    .iter()
+                    .find(|patch| patch.feature.id == feature.id)
+                    .ok_or("找不到功能分析结果")?;
+                let mode = match selection {
+                    Some(mode) => {
+                        let choices = patch.edits.as_ref().map_err(|error| error.clone())?;
+                        let Some(index) = choices.iter().position(|choice| choice.id == mode)
+                        else {
+                            let ids = choices.iter().map(|choice| choice.id).collect::<Vec<_>>();
+                            return Err(
+                                format!("未知模式：{mode}；可选：{}", ids.join("、")).into()
+                            );
+                        };
+                        Some(index)
+                    }
+                    None if command == "disable" => None,
+                    None => match patch.state(&store) {
+                        feature::State::Enabled(mode) => Some(mode),
+                        _ => Some(0),
+                    },
+                };
+                if changes.insert(feature.id, mode).is_none() {
+                    patches.push(patch);
+                }
+            }
+            feature::Change::Features(changes)
+                .prepare(&store, &prepared, &progress)?
+                .apply(&mut store, &prepared, &progress)?;
+            if let Some((path, exists)) = create {
                 if !exists {
                     coexist::create(&store.target, &path, &progress)?;
                 }
                 println!("入口：{}", store::display(&coexist::launch_path(&path)));
-                return Ok(());
-            }
-            let enable = command == "enable";
-            let mode = if enable {
-                Some(match mode {
-                    Some(mode) => {
-                        let mode = mode.to_str().ok_or("模式名称必须为文字")?;
-                        let choices = patch.edits.as_ref().map_err(|error| error.clone())?;
-                        choices
-                            .iter()
-                            .position(|choice| choice.id == mode)
-                            .ok_or_else(|| {
-                                format!(
-                                    "未知模式：{mode}；可选：{}",
-                                    choices
-                                        .iter()
-                                        .map(|choice| choice.id)
-                                        .collect::<Vec<_>>()
-                                        .join("、")
-                                )
-                            })?
-                    }
-                    None => match patch.state(&store) {
-                        feature::State::Enabled(mode) => mode,
-                        _ => 0,
-                    },
-                })
             } else {
-                None
-            };
-            let requested = mode.map_or(feature::State::Disabled, feature::State::Enabled);
-            feature::Change::Feature(patch, mode)
-                .prepare(&store, &prepared, &progress)?
-                .apply(&mut store, &prepared, &progress)?;
-            println!("{}：{}", feature.name, patch.label(requested));
+                for patch in patches {
+                    println!(
+                        "{}：{}",
+                        patch.feature.name,
+                        patch.label(patch.state(&store))
+                    );
+                }
+            }
         }
         "update" => {
             let changed = feature::Change::Update(inherited.as_ref())

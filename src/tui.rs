@@ -762,7 +762,7 @@ fn coexist(
                 notice = error;
                 continue;
             }
-            let change = Change::Feature(patch, patch.next(store)?);
+            let change = Change::feature(patch, patch.next(store)?);
             (pending, notice) = screen.change(store, prepared, change, pending.take())?;
             if screen.exiting {
                 return Ok(());
@@ -919,7 +919,7 @@ fn sounds(
             notice = error;
             continue;
         }
-        let change = Change::Feature(patch, patch.next(store)?);
+        let change = Change::feature(patch, patch.next(store)?);
         (pending, notice) = screen.change(store, prepared, change, pending.take())?;
         if screen.exiting {
             return Ok(());
@@ -986,7 +986,7 @@ fn icon(
                 notice = error;
                 continue;
             }
-            let change = Change::Feature(patch, patch.next(store)?);
+            let change = Change::feature(patch, patch.next(store)?);
             let plan = pending
                 .take()
                 .filter(|(index, _)| *index == selected)
@@ -1167,7 +1167,7 @@ fn configure(screen: &mut Screen, path: &Path) -> Result<()> {
                 notice = error;
                 continue;
             }
-            Change::Feature(patch, patch.next(&store)?)
+            Change::feature(patch, patch.next(&store)?)
         } else if index == menu.len() {
             Change::Restore
         } else {

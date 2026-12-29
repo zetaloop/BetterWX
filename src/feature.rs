@@ -107,9 +107,8 @@ pub struct Prepared {
     pub resources: BTreeMap<PathBuf, qrc::Tables>,
 }
 
-#[derive(Clone, Copy)]
 pub enum Change<'a> {
-    Feature(&'a Prepared, Option<usize>),
+    Features(BTreeMap<&'static str, Option<usize>>),
     Update(Option<&'a inherit::Source>),
     Restore,
 }
@@ -616,101 +615,93 @@ fn initialize(store: &Store, patch: &Prepared, reuse: bool, progress: &Progress)
 }
 
 impl<'a> Change<'a> {
+    pub fn feature(patch: &Prepared, mode: Option<usize>) -> Self {
+        Self::Features(BTreeMap::from([(patch.feature.id, mode)]))
+    }
+
     pub fn prepare(
         self,
         store: &Store,
         prepared: &'a [Prepared],
         progress: &Progress,
     ) -> Result<Plan<'a>> {
-        let inherited = match self {
-            Self::Update(source) => source,
-            _ => None,
-        };
-        let mut enabled = Vec::new();
-        if matches!(self, Self::Update(_)) {
-            for patch in prepared {
-                let mode = if let Some(source) = inherited {
-                    let Some(&mode) = source.modes.get(patch.feature.id) else {
+        let mut inherited = None;
+        let mut selections = BTreeMap::new();
+        let mut contents = BTreeMap::new();
+        let mut cleanup = Vec::new();
+        match &self {
+            Self::Features(changes) => {
+                for patch in prepared {
+                    let id = patch.feature.id;
+                    let Some(&mode) = changes.get(id) else {
                         continue;
                     };
-                    mode
-                } else {
-                    match patch.state(store) {
-                        State::Disabled => continue,
-                        State::Enabled(mode) => mode,
-                        State::Partial => 0,
-                    }
-                };
-                enabled.push((patch, mode));
-            }
-        }
-        let mut contents = if matches!(self, Self::Restore) {
-            store.originals()?
-        } else {
-            BTreeMap::new()
-        };
-        if !matches!(self, Self::Restore) {
-            let targets: BTreeSet<_> = match self {
-                Self::Feature(patch, _) => {
                     if let Some(error) = patch.error(store) {
                         return Err(error.into());
                     }
-                    patch
-                        .edits
-                        .as_ref()
-                        .expect("modes")
-                        .iter()
-                        .flat_map(|mode| mode.edits.keys())
-                        .collect()
-                }
-                _ => store.files.keys().collect(),
-            };
-            for target in targets {
-                progress.check()?;
-                let file = &store.files[target];
-                let current = file
-                    .current()
-                    .map_err(|error| format!("{}：{error}", store::display(target)))?;
-                let selected = match self {
-                    Self::Feature(patch, mode) => {
-                        let mut selected = file.enabled.clone();
+                    let modes = patch.edits.as_ref().expect("modes");
+                    for target in modes.iter().flat_map(|mode| mode.edits.keys()) {
+                        let selected = selections
+                            .entry(target)
+                            .or_insert_with(|| store.files[target].enabled.clone());
                         if let Some(mode) = mode {
-                            selected.insert(patch.feature.id.to_owned(), mode);
+                            selected.insert(id.to_owned(), mode);
                         } else {
-                            selected.remove(patch.feature.id);
+                            selected.remove(id);
                         }
-                        selected
                     }
-                    _ => enabled
-                        .iter()
-                        .filter(|(patch, mode)| {
-                            patch.edits.as_ref().expect("modes")[*mode]
-                                .edits
-                                .contains_key(target)
-                        })
-                        .map(|(patch, mode)| (patch.feature.id.to_owned(), *mode))
-                        .collect(),
-                };
-                let data = generate(&file.original, &selected, prepared, target)?;
-                if file.issue.is_some() || current != &data {
-                    contents.insert(
-                        target.clone(),
-                        Content {
-                            data,
-                            enabled: selected,
-                        },
-                    );
+                    if mode.is_none() {
+                        cleanup.push(patch.feature);
+                    }
                 }
+            }
+            Self::Update(source) => {
+                inherited = *source;
+                selections.extend(store.files.keys().map(|path| (path, BTreeMap::new())));
+                for patch in prepared {
+                    let id = patch.feature.id;
+                    let mode = if let Some(source) = source {
+                        let Some(&mode) = source.modes.get(id) else {
+                            continue;
+                        };
+                        mode
+                    } else {
+                        match patch.state(store) {
+                            State::Disabled => continue,
+                            State::Enabled(mode) => mode,
+                            State::Partial => 0,
+                        }
+                    };
+                    for target in patch.edits.as_ref().expect("modes")[mode].edits.keys() {
+                        selections
+                            .entry(target)
+                            .or_default()
+                            .insert(id.to_owned(), mode);
+                    }
+                }
+            }
+            Self::Restore => {
+                contents = store.originals()?;
+                cleanup.extend(FEATURES);
+            }
+        }
+        for (target, enabled) in selections {
+            progress.check()?;
+            let file = &store.files[target];
+            let current = file
+                .current()
+                .map_err(|error| format!("{}：{error}", store::display(target)))?;
+            let data = generate(&file.original, &enabled, prepared, target)?;
+            if file.issue.is_some() || current != &data {
+                contents.insert(target.clone(), Content { data, enabled });
             }
         }
         let mut targets: BTreeSet<_> = contents.keys().cloned().collect();
         let mut initialize = Vec::new();
         if !matches!(self, Self::Restore) {
             for patch in prepared {
-                let requested = match self {
-                    Self::Feature(selected, mode) if selected.feature.id == patch.feature.id => {
-                        mode
-                    }
+                let requested = match &self {
+                    Self::Features(changes) => changes.get(patch.feature.id).copied().flatten(),
                     _ => None,
                 };
                 if requested.is_none()
@@ -736,11 +727,6 @@ impl<'a> Change<'a> {
                 }
             }
         }
-        let cleanup: Vec<_> = match self {
-            Self::Feature(patch, None) => vec![patch.feature],
-            Self::Restore => FEATURES.iter().collect(),
-            _ => Vec::new(),
-        };
         #[cfg(windows)]
         if cleanup
             .iter()
