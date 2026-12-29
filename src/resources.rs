@@ -384,6 +384,75 @@ fn download_all(
         .near_branch_target()
         .filter(|_| body[branch].instruction().mnemonic() == Mnemonic::JNZ)
         .ok_or("无法识别完整资源下载的结果分支")?;
+    // The native coroutine reports queued work as (5500, 9).
+    let queued = |code: &mut Block, failure: niceasm::x86::Target| {
+        x86!(code;
+            cmp dword [{pointer}], 5500;
+            jnz @{failure};
+            cmp dword [{pointer} + 4], 9;
+            jnz @{failure};
+        );
+    };
+    if image.format() == object::BinaryFormat::MachO {
+        let stack = body[..destination]
+            .last()
+            .filter(|op| {
+                op.instruction().mnemonic() == Mnemonic::LEA
+                    && op.instruction().register(0) == Some(source)
+                    && body[destination].instruction().register(1) == Some(source)
+            })
+            .ok_or("找不到下载异步对象地址")?;
+        let slot = stack
+            .memory()
+            .filter(|m| m.base == R::RBP && m.index == R::INVALID)
+            .ok_or("找不到下载异步对象栈位置")?;
+        let release = unique(
+            x64::shared_releases(&body)
+                .filter(|r| r.range.start > await_call && r.slot == slot.displacement),
+            "下载异步对象释放",
+        )?;
+        let start = body[release.range.start].ip();
+        let end = body[release.range.end - 1].end();
+        let inside = |ip| start < ip && ip < end;
+        if body
+            .iter()
+            .any(|op| op.instruction().near_branch_target().is_some_and(inside))
+            || image
+                .exception_sites(function.start)?
+                .iter()
+                .any(|s| inside(s.landing))
+        {
+            return Err("下载异步对象释放包含其他入口".into());
+        }
+
+        let mut args = Block::new(Bits64);
+        args.push(output);
+        let mut returned = Block::new(Bits64);
+        if let Some((index, _)) = saved {
+            returned.push(&body[index]);
+        }
+        // The coroutine returns the result directly. Unwinding still destroys the empty future.
+        returned.push(stack);
+        x86!(returned; xorps xmm0, xmm0; movups [{source}], xmm0;);
+
+        let mut code = Block::new(Bits64);
+        let owner = dword(release.owner)?;
+        x86!(code; xor {owner}, {owner}; jmp @{end};);
+        let check = code.here();
+        queued(&mut code, niceasm::x86::Target::Address(failure));
+        code.jmp(body[branch].end());
+        let (bytes, layout) = code.encode(start)?;
+        let check = layout.label_ip(check).ok_or("找不到下载排队判断")?;
+        let mut route = Block::new(Bits64);
+        x86!(route; jnz @{check};);
+        return Ok(vec![
+            patch(image, stack.ip()..body[destination].end(), args)?,
+            x64::call_patch(image, &body[call], coroutine)?,
+            patch(image, body[call].end()..body[await_call].end(), returned)?,
+            patch(image, body[branch].ip()..body[branch].end(), route)?,
+            image.padded(start..end, bytes)?,
+        ]);
+    }
     let mut code = Block::new(Bits64);
     let labels = code.map_entries(&body);
     let prologue = function.start + image.prologue(function)? as u64;
@@ -401,26 +470,16 @@ fn download_all(
                 Code::MOV_GPR64_RM64,
                 &[reg.into(), R::RAX.into()],
             )?);
-        } else if i == *first {
-            code.push(Instruction::new(Code::XOR_GPR32_RM32, &[R::EAX.into(); 2])?);
-        } else if i == *second {
-            x86!(code; mov [{source}], rax;);
-        } else if i == *third {
-            x86!(code; mov [{source} + 8], rax;);
+        } else if (*first..=await_call).contains(&i) {
+            if i == *first {
+                x86!(code; xorps xmm0, xmm0; movups [{source}], xmm0;);
+            }
         } else if i == branch {
-            // The native coroutine reports queued work as (5500, 9).
-            let failure = x64::target(&labels, failure);
-            x86!(code;
-                jz @next;
-                cmp dword [{pointer}], 5500;
-                jnz @{failure};
-                cmp dword [{pointer} + 4], 9;
-                jnz @{failure};
-                @next:;
-            );
-        } else if i != await_call
-            && (op.ip() < prologue || op.instruction().mnemonic() != Mnemonic::NOP)
-        {
+            let next = code.label();
+            code.branch(Mnemonic::JZ, next);
+            queued(&mut code, x64::target(&labels, failure));
+            code.place(next);
+        } else if op.ip() < prologue || op.instruction().mnemonic() != Mnemonic::NOP {
             x64::emit(&mut code, &labels, op);
         }
     }

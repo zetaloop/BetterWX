@@ -1797,57 +1797,18 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                         .map(|slot| (slot, t))
                 })
                 .collect::<Vec<_>>();
-            for (index, w) in body[..returned].windows(13).enumerate() {
-                let Some(slot) = stack(&w[0]).map(|v| v - 8) else {
+            for shared in x64::shared_releases(&body[..returned]) {
+                let Some(next) = body[..returned].get(shared.range.end) else {
                     continue;
                 };
-                let reg = w[0].instruction().register(0);
-                if w[0].instruction().code() != Code::MOV_GPR64_RM64
-                    || w[0].memory().map(|m| m.base) != Some(R::RBP)
-                    || w[1].instruction().mnemonic() != Mnemonic::TEST
-                    || w[1].instruction().register(0) != reg
-                    || w[1].instruction().register(1) != reg
-                    || w[2].instruction().mnemonic() != Mnemonic::JZ
-                    || w[2].instruction().near_branch_target() != Some(w[12].ip())
-                    || w[3].instruction().mnemonic() != Mnemonic::MOV
-                    || w[3].instruction().register(0) != Some(R::RAX)
-                    || w[3].instruction().immediate(1) != Some(u64::MAX)
-                    || w[4].instruction().mnemonic() != Mnemonic::XADD
-                    || !w[4].instruction().modifiers().lock
-                    || w[4].memory().map(|m| m.base) != reg
-                    || w[4].memory().map(|m| m.displacement) != Some(8)
-                    || w[4].instruction().register(1) != Some(R::RAX)
-                    || w[5].instruction().mnemonic() != Mnemonic::TEST
-                    || w[5].instruction().register(0) != Some(R::RAX)
-                    || w[5].instruction().register(1) != Some(R::RAX)
-                    || w[6].instruction().mnemonic() != Mnemonic::JNZ
-                    || w[6].instruction().near_branch_target() != Some(w[12].ip())
+                if shared.target != release
+                    || next.instruction().mnemonic() != Mnemonic::MOV
+                    || next.instruction().register(0) != Some(shared.owner)
+                    || next.memory().is_some_and(|m| m.base == shared.owner)
                 {
                     continue;
                 }
-                if w[7].instruction().code() != Code::MOV_GPR64_RM64
-                    || w[7].instruction().register(0) != Some(R::RAX)
-                    || w[7].memory().map(|m| m.base) != reg
-                    || w[7].memory().map(|m| m.displacement) != Some(0)
-                    || [8, 10].iter().any(|&i| {
-                        w[i].instruction().mnemonic() != Mnemonic::MOV
-                            || w[i].instruction().register(0) != Some(R::RDI)
-                            || w[i].instruction().register(1) != reg
-                    })
-                    || w[9].instruction().code() != Code::CALL_NEAR_RM64
-                    || w[9].memory().map(|m| m.base) != Some(R::RAX)
-                    || w[9].memory().map(|m| m.displacement) != Some(16)
-                    || w[12].instruction().mnemonic() != Mnemonic::MOV
-                    || w[12].instruction().register(0) != reg
-                    || w[12].memory().map(|m| m.base) == reg
-                {
-                    continue;
-                }
-                let end = index + 12;
-                if !calls(&body[index..end]).any(|(_, t)| t == release) {
-                    continue;
-                }
-                let Some((_, target)) = cleanups.iter().find(|(s, _)| *s == slot) else {
+                let Some((_, target)) = cleanups.iter().find(|(s, _)| *s == shared.slot) else {
                     continue;
                 };
                 let drop = x64::instructions(image, &function(image, *target)?)?;
@@ -1870,7 +1831,7 @@ fn clipboard(image: &Image<'_>, native: &Native) -> Result<Vec<Edit>> {
                 {
                     continue;
                 }
-                cleanup = Some((index, end, slot, *target));
+                cleanup = Some((shared.range.start, shared.range.end, shared.slot, *target));
                 break;
             }
         }

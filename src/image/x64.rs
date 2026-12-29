@@ -1,7 +1,7 @@
 use std::{cell::Cell, ops::Range};
 
 use niceasm::x86::{
-    Access, Bitness::Bits64, Block, BlockLayout, Decoder, EntryMap, FlowKind, Instruction,
+    Access, Bitness::Bits64, Block, BlockLayout, Code, Decoder, EntryMap, FlowKind, Instruction,
     Mnemonic, Operand, Record, Register, RegisterClass, RegisterInput, Target,
 };
 
@@ -104,6 +104,79 @@ pub fn calls(body: &[Record]) -> impl DoubleEndedIterator<Item = (usize, u64)> +
     body.iter()
         .enumerate()
         .filter_map(|(index, op)| Some((index, op.call_target()?)))
+}
+
+pub struct SharedRelease {
+    pub range: Range<usize>,
+    pub slot: i64,
+    pub owner: Register,
+    pub target: u64,
+}
+
+pub fn shared_releases(body: &[Record]) -> impl Iterator<Item = SharedRelease> + '_ {
+    use Register as R;
+    body.array_windows().enumerate().filter_map(|(i, ops)| {
+        let [
+            load,
+            test,
+            empty,
+            delta,
+            sub,
+            count,
+            alive,
+            table,
+            first,
+            drop,
+            second,
+            release,
+        ] = ops;
+        let slot = load.memory()?;
+        let owner = load.instruction().register(0)?;
+        let at = |op: &Record, base, offset| {
+            op.memory().is_some_and(|m| {
+                m.base == base && m.index == R::INVALID && m.displacement == offset
+            })
+        };
+        if load.instruction().code() != Code::MOV_GPR64_RM64
+            || slot.base != R::RBP
+            || slot.index != R::INVALID
+            || test.instruction().mnemonic() != Mnemonic::TEST
+            || !test.instruction().operands().eq([owner.into(); 2])
+            || empty.instruction().mnemonic() != Mnemonic::JZ
+            || empty.instruction().near_branch_target() != Some(release.end())
+            || delta.instruction().mnemonic() != Mnemonic::MOV
+            || delta.instruction().register(0) != Some(R::RAX)
+            || delta.instruction().immediate(1) != Some(u64::MAX)
+            || sub.instruction().mnemonic() != Mnemonic::XADD
+            || !sub.instruction().modifiers().lock
+            || !at(sub, owner, 8)
+            || sub.instruction().register(1) != Some(R::RAX)
+            || count.instruction().mnemonic() != Mnemonic::TEST
+            || !count.instruction().operands().eq([R::RAX.into(); 2])
+            || alive.instruction().mnemonic() != Mnemonic::JNZ
+            || alive.instruction().near_branch_target() != Some(release.end())
+            || table.instruction().code() != Code::MOV_GPR64_RM64
+            || table.instruction().register(0) != Some(R::RAX)
+            || !at(table, owner, 0)
+            || [first, second].iter().any(|op| {
+                op.instruction().mnemonic() != Mnemonic::MOV
+                    || !op
+                        .instruction()
+                        .operands()
+                        .eq([R::RDI.into(), owner.into()])
+            })
+            || drop.instruction().code() != Code::CALL_NEAR_RM64
+            || !at(drop, R::RAX, 16)
+        {
+            return None;
+        }
+        Some(SharedRelease {
+            range: i..i + ops.len(),
+            slot: slot.displacement - 8,
+            owner,
+            target: release.call_target()?,
+        })
+    })
 }
 
 pub fn argument(body: &[Record], index: usize, register: Register) -> Result<&Record> {
