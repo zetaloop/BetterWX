@@ -273,7 +273,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
         jb @invalid;
         mov rsi, rbx;
         @{format_label}: call @{native.format};
-        cmp eax, 8;
+        cmp eax, {EXTENSIONS.len() - 1};
         jnbe @sniff;
         test eax, eax;
         jnz @mapped;
@@ -288,7 +288,7 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
         cmp ax, 0x6139;
         jnz @invalid;
         @gif: xor eax, eax;
-        @mapped: cmp eax, 7;
+        @mapped: cmp eax, {WXGF};
         setz r15b;
         lea rdx, [rip + @{table}];
         mov rax, [rdx + rax*8];
@@ -455,18 +455,13 @@ pub(super) fn worker(image: &Image<'_>, native: &Native, refs: &References) -> R
     c.call(resume);
     ranges.push((unwind..c.here(), None));
     c.place(table);
-    for (i, ext) in [
-        ".gif", ".jpg", ".png", ".tiff", ".bmp", ".heic", ".heif", ".gif", ".webp",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (i, ext) in EXTENSIONS.into_iter().enumerate() {
         if i == 1 {
             c.place(jpg);
         }
         let mut bytes = [0; 8];
         bytes[0] = ext.len() as u8 * 2;
-        bytes[1..=ext.len()].copy_from_slice(ext.as_bytes());
+        bytes[1..=ext.len()].copy_from_slice(ext);
         c.bytes(&bytes);
     }
     let (data, layout) = c.encode(f.start)?;

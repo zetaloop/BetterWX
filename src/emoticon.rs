@@ -31,6 +31,12 @@ const FORMAT: &str = "kernel::imageutil::GetImageFormat";
 const EXTENSION: &str = "kernel::imageutil::GetImageFormatStr";
 const WRITE: &str = "kernel::fileutil::WriteFile";
 const TEMP: &str = "RWTemp";
+const WXGF: u32 = 7;
+const GIF: &[u8; 4] = b".gif";
+// GetImageFormat indexes this table. Both a sniffed GIF and a converted WXGF use .gif.
+const EXTENSIONS: [&[u8]; 9] = [
+    GIF, b".jpg", b".png", b".tiff", b".bmp", b".heic", b".heif", GIF, b".webp",
+];
 const NAMES: &[&str] = &[
     MENU, CONSTRUCT, CLICK, RECORD, PREVIEW, COPY, EXPORT, DOWNLOAD, BUFFER, INFO, EXTRA, READ,
     SYNC_READ, CONVERT, IMAGE_COPY, FORMAT, EXTENSION, WRITE,

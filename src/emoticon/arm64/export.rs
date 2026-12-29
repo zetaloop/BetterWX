@@ -607,7 +607,7 @@ pub(super) fn worker(
         mov x1, x22;
         @{format}: bl @{api.format};
         sub w8, w0, #1;
-        cmp w8, #7;
+        cmp w8, #{EXTENSIONS.len() - 2};
         b.ls @known;
         ldrsb x8, [x21, #23];
         ldr x9, [x21];
@@ -625,7 +625,7 @@ pub(super) fn worker(
         ccmp w8, w10, #4, ne;
         b.ne @{invalid};
         mov w0, #0;
-        @known: cmp w0, #7;
+        @known: cmp w0, #{WXGF};
         cset w20, eq;
         adr x9, @{table};
         ldr x9, [x9, w0, uxtw #3];
@@ -718,11 +718,9 @@ pub(super) fn worker(
         @{unwind}: bl @{resume};
         @{table}:;
     );
-    for ext in [
-        ".gif", ".jpg", ".png", ".tiff", ".bmp", ".heic", ".heif", ".gif", ".webp",
-    ] {
+    for ext in EXTENSIONS {
         let mut data = [0; 8];
-        data[..ext.len()].copy_from_slice(ext.as_bytes());
+        data[..ext.len()].copy_from_slice(ext);
         data[7] = ext.len() as u8;
         c.bytes(&data);
     }

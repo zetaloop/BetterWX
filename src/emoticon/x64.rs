@@ -25,9 +25,9 @@ use crate::{
 };
 
 use super::{
-    BUFFER, CLICK, CONSTRUCT, CONVERT, COPY, DOWNLOAD, EXPORT, EXTENSION, EXTRA, FORMAT, Functions,
-    IMAGE_COPY, INFO, MENU, Native, PREVIEW, READ, RECORD, SYNC_READ, TEMP, WRITE, callers,
-    pointed, rtti, slots, table, tables, unique,
+    BUFFER, CLICK, CONSTRUCT, CONVERT, COPY, DOWNLOAD, EXPORT, EXTENSION, EXTENSIONS, EXTRA,
+    FORMAT, Functions, GIF, IMAGE_COPY, INFO, MENU, Native, PREVIEW, READ, RECORD, SYNC_READ, TEMP,
+    WRITE, WXGF, callers, pointed, rtti, slots, table, tables, unique,
 };
 
 fn rewrite(
@@ -1068,36 +1068,32 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
                     call @{native.format};
                     mov edx, 4;
                     xor r9d, r9d;
-                    cmp eax, 7;
+                    cmp eax, {WXGF};
                     jnz @original;
                     inc esi;
                     jmp @{gif};
                     @original:;
                 );
-                let mut previous = "";
-                for (kind, extension) in [
-                    (1, ".jpg"),
-                    (2, ".png"),
-                    (4, ".bmp"),
-                    (3, ".tiff"),
-                    (5, ".heic"),
-                    (6, ".heif"),
-                    (8, ".webp"),
-                ] {
-                    let bytes = extension.as_bytes();
-                    if extension.len() == 5 && previous.len() == 4 {
+                let mut previous: &[u8] = &[];
+                for len in [4, 5] {
+                    if len == 5 {
                         x86!(code; inc edx;);
                     }
-                    if previous.as_bytes().get(..4) != Some(&bytes[..4]) {
-                        x86!(code; mov ecx, {u32::from_le_bytes(bytes[..4].try_into()?)};);
+                    for (kind, bytes) in EXTENSIONS.into_iter().enumerate() {
+                        if bytes == GIF || bytes.len() != len {
+                            continue;
+                        }
+                        if previous.get(..4) != Some(&bytes[..4]) {
+                            x86!(code; mov ecx, {u32::from_le_bytes(bytes[..4].try_into()?)};);
+                        }
+                        if let Some(&last) = bytes.get(4)
+                            && previous.get(4) != Some(&last)
+                        {
+                            x86!(code; mov r9b, {last};);
+                        }
+                        x86!(code; cmp eax, {kind as u32}; jz @{assigned};);
+                        previous = bytes;
                     }
-                    if let Some(&last) = bytes.get(4)
-                        && previous.as_bytes().get(4) != Some(&last)
-                    {
-                        x86!(code; mov r9b, {last};);
-                    }
-                    x86!(code; cmp eax, {kind}; jz @{assigned};);
-                    previous = extension;
                 }
                 x86!(code;
                     mov rcx, rbx;
@@ -1109,7 +1105,7 @@ fn worker(image: &Image<'_>, native: &Native, references: &References) -> Result
                     jz @{gif};
                     cmp word [rcx + 4], 0x6139;
                     jnz @{data_failed};
-                    @{gif}: mov ecx, 0x6669_672e;
+                    @{gif}: mov ecx, {u32::from_le_bytes(*GIF)};
                     mov dl, 4;
                     xor r9d, r9d;
                     @{assigned}: mov [rbp + {formats}], ecx;
